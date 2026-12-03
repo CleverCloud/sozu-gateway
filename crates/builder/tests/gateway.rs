@@ -999,6 +999,645 @@ fn equal_route_and_listener_hostname_is_programmed_unchanged() {
     assert_eq!(out.ir.frontends[0].hostname, "app.example.com");
 }
 
+/// An HTTPRoute `name`, created at `created`, serving `hostnames` from
+/// `service:80` on the Gateway `gw`.
+fn route_on_hostnames(name: &str, created: &str, hostnames: &[&str], service: &str) -> HttpRoute {
+    from_json(json!({
+        "metadata": { "name": name, "namespace": "demo", "creationTimestamp": created },
+        "spec": {
+            "parentRefs": [{ "name": "gw" }],
+            "hostnames": hostnames,
+            "rules": [{ "backendRefs": [{ "name": service, "port": 80 }] }]
+        }
+    }))
+}
+
+/// Build `routes` on a Gateway `gw` with one HTTP listener pinned to
+/// `listener_hostname`, the Services `web` and `api` both resolved.
+fn build_on_listener(
+    listener_hostname: &str,
+    routes: Vec<HttpRoute>,
+) -> sozu_gw_builder::BuildOutput {
+    let gw: Gateway = from_json(json!({
+        "metadata": { "name": "gw", "namespace": "demo" },
+        "spec": { "gatewayClassName": "sozu", "listeners": [
+            { "name": "http", "protocol": "HTTP", "port": 80, "hostname": listener_hostname }
+        ]}
+    }));
+    let inputs = Inputs {
+        gateway_classes: arcs(vec![gateway_class("sozu.io/gateway-controller")]),
+        gateways: arcs(vec![gw]),
+        http_routes: arcs(routes),
+        services: arcs(vec![web_service(), l4_service("api", 80)]),
+        endpointslices: arcs(vec![web_slice(), l4_slice("api", 80, "10.244.0.9")]),
+        ..Default::default()
+    };
+    build(&BuildConfig::default(), &inputs)
+}
+
+fn frontend_hostnames(out: &sozu_gw_builder::BuildOutput) -> Vec<&str> {
+    let mut hosts: Vec<&str> = out
+        .ir
+        .frontends
+        .iter()
+        .map(|f| f.hostname.as_str())
+        .collect();
+    hosts.sort_unstable();
+    hosts
+}
+
+/// The shape `HTTPRouteHostnameIntersection` pins: a Gateway API wildcard is
+/// a suffix match over one or more labels, so `foo.bar.wildcard.io` belongs to
+/// a `*.wildcard.io` listener as much as `foo.wildcard.io` does. It used to be
+/// dropped, and no frontend was ever added for it. An exact name is what Sōzu
+/// serves natively, whatever its depth.
+#[test]
+fn an_exact_route_hostname_several_labels_under_a_wildcard_listener_is_served() {
+    let route = route_on_hostnames(
+        "route",
+        "2026-01-01T00:00:00Z",
+        &[
+            "non.matching.com",
+            "wildcard.io",
+            "foo.wildcard.io",
+            "bar.wildcard.io",
+            "foo.bar.wildcard.io",
+        ],
+        "web",
+    );
+    let out = build_on_listener("*.wildcard.io", vec![route]);
+
+    assert_eq!(
+        frontend_hostnames(&out),
+        ["bar.wildcard.io", "foo.bar.wildcard.io", "foo.wildcard.io"]
+    );
+    assert!(out.routes[0].parents[0].accepted);
+    assert!(out.routes[0].parents[0].problems.is_empty());
+}
+
+/// A route whose only hostname lies several labels under the listener's
+/// wildcard is attached to it: it used to read `NoMatchingListenerHostname`
+/// and not count toward `attachedRoutes`.
+#[test]
+fn a_route_only_several_labels_under_a_wildcard_listener_is_attached() {
+    let route = route_on_hostnames("route", "2026-01-01T00:00:00Z", &["a.b.example.com"], "web");
+    let out = build_on_listener("*.example.com", vec![route]);
+
+    let parent = &out.routes[0].parents[0];
+    assert!(parent.accepted, "{}", parent.accepted_reason);
+    assert_eq!(out.gateways[0].listeners[0].attached_routes, 1);
+    assert_eq!(frontend_hostnames(&out), ["a.b.example.com"]);
+}
+
+/// Two wildcards of different depth share the deeper one: `*.com` on a
+/// `*.example.com` listener serves `*.example.com`, never `*.com`, and a
+/// `*.com` route on an exact listener several labels down serves that name.
+/// `HTTPRouteMultipleRoutesAttachmentSameHostnameIntersection` attaches such
+/// routes; they used to read `NoMatchingListenerHostname`.
+#[test]
+fn route_wildcards_intersect_listener_hostnames_of_any_depth() {
+    for (listener, route_host, served) in [
+        ("*.example.com", "*.com", "*.example.com"),
+        ("abc.example.com", "*.com", "abc.example.com"),
+        ("*.foo.example.com", "*.example.com", "*.foo.example.com"),
+        ("*.example.com", "*.foo.example.com", "*.foo.example.com"),
+    ] {
+        let route = route_on_hostnames("route", "2026-01-01T00:00:00Z", &[route_host], "web");
+        let out = build_on_listener(listener, vec![route]);
+
+        let parent = &out.routes[0].parents[0];
+        assert!(
+            parent.accepted,
+            "{route_host} on {listener}: {}",
+            parent.accepted_reason
+        );
+        assert_eq!(
+            frontend_hostnames(&out),
+            [served],
+            "{route_host} on {listener}"
+        );
+    }
+
+    // Disjoint wildcards still share nothing.
+    let route = route_on_hostnames("route", "2026-01-01T00:00:00Z", &["*.example.net"], "web");
+    let out = build_on_listener("*.example.com", vec![route]);
+    assert!(!out.routes[0].parents[0].accepted);
+    assert_eq!(
+        out.routes[0].parents[0].accepted_reason,
+        "NoMatchingListenerHostname"
+    );
+    assert!(out.ir.frontends.is_empty());
+}
+
+/// Routes narrowed to one name contend for its route keys like any other:
+/// the oldest claimant keeps them, however specific its own hostname was.
+/// Ranking them by the route's own hostname first
+/// (`GatewayRouteHostnameIntersectionPrecedence`) is not implemented.
+#[test]
+fn routes_narrowed_to_one_name_contend_for_its_route_key() {
+    let older = route_on_hostnames("older", "2026-01-01T00:00:00Z", &["*.com"], "web");
+    let newer = route_on_hostnames("newer", "2026-01-01T00:00:01Z", &["*.example.com"], "api");
+    let out = build_on_listener("*.example.com", vec![newer, older]);
+
+    assert_eq!(out.ir.frontends.len(), 1);
+    assert_eq!(out.ir.frontends[0].hostname, "*.example.com");
+    let older = out.routes.iter().find(|r| r.name == "older").unwrap();
+    assert!(older.parents[0].accepted);
+    let newer = out.routes.iter().find(|r| r.name == "newer").unwrap();
+    assert_eq!(newer.parents[0].accepted_reason, "RouteCollision");
+    assert!(newer.parents[0].problems.iter().any(|p| matches!(
+        p,
+        Problem::RouteCollision { hostname, .. } if hostname == "*.example.com"
+    )));
+    assert_eq!(
+        out.ir.frontends[0].cluster_id,
+        out.ir
+            .clusters
+            .iter()
+            .find(|c| c.id.contains(".web."))
+            .map(|c| c.id.clone())
+    );
+}
+
+/// Pins a gap, not the Gateway API: listener isolation is not implemented.
+/// The Gateway API sends a request to the most specific listener matching its
+/// host, so a route on a `*.example.com` listener should not serve a name a
+/// sibling listener of the same port declares. Here it does, and since route
+/// keys are settled by age alone, the older route on the broad listener takes
+/// `/` on that name from the newer route on the exact listener. That held for
+/// a name one label down before routes met listeners at any depth, and now
+/// holds at every depth. Listener isolation must flip both cases on purpose.
+#[test]
+fn a_route_on_a_broader_listener_takes_a_name_a_sibling_listener_declares() {
+    for exact in ["api.example.com", "api.prod.example.com"] {
+        let gw: Gateway = from_json(json!({
+            "metadata": { "name": "gw", "namespace": "demo" },
+            "spec": { "gatewayClassName": "sozu", "listeners": [
+                { "name": "wide", "protocol": "HTTP", "port": 80, "hostname": "*.example.com" },
+                { "name": "exact", "protocol": "HTTP", "port": 80, "hostname": exact }
+            ]}
+        }));
+        let tenant: HttpRoute = from_json(json!({
+            "metadata": { "name": "tenant", "namespace": "demo",
+                "creationTimestamp": "2026-01-01T00:00:00Z" },
+            "spec": {
+                "parentRefs": [{ "name": "gw", "sectionName": "wide" }],
+                "hostnames": [exact],
+                "rules": [{ "backendRefs": [{ "name": "web", "port": 80 }] }]
+            }
+        }));
+        let owner: HttpRoute = from_json(json!({
+            "metadata": { "name": "owner", "namespace": "demo",
+                "creationTimestamp": "2026-01-02T00:00:00Z" },
+            "spec": {
+                "parentRefs": [{ "name": "gw", "sectionName": "exact" }],
+                "rules": [{ "backendRefs": [{ "name": "api", "port": 80 }] }]
+            }
+        }));
+        let inputs = Inputs {
+            gateway_classes: arcs(vec![gateway_class("sozu.io/gateway-controller")]),
+            gateways: arcs(vec![gw]),
+            http_routes: arcs(vec![owner, tenant]),
+            services: arcs(vec![web_service(), l4_service("api", 80)]),
+            endpointslices: arcs(vec![web_slice(), l4_slice("api", 80, "10.244.0.9")]),
+            ..Default::default()
+        };
+        let out = build(&BuildConfig::default(), &inputs);
+
+        assert_eq!(out.ir.frontends.len(), 1, "{exact}");
+        assert_eq!(out.ir.frontends[0].hostname, exact);
+        assert!(
+            out.ir.frontends[0]
+                .cluster_id
+                .as_deref()
+                .is_some_and(|id| id.contains(".web.")),
+            "{exact}: served by the route on the broader listener"
+        );
+        let tenant = out.routes.iter().find(|r| r.name == "tenant").unwrap();
+        assert!(tenant.parents[0].accepted, "{exact}");
+        let owner = out.routes.iter().find(|r| r.name == "owner").unwrap();
+        assert_eq!(
+            owner.parents[0].accepted_reason, "RouteCollision",
+            "{exact}"
+        );
+    }
+}
+
+/// An HTTPS listener `name` on `port`, pinned to `hostname` when given,
+/// terminating TLS with the Secret `app-tls`.
+fn https_listener(name: &str, port: u16, hostname: Option<&str>) -> serde_json::Value {
+    json!({
+        "name": name, "protocol": "HTTPS", "port": port, "hostname": hostname,
+        "tls": { "mode": "Terminate", "certificateRefs": [{ "name": "app-tls" }] }
+    })
+}
+
+/// An HTTPRoute `route` attached to the listener `section` of `gw` only,
+/// serving `hostnames` from `web:80`.
+fn route_on_section(section: &str, hostnames: &[&str]) -> HttpRoute {
+    from_json(json!({
+        "metadata": { "name": "route", "namespace": "demo",
+            "creationTimestamp": "2026-01-01T00:00:00Z" },
+        "spec": {
+            "parentRefs": [{ "name": "gw", "sectionName": section }],
+            "hostnames": hostnames,
+            "rules": [{ "backendRefs": [{ "name": "web", "port": 80 }] }]
+        }
+    }))
+}
+
+/// Build `route` and `ingresses` beside a Gateway `gw` made of `listeners`,
+/// with `web` resolved and the Secret `app-tls` holding `crt`.
+fn build_https(
+    cfg: &BuildConfig,
+    listeners: Vec<serde_json::Value>,
+    route: HttpRoute,
+    ingresses: Vec<Ingress>,
+    crt: &str,
+) -> sozu_gw_builder::BuildOutput {
+    build(cfg, &https_inputs(listeners, vec![route], ingresses, crt))
+}
+
+/// The inputs [`build_https`] builds, for `routes`.
+fn https_inputs(
+    listeners: Vec<serde_json::Value>,
+    routes: Vec<HttpRoute>,
+    ingresses: Vec<Ingress>,
+    crt: &str,
+) -> Inputs {
+    let gw: Gateway = from_json(json!({
+        "metadata": { "name": "gw", "namespace": "demo" },
+        "spec": { "gatewayClassName": "sozu", "listeners": listeners }
+    }));
+    let mut secret = tls_secret();
+    secret
+        .data
+        .as_mut()
+        .unwrap()
+        .insert("tls.crt".to_string(), ByteString(crt.as_bytes().to_vec()));
+    Inputs {
+        ingresses: arcs(ingresses),
+        gateway_classes: arcs(vec![gateway_class("sozu.io/gateway-controller")]),
+        gateways: arcs(vec![gw]),
+        http_routes: arcs(routes),
+        services: arcs(vec![web_service()]),
+        endpointslices: arcs(vec![web_slice()]),
+        secrets: arcs(vec![secret]),
+        ..Default::default()
+    }
+}
+
+/// The HTTPS frontends of `out`, by hostname.
+fn tls_hostnames(out: &sozu_gw_builder::BuildOutput) -> Vec<&str> {
+    let mut hosts: Vec<&str> = out
+        .ir
+        .frontends
+        .iter()
+        .filter(|f| f.tls)
+        .map(|f| f.hostname.as_str())
+        .collect();
+    hosts.sort_unstable();
+    hosts
+}
+
+fn without_certificate(hostname: &str, listener: &str) -> Problem {
+    Problem::HostnameWithoutCertificate {
+        hostname: hostname.to_string(),
+        listener: listener.to_string(),
+    }
+}
+
+/// A name several labels under an HTTPS wildcard listener is beyond the
+/// listener's certificate, registered under `*.example.com`, which covers one
+/// label for Sōzu's SNI lookup as for a TLS client: an HTTPS frontend for it
+/// would be answered with Sōzu's built-in default certificate. With no other
+/// certificate registered for it, the name is withheld and reported, and a
+/// route left with nothing else is not attached: it reads
+/// `HostnameWithoutCertificate`, the cause, not `NoMatchingListenerHostname`,
+/// since its hostnames do intersect the listener's. The listener's
+/// certificate keeps its own name: the intersection never widens what a
+/// certificate is served for.
+#[test]
+fn a_deep_name_on_an_https_wildcard_listener_needs_a_certificate_of_its_own() {
+    let out = build_https(
+        &BuildConfig::default(),
+        vec![https_listener("https", 443, Some("*.example.com"))],
+        route_on_section("https", &["a.b.example.com", "*.b.example.com"]),
+        vec![],
+        CERT_A,
+    );
+
+    assert!(out.ir.frontends.is_empty(), "{:?}", out.ir.frontends);
+    let parent = &out.routes[0].parents[0];
+    assert!(!parent.accepted);
+    assert_eq!(parent.accepted_reason, "HostnameWithoutCertificate");
+    assert_eq!(
+        parent.problems,
+        [
+            without_certificate("a.b.example.com", "https"),
+            without_certificate("*.b.example.com", "https"),
+        ]
+    );
+    assert_eq!(out.gateways[0].listeners[0].attached_routes, 0);
+    assert_eq!(out.ir.certificates.len(), 1);
+    assert_eq!(out.ir.certificates[0].names, ["*.example.com"]);
+}
+
+/// The route's reason names what keeps it unattached. Where its hostnames
+/// intersect a listener's and only a missing certificate withholds them, it
+/// is `HostnameWithoutCertificate`, whatever the other listeners it addresses
+/// share with it; adding or removing a certificate never turns that into a
+/// hostname mismatch. Where they intersect none, it stays
+/// `NoMatchingListenerHostname`, an HTTPS listener's included, and nothing is
+/// reported withheld.
+#[test]
+fn a_route_unattached_for_want_of_a_certificate_says_so() {
+    let elsewhere = json!({ "name": "elsewhere", "protocol": "HTTP", "port": 80,
+        "hostname": "app.example.net" });
+    let route: HttpRoute = from_json(json!({
+        "metadata": { "name": "route", "namespace": "demo" },
+        "spec": {
+            "parentRefs": [{ "name": "gw" }],
+            "hostnames": ["a.b.example.com"],
+            "rules": [{ "backendRefs": [{ "name": "web", "port": 80 }] }]
+        }
+    }));
+    let out = build_https(
+        &BuildConfig::default(),
+        vec![
+            elsewhere,
+            https_listener("https", 443, Some("*.example.com")),
+        ],
+        route,
+        vec![],
+        CERT_A,
+    );
+    assert!(out.ir.frontends.is_empty(), "{:?}", out.ir.frontends);
+    let parent = &out.routes[0].parents[0];
+    assert!(!parent.accepted);
+    assert_eq!(parent.accepted_reason, "HostnameWithoutCertificate");
+    assert_eq!(
+        parent.problems,
+        [without_certificate("a.b.example.com", "https")]
+    );
+    assert!(out.gateways[0]
+        .listeners
+        .iter()
+        .all(|l| l.attached_routes == 0));
+
+    let out = build_https(
+        &BuildConfig::default(),
+        vec![https_listener("https", 443, Some("*.example.com"))],
+        route_on_section("https", &["*.example.net", "example.com"]),
+        vec![],
+        CERT_A,
+    );
+    let parent = &out.routes[0].parents[0];
+    assert!(!parent.accepted);
+    assert_eq!(parent.accepted_reason, "NoMatchingListenerHostname");
+    assert!(parent.problems.is_empty(), "{:?}", parent.problems);
+}
+
+/// A withheld name takes only its own HTTPS frontend: the route's other names
+/// stay served on the HTTPS listener, every name stays served on an HTTP one,
+/// and the route stays attached to both.
+#[test]
+fn a_withheld_https_name_leaves_the_rest_of_the_route_served() {
+    let http = json!({ "name": "http", "protocol": "HTTP", "port": 80,
+        "hostname": "*.example.com" });
+    let route: HttpRoute = from_json(json!({
+        "metadata": { "name": "route", "namespace": "demo" },
+        "spec": {
+            "parentRefs": [{ "name": "gw" }],
+            "hostnames": ["a.example.com", "a.b.example.com"],
+            "rules": [{ "backendRefs": [{ "name": "web", "port": 80 }] }]
+        }
+    }));
+    let out = build_https(
+        &BuildConfig::default(),
+        vec![http, https_listener("https", 443, Some("*.example.com"))],
+        route,
+        vec![],
+        CERT_A,
+    );
+
+    assert_eq!(
+        frontend_hostnames(&out),
+        ["a.b.example.com", "a.example.com", "a.example.com"]
+    );
+    assert_eq!(tls_hostnames(&out), ["a.example.com"]);
+    let parent = &out.routes[0].parents[0];
+    assert!(parent.accepted, "{}", parent.accepted_reason);
+    assert_eq!(
+        parent.problems,
+        [without_certificate("a.b.example.com", "https")]
+    );
+    assert!(out.gateways[0]
+        .listeners
+        .iter()
+        .all(|l| l.attached_routes == 1));
+}
+
+/// The name is served once a certificate at the same Sōzu listener is
+/// registered under it, exactly or under a `*.` one label above it: what
+/// Sōzu's SNI lookup selects. Here a sibling listener's certificate is, the
+/// route staying attached to the wildcard listener alone. A deeper or
+/// unrelated name does not cover it, nor does an exact name cover a wildcard.
+#[test]
+fn a_deep_name_is_served_under_a_certificate_registered_for_it() {
+    for (sibling, route_host, served) in [
+        ("a.b.example.com", "a.b.example.com", true),
+        ("*.b.example.com", "a.b.example.com", true),
+        ("*.b.example.com", "*.b.example.com", true),
+        ("a.b.example.com", "*.b.example.com", false),
+        ("x.a.b.example.com", "a.b.example.com", false),
+        ("*.c.example.com", "a.b.example.com", false),
+    ] {
+        let out = build_https(
+            &BuildConfig::default(),
+            vec![
+                https_listener("wide", 443, Some("*.example.com")),
+                https_listener("sibling", 443, Some(sibling)),
+            ],
+            route_on_section("wide", &[route_host]),
+            vec![],
+            CERT_A,
+        );
+
+        let parent = &out.routes[0].parents[0];
+        if served {
+            assert_eq!(
+                tls_hostnames(&out),
+                [route_host],
+                "{route_host} / {sibling}"
+            );
+            assert!(parent.accepted, "{route_host} / {sibling}");
+            assert!(parent.problems.is_empty(), "{route_host} / {sibling}");
+        } else {
+            assert!(out.ir.frontends.is_empty(), "{route_host} / {sibling}");
+            assert_eq!(
+                parent.problems,
+                [without_certificate(route_host, "wide")],
+                "{route_host} / {sibling}"
+            );
+        }
+    }
+}
+
+/// A Gateway listener's `hostname` overrides the names its certificate is
+/// registered under, so a SAN naming the deeper name does not serve it on
+/// that listener (`cert_gateway.pem` carries `*.wildcard.org`, which covers
+/// `a.wildcard.org`). The same certificate on a listener without a hostname
+/// is registered under its SANs, and then it does: at the same Sōzu listener,
+/// Sōzu selects it for that SNI.
+#[test]
+fn a_san_counts_only_where_no_listener_hostname_overrides_it() {
+    const CERT_SANS: &str = include_str!("fixtures/cert_gateway.pem");
+
+    let out = build_https(
+        &BuildConfig::default(),
+        vec![https_listener("org", 443, Some("*.org"))],
+        route_on_section("org", &["a.wildcard.org"]),
+        vec![],
+        CERT_SANS,
+    );
+    assert!(out.ir.frontends.is_empty());
+    assert_eq!(
+        out.routes[0].parents[0].problems,
+        [without_certificate("a.wildcard.org", "org")]
+    );
+
+    let out = build_https(
+        &BuildConfig::default(),
+        vec![
+            https_listener("org", 443, Some("*.org")),
+            https_listener("any", 443, None),
+        ],
+        route_on_section("org", &["a.wildcard.org"]),
+        vec![],
+        CERT_SANS,
+    );
+    assert_eq!(tls_hostnames(&out), ["a.wildcard.org"]);
+    assert!(out.routes[0].parents[0].accepted);
+    assert!(out.ir.certificates[0]
+        .names
+        .contains(&"*.wildcard.org".to_string()));
+}
+
+/// Any certificate registered at the Sōzu listener counts, an Ingress's
+/// `tls.hosts` included, and only there: a certificate registered for the
+/// name on another HTTPS port of the gateway is not what Sōzu selects on this
+/// one.
+#[test]
+fn a_deep_name_is_served_under_a_certificate_at_the_same_sozu_listener_only() {
+    let ingress: Ingress = from_json(json!({
+        "metadata": { "name": "tenant", "namespace": "demo" },
+        "spec": { "ingressClassName": "sozu",
+            "tls": [{ "hosts": ["a.b.example.com"], "secretName": "app-tls" }] }
+    }));
+    let out = build_https(
+        &BuildConfig::default(),
+        vec![https_listener("https", 443, Some("*.example.com"))],
+        route_on_section("https", &["a.b.example.com"]),
+        vec![ingress],
+        CERT_A,
+    );
+    assert_eq!(tls_hostnames(&out), ["a.b.example.com"]);
+    assert!(out.routes[0].parents[0].accepted);
+
+    let mut cfg = BuildConfig::default();
+    cfg.exposure.push(ExposedPort {
+        name: "https-alt".into(),
+        port: 8443,
+        bind: 9443,
+        protocol: ExposedProtocol::Https,
+        transport: None,
+        owner: None,
+    });
+    let out = build_https(
+        &cfg,
+        vec![
+            https_listener("wide", 443, Some("*.example.com")),
+            https_listener("alt", 8443, Some("a.b.example.com")),
+        ],
+        route_on_section("wide", &["a.b.example.com"]),
+        vec![],
+        CERT_A,
+    );
+    assert!(out.ir.frontends.is_empty());
+    assert_eq!(
+        out.routes[0].parents[0].problems,
+        [without_certificate("a.b.example.com", "wide")]
+    );
+}
+
+/// A tenant sets how many names are registered at a Sōzu listener (an
+/// Ingress lists as many `tls.hosts` as it holds) and how many deep names its
+/// routes put on a wildcard listener, so looking each name up among the
+/// registered ones must cost no more than the lookup: this runs inline in the
+/// global reconcile, ahead of every other tenant's endpoint changes.
+#[test]
+fn deep_names_are_looked_up_among_many_registered_names_quickly() {
+    const NAMES: usize = 50_000;
+    const ROUTES: usize = 1_000;
+    // Names nothing here covers, then two that cover route 0's names (all
+    // of them, under a wildcard one label above) and one of route 1's.
+    let mut registered: Vec<String> = (0..NAMES - 2)
+        .map(|i| format!("n{i}.example.org"))
+        .collect();
+    registered.extend(["*.r0.example.com", "d0.r1.example.com"].map(str::to_string));
+    let ingress: Ingress = from_json(json!({
+        "metadata": { "name": "tenant", "namespace": "demo" },
+        "spec": { "ingressClassName": "sozu",
+            "tls": [{ "hosts": registered, "secretName": "app-tls" }] }
+    }));
+    let routes: Vec<HttpRoute> = (0..ROUTES)
+        .map(|r| {
+            let hostnames: Vec<String> =
+                (0..16).map(|d| format!("d{d}.r{r}.example.com")).collect();
+            from_json(json!({
+                "metadata": { "name": format!("route-{r:04}"), "namespace": "demo",
+                    "creationTimestamp": "2026-01-01T00:00:00Z" },
+                "spec": {
+                    "parentRefs": [{ "name": "gw", "sectionName": "wide" }],
+                    "hostnames": hostnames,
+                    "rules": [{ "backendRefs": [{ "name": "web", "port": 80 }] }]
+                }
+            }))
+        })
+        .collect();
+    let inputs = https_inputs(
+        vec![https_listener("wide", 443, Some("*.example.com"))],
+        routes,
+        vec![ingress],
+        CERT_A,
+    );
+
+    let started = std::time::Instant::now();
+    let out = build(&BuildConfig::default(), &inputs);
+    let elapsed = started.elapsed();
+    // 0.3 s in a debug build. A scan of every registered name per name
+    // looked up, as a first version did, took 30 s on the same input.
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "{} deep names among {NAMES} registered names took {elapsed:?}",
+        ROUTES * 16
+    );
+
+    let parent = |r: usize| &out.routes[r].parents[0];
+    assert_eq!(out.routes.len(), ROUTES);
+    assert!(parent(0).accepted, "{:?}", parent(0).problems);
+    assert!(parent(0).problems.is_empty(), "{:?}", parent(0).problems);
+    assert!(parent(1).accepted, "{:?}", parent(1).problems);
+    assert_eq!(parent(1).problems.len(), 15);
+    for r in 2..ROUTES {
+        assert!(!parent(r).accepted, "route {r}");
+        assert_eq!(parent(r).accepted_reason, "HostnameWithoutCertificate");
+        assert_eq!(parent(r).problems.len(), 16, "route {r}");
+    }
+    assert_eq!(tls_hostnames(&out).len(), 17);
+}
+
 fn inputs_with(route: HttpRoute) -> Inputs {
     Inputs {
         gateway_classes: arcs(vec![gateway_class("sozu.io/gateway-controller")]),

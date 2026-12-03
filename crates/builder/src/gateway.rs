@@ -682,6 +682,8 @@ pub(crate) fn build_gateway(
     // the routes bound to it (`Gateway.status.listeners[].attachedRoutes`).
     let mut routes = Vec::new();
     let mut attached: BTreeMap<(String, String, String), i32> = BTreeMap::new();
+    // Every certificate is loaded by now, the Ingresses' included.
+    let registered = registered_sni_names(certificates);
     // Gateway API breaks otherwise identical matches by oldest creation time,
     // then the alphabetical namespace/name, then the first rule in that route.
     // Keep this emission order through collision resolution: backend identity
@@ -736,30 +738,52 @@ pub(crate) fn build_gateway(
                 .collect();
 
             // Of the admitting listeners, those whose hostname the route's
-            // hostnames actually intersect. A route bound to a listener it
-            // shares no hostname with is attached to nothing: it must not read
-            // Accepted, and must not count toward that listener's
-            // attachedRoutes. The intersection depends only on the route and
-            // the listener, never on a rule, so it is settled once here.
-            let matching: Vec<&ListenerInfo> = candidates
+            // hostnames actually intersect, with the names served on each. A
+            // route bound to a listener it shares no hostname with is
+            // attached to nothing: it must not read Accepted, and must not
+            // count toward that listener's attachedRoutes. Nor does a name an
+            // HTTPS listener could serve only with Sōzu's default certificate
+            // attach the route there: it is withheld and reported. The
+            // intersection depends only on the route and the listener, never
+            // on a rule, so it is settled once here.
+            let mut problems = Vec::new();
+            let mut any_withheld = false;
+            let matching: Vec<(&ListenerInfo, Vec<String>)> = candidates
                 .iter()
                 .copied()
-                .filter(|l| {
-                    !effective_hostnames(route.spec.hostnames.as_deref(), l.hostname.as_deref())
-                        .is_empty()
+                .filter_map(|l| {
+                    let (served, withheld) =
+                        listener_hostnames(route.spec.hostnames.as_deref(), l, &registered);
+                    any_withheld |= !withheld.is_empty();
+                    // Each name once per listener already, so no search of
+                    // `problems`: a route can withhold its 16 names on every
+                    // listener of a Gateway.
+                    problems.extend(withheld.into_iter().map(|hostname| {
+                        Problem::HostnameWithoutCertificate {
+                            hostname,
+                            listener: l.name.clone(),
+                        }
+                    }));
+                    (!served.is_empty()).then_some((l, served))
                 })
                 .collect();
 
-            let mut problems = Vec::new();
             let mut resolved_refs = true;
             let mut resolved_refs_reason = "ResolvedRefs";
             // No addressable listener -> NoMatchingParent; addressable but none
             // admits this namespace -> NotAllowedByListeners; admitted but no
-            // shared hostname -> NoMatchingListenerHostname.
+            // shared hostname -> NoMatchingListenerHostname; shared hostnames,
+            // every one withheld for want of a certificate ->
+            // HostnameWithoutCertificate, the cause: the hostnames do
+            // intersect, and adding or removing a certificate must not read
+            // as a hostname mismatch. (The Gateway API lets a controller raise
+            // `Accepted` with reasons of its own.)
             let (accepted, accepted_reason) = if addressable.is_empty() {
                 (false, "NoMatchingParent")
             } else if candidates.is_empty() {
                 (false, "NotAllowedByListeners")
+            } else if matching.is_empty() && any_withheld {
+                (false, "HostnameWithoutCertificate")
             } else if matching.is_empty() {
                 (false, "NoMatchingListenerHostname")
             } else {
@@ -783,7 +807,6 @@ pub(crate) fn build_gateway(
                         referenced,
                         frontends,
                         &rns,
-                        route.spec.hostnames.as_deref(),
                         &matching,
                         rule,
                         &source,
@@ -806,7 +829,7 @@ pub(crate) fn build_gateway(
             // An accepted route binds to each candidate listener (programmed or
             // not) — count it toward that listener's attachedRoutes.
             if accepted {
-                for c in &matching {
+                for (c, _) in &matching {
                     *attached
                         .entry((gw_ns.clone(), pref.name.clone(), c.name.clone()))
                         .or_insert(0) += 1;
@@ -1002,8 +1025,7 @@ fn attach_rule(
     referenced: &mut BTreeSet<String>,
     frontends: &mut Vec<SourcedFrontend>,
     route_ns: &str,
-    route_hostnames: Option<&[String]>,
-    candidates: &[&ListenerInfo],
+    candidates: &[(&ListenerInfo, Vec<String>)],
     rule: &sozu_gw_gateway_api::httproute::HttpRouteRules,
     source: &FrontendSource,
     sozu_headers: &SozuRequestHeaders,
@@ -1225,16 +1247,10 @@ fn attach_rule(
     }
 
     for (path, method, header_matches) in &route_matches {
-        for l in candidates {
+        for (l, hosts) in candidates {
             // A bound-but-unprogrammed listener (e.g. a cert-less HTTPS listener)
             // counts toward attachedRoutes but carries no frontend.
             if !l.programmed {
-                continue;
-            }
-            let hosts = effective_hostnames(route_hostnames, l.hostname.as_deref());
-            if hosts.is_empty() {
-                // The route's hostnames don't intersect this listener's hostname:
-                // the route attaches on a different listener, not a problem.
                 continue;
             }
             let (Some(bind), Some(protocol), Ok(port)) =
@@ -1251,7 +1267,7 @@ fn attach_rule(
                 // spelling: the intersection with a wildcard listener can be
                 // the listener's narrower name, which may parse when the
                 // route's wildcard does not (see `admit_hostname`).
-                if let Err(problem) = crate::admit_hostname(&hostname) {
+                if let Err(problem) = crate::admit_hostname(hostname) {
                     if !problems.contains(&problem) {
                         problems.push(problem);
                     }
@@ -1259,7 +1275,7 @@ fn attach_rule(
                 }
                 frontends.push(SourcedFrontend {
                     frontend: ir::Frontend {
-                        hostname,
+                        hostname: hostname.clone(),
                         path: path.clone(),
                         method: method.clone(),
                         cluster_id: cluster_id.clone(),
@@ -2107,12 +2123,23 @@ fn method_string(method: &HttpRouteRulesMatchesMethod) -> Option<String> {
         .and_then(|v| v.as_str().map(str::to_string))
 }
 
-/// A `*.example.com` wildcard covers exactly one extra label.
+/// Whether the Gateway API hostname `wildcard` (`*.`-prefixed) matches every
+/// name `host` stands for. A Gateway API wildcard is a suffix match over one
+/// or more labels: `*.example.com` matches `a.example.com` and
+/// `a.b.example.com`, never `example.com`. So `host` qualifies when it ends in
+/// `.example.com` after at least one label of its own, whether it is an exact
+/// name or a wildcard as deep or deeper (`*.example.com`, `*.a.example.com`).
+///
+/// This says which names a route and a listener share, not what Sōzu matches:
+/// a wildcard reaches Sōzu as written, and Sōzu's `*.` matches exactly one
+/// label (#82). Certificate coverage (`crate::tls_covers`) stays one label too,
+/// as a TLS client checks it, which is why an HTTPS listener withholds the
+/// deeper names no certificate is registered for ([`listener_hostnames`]).
 fn wildcard_covers(wildcard: &str, host: &str) -> bool {
     wildcard.strip_prefix("*.").is_some_and(|suffix| {
         host.strip_suffix(suffix)
             .and_then(|prefix| prefix.strip_suffix('.'))
-            .is_some_and(|label| !label.is_empty() && !label.contains('.'))
+            .is_some_and(|labels| !labels.is_empty())
     })
 }
 
@@ -2121,7 +2148,9 @@ fn wildcard_covers(wildcard: &str, host: &str) -> bool {
 /// side is a wildcard covering the other, the covered — narrower — name *is*
 /// the intersection: programming the route's own string when the listener is
 /// the narrower side would emit a wildcard frontend and route hostnames the
-/// listener never admits (the Gateway API intersects, it doesn't widen).
+/// listener never admits (the Gateway API intersects, it doesn't widen). Two
+/// wildcards are either nested, and the deeper one is the intersection (`*.com`
+/// on a `*.example.com` listener serves `*.example.com`), or disjoint.
 fn host_intersection(route: &str, listener: &str) -> Option<String> {
     if route == listener || wildcard_covers(listener, route) {
         Some(route.to_string())
@@ -2135,17 +2164,80 @@ fn host_intersection(route: &str, listener: &str) -> Option<String> {
 /// The hostnames a route serves on a listener: the route's hostnames intersected
 /// with the listener's hostname constraint (a missing listener hostname matches
 /// any; a route with no hostnames inherits the listener's; both missing is a
-/// catch-all `*`, which Sōzu routes as `DomainRule::Any`).
+/// catch-all `*`, which Sōzu routes as `DomainRule::Any`). Several route
+/// hostnames can narrow to one name (`*.com` and `*.example.com` on a
+/// `*.example.com` listener), which is listed once.
 fn effective_hostnames(route: Option<&[String]>, listener: Option<&str>) -> Vec<String> {
     match (route, listener) {
-        (Some(routes), Some(l)) => routes
-            .iter()
-            .filter_map(|h| host_intersection(h, l))
-            .collect(),
+        (Some(routes), Some(l)) => {
+            let mut hosts: Vec<String> = Vec::new();
+            for host in routes.iter().filter_map(|h| host_intersection(h, l)) {
+                if !hosts.contains(&host) {
+                    hosts.push(host);
+                }
+            }
+            hosts
+        }
         (Some(routes), None) => routes.to_vec(),
         (None, Some(l)) => vec![l.to_string()],
         (None, None) => vec!["*".to_string()],
     }
+}
+
+/// The names the loaded certificates are registered under in Sōzu, per HTTPS
+/// listener bind: what Sōzu looks a handshake's SNI up in, exactly or under a
+/// `*.` one label above it, before falling back to its built-in default
+/// certificate. A certificate is registered under its name override (an
+/// Ingress `tls.hosts`, a Gateway listener's `hostname`) and under its CN/SAN
+/// only where there is none ([`crate::extract_cert`]), so a SAN the override
+/// leaves out is no name here. Arbitration
+/// ([`crate::arbitrate_certificate_names`]) moves a name between the
+/// claimants at a bind, never off it, so the set is final once every
+/// certificate is loaded. It is built once per build and only looked up
+/// afterwards ([`crate::tls_covers`], two lookups per name): tenants set both
+/// how many names it holds and how many names their routes look up in it.
+fn registered_sni_names(certificates: &[ClaimedCert]) -> BTreeMap<SocketAddr, BTreeSet<String>> {
+    let mut names: BTreeMap<SocketAddr, BTreeSet<String>> = BTreeMap::new();
+    for c in certificates {
+        names
+            .entry(c.cert.cert.listener)
+            .or_default()
+            .extend(c.cert.cert.names.iter().map(|n| n.to_ascii_lowercase()));
+    }
+    names
+}
+
+/// The hostnames a route serves on listener `l` ([`effective_hostnames`]),
+/// split into those programmed and those an HTTPS listener withholds.
+///
+/// A name more than one label under an HTTPS listener's wildcard
+/// (`a.b.example.com` or `*.b.example.com` on `*.example.com`) is beyond the
+/// listener's own certificate, registered under the listener's hostname,
+/// which covers one label for Sōzu's SNI lookup as for a TLS client. Sōzu
+/// would answer its handshake with its built-in default certificate, a SAN
+/// naming it or not (measured on 2.3.7,
+/// `docs/probes/deep-sni_sozu-2.3.7_2026-12-03.txt`), so the name is served
+/// only when a certificate at the same bind is registered for it, exactly or
+/// under a `*.` one label above it (`registered`, see
+/// [`registered_sni_names`]); otherwise it is withheld, for the caller to
+/// report. An HTTP listener, and an HTTPS one without a hostname, keep every
+/// name.
+fn listener_hostnames(
+    route: Option<&[String]>,
+    l: &ListenerInfo,
+    registered: &BTreeMap<SocketAddr, BTreeSet<String>>,
+) -> (Vec<String>, Vec<String>) {
+    let hosts = effective_hostnames(route, l.hostname.as_deref());
+    let (Some(ListenerProtocol::Https), Some(own)) = (l.protocol, l.hostname.as_deref()) else {
+        return (hosts, Vec::new());
+    };
+    let own = BTreeSet::from([own.to_ascii_lowercase()]);
+    let at_bind = l.bind.and_then(|bind| registered.get(&bind));
+    hosts.into_iter().partition(|host| {
+        let host = host.to_ascii_lowercase();
+        crate::tls_covers(&own, &host)
+            || at_bind.is_some_and(|names| crate::tls_covers(names, &host))
+    })
 }
 
 // ----------------------------------------------------------------------------
@@ -2691,19 +2783,38 @@ fn reference_granted(
 
 #[cfg(test)]
 mod tests {
-    use super::{host_intersection, wildcard_covers};
+    use super::{effective_hostnames, host_intersection, wildcard_covers};
 
     #[test]
-    fn wildcard_covers_exactly_one_extra_label() {
+    fn wildcard_covers_one_or_more_labels() {
         assert!(wildcard_covers("*.example.com", "a.example.com"));
-        assert!(!wildcard_covers("*.example.com", "a.b.example.com"));
+        // The Gateway API's wildcard is a suffix match, dots included.
+        assert!(wildcard_covers("*.example.com", "a.b.example.com"));
+        assert!(wildcard_covers("*.example.com", "a.b.c.example.com"));
         assert!(!wildcard_covers("*.example.com", "example.com"));
         // Not a suffix-string match: `notexample.com` must not count.
         assert!(!wildcard_covers("*.example.com", "a.notexample.com"));
+        assert!(!wildcard_covers("*.example.com", "a.b.notexample.com"));
+        // A wildcard as deep or deeper is covered; a shallower one is not.
+        assert!(wildcard_covers("*.example.com", "*.example.com"));
+        assert!(wildcard_covers("*.example.com", "*.a.example.com"));
+        assert!(wildcard_covers("*.com", "*.example.com"));
+        assert!(!wildcard_covers("*.example.com", "*.com"));
         // Only `*.`-prefixed patterns are wildcards; a bare `*` (the builder's
         // catch-all spelling, not representable as a Gateway hostname) is not.
         assert!(!wildcard_covers("*", "example.com"));
         assert!(!wildcard_covers("a.example.com", "a.example.com"));
+    }
+
+    #[test]
+    fn certificate_coverage_stays_one_label() {
+        // The listener intersection reads a wildcard over several labels; a
+        // TLS host does not, because a client checking the certificate does
+        // not either (RFC 6125). The two must not be merged.
+        let tls_hosts = std::collections::BTreeSet::from(["*.example.com".to_string()]);
+        assert!(crate::tls_covers(&tls_hosts, "a.example.com"));
+        assert!(!crate::tls_covers(&tls_hosts, "a.b.example.com"));
+        assert!(wildcard_covers("*.example.com", "a.b.example.com"));
     }
 
     #[test]
@@ -2723,8 +2834,47 @@ mod tests {
             host_intersection("test.example.com", "*.example.com").as_deref(),
             Some("test.example.com")
         );
+        // Several labels under the wildcard, either side.
+        assert_eq!(
+            host_intersection("foo.bar.wildcard.io", "*.wildcard.io").as_deref(),
+            Some("foo.bar.wildcard.io")
+        );
+        assert_eq!(
+            host_intersection("*.com", "abc.example.com").as_deref(),
+            Some("abc.example.com")
+        );
+        // Two wildcards: the deeper one, whichever side carries it.
+        assert_eq!(
+            host_intersection("*.com", "*.example.com").as_deref(),
+            Some("*.example.com")
+        );
+        assert_eq!(
+            host_intersection("*.foo.example.com", "*.example.com").as_deref(),
+            Some("*.foo.example.com")
+        );
         // Incompatible → empty intersection.
         assert_eq!(host_intersection("a.example.com", "b.example.com"), None);
         assert_eq!(host_intersection("*.example.com", "example.com"), None);
+        assert_eq!(host_intersection("example.com", "*.example.com"), None);
+        assert_eq!(host_intersection("*.example.com", "*.example.net"), None);
+        assert_eq!(
+            host_intersection("*.a.example.com", "*.b.example.com"),
+            None
+        );
+    }
+
+    #[test]
+    fn route_hostnames_narrowed_to_one_name_are_listed_once() {
+        let routes =
+            ["*.com", "*.example.com", "a.b.example.com", "example.net"].map(str::to_string);
+        assert_eq!(
+            effective_hostnames(Some(&routes), Some("*.example.com")),
+            ["*.example.com", "a.b.example.com"]
+        );
+        assert_eq!(
+            effective_hostnames(Some(&routes), Some("a.b.example.com")),
+            ["a.b.example.com"]
+        );
+        assert!(effective_hostnames(Some(&routes), Some("example.org")).is_empty());
     }
 }
