@@ -4,6 +4,42 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## Status conditions written by other controllers are kept
+
+The controller wrote each `conditions` list of a GatewayClass, a Gateway and
+its listeners back with its own conditions only, so a condition of another
+type — set by a policy controller, an audit tool or the Gateway API
+conformance suite — was deleted the next time the controller updated that
+object's status, which the Gateway API forbids. It now writes back the list it
+read: the condition types the Gateway API defines at that level (`Accepted`,
+`Programmed`, `ResolvedRefs`, and the ones it does not write, such as `Ready`
+or `SupportedVersion`) are its own, updated in place or removed when it does
+not set them, and every other condition, domain-prefixed or unknown to the
+API, is written back exactly as it was read, in its place, `lastTransitionTime`
+spelling included; the same holds inside one of its own route
+`status.parents[]` entries, including one whose `parentRef` leaves out the
+group, kind or namespace the Gateway API defaults, and for the entries of other
+controllers.
+
+A domain-prefixed or unknown condition that a previous controller left on an
+object is therefore no longer cleared. To drop one, remove it by hand, giving
+its position in the list:
+
+```sh
+kubectl patch gateway <name> -n <namespace> --subresource=status --type=json \
+  -p '[{"op":"remove","path":"/status/conditions/<index>"}]'
+```
+
+When other controllers' conditions leave no room for the controller's own
+under the CRD's limit of eight per list, its status write is refused with a
+warning naming them, instead of being sent.
+
+The GatewayClass write is now conditional on the version it read, like the
+Gateway and route writes already were. When another writer, another replica of
+this controller included, updates that status in between, the controller reads
+it again and merges into it, up to three attempts. Beyond removing leftovers
+you do not want, nothing to do.
+
 ## Sōzu 2.3.7
 
 The chart deploys Sōzu 2.3.7 and the controller links the matching command library.

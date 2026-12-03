@@ -9,6 +9,17 @@
 //! re-trigger a reconcile. **Best-effort:** every failure is logged, never
 //! propagated, so status reporting can never break routing.
 //!
+//! **Read-merge-write:** what this controller does not own is written back
+//! exactly as it was read, in its place: a condition of a type the Gateway API
+//! does not define at that level — on a GatewayClass, a Gateway, a listener or
+//! our own route parent entry — and a route parent entry of another controller
+//! or instance (see [`RawCondition`] and [`build_conditions`]). The types the
+//! API defines are ours, and one we no longer want is removed. Every write
+//! carries the `resourceVersion` it was merged against, so it cannot land on a
+//! newer version and drop what that version added; a conflict is merged again
+//! from a fresh read (by the route and GatewayClass writers at once, by the
+//! next pass for the Gateway).
+//!
 //! The route writer is generic over the route kind. Every Gateway API route
 //! carries the same `status.parents[]` shape, but kopium generates a separate
 //! `…Status` / `…StatusParents` / `…StatusParentsParentRef` triple per kind with
@@ -21,21 +32,18 @@ use std::sync::Arc;
 use crate::scope::GatewayScope;
 use k8s_openapi::api::core::v1::Service;
 use k8s_openapi::api::networking::v1::{Ingress, IngressLoadBalancerIngress};
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
-use kube::api::{Patch, PatchParams};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
+use kube::api::{ApiResource, DynamicObject, Patch, PatchParams};
 use kube::core::NamespaceResourceScope;
 use kube::{Api, Client, Resource};
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use tracing::{debug, warn};
 
 use sozu_gw_builder::{
     GatewayClassResult, GatewayResult, IngressResult, Inputs, Problem, RouteKind, RouteResult,
 };
-use sozu_gw_gateway_api::gateway::{
-    GatewayStatusAddresses, GatewayStatusListeners, GatewayStatusListenersSupportedKinds,
-};
+use sozu_gw_gateway_api::gateway::{GatewayStatusAddresses, GatewayStatusListenersSupportedKinds};
 use sozu_gw_gateway_api::gatewayclass::GatewayClassStatusSupportedFeatures;
 use sozu_gw_gateway_api::{Gateway, GatewayClass, HttpRoute, TcpRoute, UdpRoute};
 
@@ -118,8 +126,102 @@ fn now() -> Time {
     Time(k8s_openapi::jiff::Timestamp::now())
 }
 
-/// Build conditions, reusing the previous `lastTransitionTime` when a condition's
-/// observable fields are unchanged (so repeated writes are byte-identical).
+/// The condition types the Gateway API defines on a GatewayClass, a Gateway, a
+/// Gateway listener and a route's parent entry (the `…ConditionType` constants
+/// of `apis/v1`, deprecated and reserved ones included). Those are the
+/// implementation's to write, so on an object this controller reconciles they
+/// are this controller's, whether or not it writes them today: one that a pass
+/// does not want is removed, so a condition written only some of the time
+/// goes away with its cause, and one left by a previous implementation of the
+/// object or by another build is cleared. Any other type — domain-prefixed,
+/// or unknown to the API — is another controller's, and [`build_conditions`]
+/// keeps it.
+const GATEWAY_CLASS_CONDITIONS: &[&str] = &["Accepted", "SupportedVersion"];
+const GATEWAY_CONDITIONS: &[&str] = &[
+    "Accepted",
+    "AddressesAssigned",
+    "InsecureFrontendValidationMode",
+    "Programmed",
+    "Ready",
+    "ResolvedRefs",
+    "Scheduled",
+];
+const LISTENER_CONDITIONS: &[&str] = &[
+    "Accepted",
+    "Conflicted",
+    "Detached",
+    "OverlappingTLSConfig",
+    "Programmed",
+    "Ready",
+    "ResolvedRefs",
+];
+const ROUTE_PARENT_CONDITIONS: &[&str] = &["Accepted", "PartiallyInvalid", "ResolvedRefs"];
+
+/// The CRDs cap every one of those `conditions` lists at eight entries.
+const MAX_CONDITIONS: usize = 8;
+
+/// A status condition as the apiserver holds it, never decoded into
+/// `metav1.Condition`: that type re-spells `lastTransitionTime` in whole
+/// seconds, UTC, so a condition another controller owns, written with a
+/// fraction of a second or an offset, would go back changed whenever we write
+/// the list it sits in, which the Gateway API forbids. Kept as read, every
+/// condition we do not own is written back as it was, and ours keep the
+/// transition time they hold.
+type RawCondition = Value;
+
+/// The `type` of a condition as read.
+fn condition_type(condition: &RawCondition) -> Option<&str> {
+    condition.get("type").and_then(Value::as_str)
+}
+
+/// The list at `key` of a raw object or list entry, as read; `None` when the
+/// key is absent (or not a list, which the CRDs rule out).
+fn raw_list<'a>(object: Option<&'a Value>, key: &str) -> Option<&'a [Value]> {
+    object?.get(key)?.as_array().map(Vec::as_slice)
+}
+
+/// Whether a status list as read already holds `ours`, an absent list
+/// reading as an empty one.
+fn list_unchanged<T: Serialize>(current: Option<&[Value]>, ours: &[T]) -> bool {
+    let current = current.unwrap_or_default();
+    current.len() == ours.len()
+        && current
+            .iter()
+            .zip(ours)
+            .all(|(current, ours)| serde_json::to_value(ours).is_ok_and(|ours| *current == ours))
+}
+
+/// The `Api` the status writers read and patch `K` through: untyped, so the
+/// status comes back as the apiserver holds it and nothing this controller
+/// does not own is re-encoded on its way back (see [`RawCondition`]).
+fn raw_api<K>(client: &Client, namespace: Option<&str>) -> Api<DynamicObject>
+where
+    K: Resource,
+    K::DynamicType: Default,
+{
+    let resource = ApiResource::erase::<K>(&K::DynamicType::default());
+    match namespace {
+        Some(namespace) => Api::namespaced_with(client.clone(), namespace, &resource),
+        None => Api::all_with(client.clone(), &resource),
+    }
+}
+
+/// The whole `conditions` list to write back: `current` with our conditions
+/// merged in, reusing the previous `lastTransitionTime`, as read, when a
+/// condition's observable fields are unchanged (so repeated writes are
+/// byte-identical).
+///
+/// `level` names the types this controller is responsible for on that object
+/// (one of the lists above; a type in `desired` is ours too), and `desired`
+/// holds every one of them this pass wants, in a single call: a type of the
+/// level that is not in it is removed. A condition of any other type belongs
+/// to someone else: the Gateway API forbids removing, changing or reordering
+/// it, so it is carried through in place exactly as read. Ours replace the
+/// entry of their type where it stands and the missing ones are appended, so a
+/// list that already holds what we want comes back equal and the caller's
+/// no-op guard holds whatever the foreign entries are. A JSON merge patch
+/// replaces an array whole, which is why the merged list, not ours alone, is
+/// what gets sent.
 ///
 /// `observed_generation` is set to the object's `metadata.generation`: the Gateway
 /// API requires every condition to carry it, and conformance checks that it tracks
@@ -127,35 +229,85 @@ fn now() -> Time {
 /// flips — a generation bump alone updates `observedGeneration` without resetting
 /// the transition time.
 fn build_conditions(
+    level: &[&str],
     desired: &[Desired],
-    current: Option<&[Condition]>,
+    current: Option<&[RawCondition]>,
     generation: Option<i64>,
-) -> Vec<Condition> {
-    desired
-        .iter()
-        .map(|d| {
-            let status = if d.status { "True" } else { "False" }.to_string();
-            let previous = current.and_then(|cs| cs.iter().find(|c| c.type_ == d.type_));
-            let last_transition_time = match previous {
-                Some(p) if p.status == status && p.reason == d.reason && p.message == d.message => {
-                    p.last_transition_time.clone()
-                }
-                _ => now(),
-            };
-            Condition {
-                type_: d.type_.to_string(),
-                status,
-                reason: d.reason.to_string(),
-                message: d.message.clone(),
-                last_transition_time,
-                observed_generation: generation,
+) -> Vec<RawCondition> {
+    let current = current.unwrap_or_default();
+    let ours = |d: &Desired| {
+        let status = if d.status { "True" } else { "False" };
+        let last_transition_time = current
+            .iter()
+            .find(|c| condition_type(c) == Some(d.type_))
+            .filter(|p| {
+                p["status"] == status && p["reason"] == d.reason && p["message"] == d.message
+            })
+            .and_then(|p| p.get("lastTransitionTime"))
+            .cloned()
+            .unwrap_or_else(|| json!(now()));
+        let mut condition = json!({
+            "type": d.type_,
+            "status": status,
+            "reason": d.reason,
+            "message": d.message,
+            "lastTransitionTime": last_transition_time,
+        });
+        if let Some(generation) = generation {
+            condition["observedGeneration"] = json!(generation);
+        }
+        condition
+    };
+    let mut written: Vec<&str> = Vec::with_capacity(desired.len());
+    let mut merged = Vec::with_capacity(current.len().max(desired.len()));
+    for condition in current {
+        let type_ = condition_type(condition);
+        match desired.iter().find(|d| Some(d.type_) == type_) {
+            Some(d) if !written.contains(&d.type_) => {
+                written.push(d.type_);
+                merged.push(ours(d));
             }
-        })
-        .collect()
+            // A second entry of one of our types (the CRD keys the list on
+            // `type`, so only a hand-edited object could hold one): merged
+            // into the first, never written twice.
+            Some(_) => {}
+            // Ours, and no longer wanted.
+            None if type_.is_some_and(|t| level.contains(&t)) => {}
+            None => merged.push(condition.clone()),
+        }
+    }
+    for d in desired.iter().filter(|d| !written.contains(&d.type_)) {
+        merged.push(ours(d));
+    }
+    merged
 }
 
-fn conditions_equal(a: &[Condition], b: &[Condition]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x == y)
+/// A merged list the apiserver would refuse for its length, told as such.
+///
+/// Only conditions of other controllers can crowd ours out (ours are at most
+/// one per type of the level, and no level defines eight), and those are never
+/// removed to make room, so the write cannot succeed until their owner removes
+/// some. The apiserver's refusal names only the count, so the writer refuses
+/// with this instead of sending the patch.
+fn crowded_out(level: &[&str], conditions: &[RawCondition], at: &str) -> Result<(), kube::Error> {
+    if conditions.len() <= MAX_CONDITIONS {
+        return Ok(());
+    }
+    let foreign: Vec<&str> = conditions
+        .iter()
+        .filter_map(condition_type)
+        .filter(|t| !level.contains(t))
+        .collect();
+    Err(kube::Error::Service(Box::new(std::io::Error::other(
+        format!(
+            "{at} would hold {} conditions, over the CRD's limit of {MAX_CONDITIONS}: the {} \
+             written by other controllers ({}) are never removed, so ours cannot be written \
+             until some of them are",
+            conditions.len(),
+            foreign.len(),
+            foreign.join(", ")
+        ),
+    ))))
 }
 
 /// The Gateway API features published in `GatewayClass.status.supportedFeatures`.
@@ -182,77 +334,105 @@ const SUPPORTED_FEATURES: &[&str] = &[];
 /// equal to an empty list: "we claim nothing" is a statement and has to be
 /// published once, or the field would stay absent forever.
 fn features_equal(
-    current: Option<&[GatewayClassStatusSupportedFeatures]>,
+    current: Option<&[Value]>,
     desired: &[GatewayClassStatusSupportedFeatures],
 ) -> bool {
-    current.is_some_and(|f| {
-        f.len() == desired.len() && f.iter().zip(desired).all(|(a, b)| a.name == b.name)
-    })
+    current.is_some() && list_unchanged(current, desired)
 }
 
 async fn write_gatewayclass(client: &Client, gc: &GatewayClassResult) -> Result<(), kube::Error> {
-    let api: Api<GatewayClass> = Api::all(client.clone());
-    let current = api.get(&gc.name).await?;
-    let cur = current
-        .status
-        .as_ref()
-        .and_then(|s| s.conditions.as_deref());
-    let desired = build_conditions(
-        &[Desired {
-            type_: "Accepted",
-            status: true,
-            reason: "Accepted",
-            message: "Accepted by sozu-gateway".to_string(),
-        }],
-        cur,
-        current.metadata.generation,
-    );
+    let api = raw_api::<GatewayClass>(client, None);
     let features: Vec<GatewayClassStatusSupportedFeatures> = SUPPORTED_FEATURES
         .iter()
         .map(|name| GatewayClassStatusSupportedFeatures {
             name: name.to_string(),
         })
         .collect();
-    // The no-op guard has to cover the features too. Comparing conditions alone
-    // means a list changed by a version bump — the whole reason it is versioned
-    // against the run log — would be computed and then never written, because
-    // the conditions it travels with did not move.
-    let features_unchanged = features_equal(
-        current
-            .status
-            .as_ref()
-            .and_then(|s| s.supported_features.as_deref()),
-        &features,
-    );
-    if cur.is_some_and(|c| conditions_equal(&desired, c)) && features_unchanged {
-        return Ok(());
+    let mut conflicts = 0;
+    loop {
+        let current = api.get(&gc.name).await?;
+        let status = current.data.get("status");
+        let cur = raw_list(status, "conditions");
+        let desired = build_conditions(
+            GATEWAY_CLASS_CONDITIONS,
+            &[Desired {
+                type_: "Accepted",
+                status: true,
+                reason: "Accepted",
+                message: "Accepted by sozu-gateway".to_string(),
+            }],
+            cur,
+            current.metadata.generation,
+        );
+        // The no-op guard has to cover the features too. Comparing conditions
+        // alone means a list changed by a version bump — the whole reason it is
+        // versioned against the run log — would be computed and then never
+        // written, because the conditions it travels with did not move.
+        let features_unchanged = features_equal(raw_list(status, "supportedFeatures"), &features);
+        if cur == Some(desired.as_slice()) && features_unchanged {
+            return Ok(());
+        }
+        crowded_out(GATEWAY_CLASS_CONDITIONS, &desired, "status.conditions")?;
+        // `desired` is the merged list, so a write that lands on a newer
+        // version would put back what that version removed or drop what it
+        // added. The precondition makes such a write fail instead.
+        let version = current.metadata.resource_version.as_ref().ok_or_else(|| {
+            kube::Error::Service(Box::new(std::io::Error::other(
+                "GatewayClass has no resourceVersion",
+            )))
+        })?;
+        let patch = json!({
+            "metadata": { "resourceVersion": version },
+            "status": { "conditions": desired, "supportedFeatures": features },
+        });
+        match api
+            .patch_status(&gc.name, &PatchParams::default(), &Patch::Merge(&patch))
+            .await
+        {
+            Err(kube::Error::Api(error)) if error.code == 409 && conflicts < 2 => {
+                conflicts += 1;
+                // Someone wrote between GET and PATCH — most often another
+                // replica, writing this same status, which every replica of
+                // the default instance does. Re-read and merge again: what it
+                // wrote is then usually what we want, and the pass ends there,
+                // with at most three attempts in all.
+            }
+            Err(error) => return Err(error),
+            Ok(_) => {
+                debug!(name = %gc.name, "GatewayClass status updated");
+                return Ok(());
+            }
+        }
     }
-    let patch = json!({ "status": { "conditions": desired, "supportedFeatures": features } });
-    api.patch_status(&gc.name, &PatchParams::default(), &Patch::Merge(&patch))
-        .await?;
-    debug!(name = %gc.name, "GatewayClass status updated");
-    Ok(())
+}
+
+/// One `Gateway.status.listeners[]` entry as written: kopium's
+/// `GatewayStatusListeners`, its conditions kept as read (see [`RawCondition`]).
+#[derive(Debug, Serialize)]
+struct ListenerStatus {
+    name: String,
+    #[serde(rename = "supportedKinds")]
+    supported_kinds: Vec<GatewayStatusListenersSupportedKinds>,
+    #[serde(rename = "attachedRoutes")]
+    attached_routes: i32,
+    conditions: Vec<RawCondition>,
 }
 
 /// Build `Gateway.status.listeners[]`, reusing each listener condition's previous
 /// `lastTransitionTime` (matched by listener name) so repeated writes are stable.
 fn build_listeners_status(
     gw: &GatewayResult,
-    current: &Gateway,
+    current: &DynamicObject,
     generation: Option<i64>,
-) -> Vec<GatewayStatusListeners> {
-    let cur_listeners = current
-        .status
-        .as_ref()
-        .and_then(|s| s.listeners.as_deref())
-        .unwrap_or_default();
+) -> Vec<ListenerStatus> {
+    let cur_listeners = raw_list(current.data.get("status"), "listeners").unwrap_or_default();
     gw.listeners
         .iter()
         .map(|l| {
             let prev = cur_listeners
                 .iter()
-                .find(|cl| cl.name == l.name)
-                .map(|cl| cl.conditions.as_slice());
+                .find(|cl| cl["name"] == l.name)
+                .and_then(|cl| raw_list(Some(cl), "conditions"));
             // Problems that name this listener carry the user-facing detail
             // for its False conditions.
             let listener_problems: Vec<&Problem> = gw
@@ -261,6 +441,7 @@ fn build_listeners_status(
                 .filter(|p| p.listener() == Some(l.name.as_str()))
                 .collect();
             let conditions = build_conditions(
+                LISTENER_CONDITIONS,
                 &[
                     Desired {
                         type_: "Accepted",
@@ -315,17 +496,16 @@ fn build_listeners_status(
                 prev,
                 generation,
             );
-            GatewayStatusListeners {
+            ListenerStatus {
                 name: l.name.clone(),
-                supported_kinds: Some(
-                    l.supported_kinds
-                        .iter()
-                        .map(|k| GatewayStatusListenersSupportedKinds {
-                            group: Some(GW_GROUP.to_string()),
-                            kind: k.clone(),
-                        })
-                        .collect(),
-                ),
+                supported_kinds: l
+                    .supported_kinds
+                    .iter()
+                    .map(|k| GatewayStatusListenersSupportedKinds {
+                        group: Some(GW_GROUP.to_string()),
+                        kind: k.clone(),
+                    })
+                    .collect(),
                 attached_routes: l.attached_routes,
                 conditions,
             }
@@ -335,15 +515,13 @@ fn build_listeners_status(
 
 fn build_gateway_conditions(
     gw: &GatewayResult,
-    current: &Gateway,
+    current: &DynamicObject,
     awaiting_address: bool,
-) -> Vec<Condition> {
-    let cur = current
-        .status
-        .as_ref()
-        .and_then(|s| s.conditions.as_deref());
+) -> Vec<RawCondition> {
+    let cur = raw_list(current.data.get("status"), "conditions");
     let all_problems: Vec<&Problem> = gw.problems.iter().collect();
     build_conditions(
+        GATEWAY_CONDITIONS,
         &[
             Desired {
                 type_: "Accepted",
@@ -386,40 +564,38 @@ async fn write_gateway(
 ) -> Result<(), kube::Error> {
     let awaiting_address = published.pending();
     let addresses = published.addresses();
-    let api: Api<Gateway> = Api::namespaced(client.clone(), &gw.namespace);
+    let api = raw_api::<Gateway>(client, Some(&gw.namespace));
     let current = api.get(&gw.name).await?;
     if current.metadata.uid != gw.uid {
         // A Gateway recreated after the build belongs to a different worker.
         // Its name alone must not inherit the previous instance's addresses.
         return Ok(());
     }
-    let cur = current
-        .status
-        .as_ref()
-        .and_then(|s| s.conditions.as_deref());
+    let status = current.data.get("status");
+    let cur = raw_list(status, "conditions");
     let desired = build_gateway_conditions(gw, &current, awaiting_address);
     let listeners = build_listeners_status(gw, &current, current.metadata.generation);
     // Publish the LoadBalancer address into the Gateway's status (what
     // external-dns's gateway-httproute source reads). Skipped when there is no
     // address yet. Scope alone cannot attribute an old address to a previous
     // instance; preserve it while Programmed=False signals the pending state.
-    let cur_addresses = current
-        .status
-        .as_ref()
-        .and_then(|s| s.addresses.as_deref())
-        .unwrap_or_default();
-    let cur_listeners = current
-        .status
-        .as_ref()
-        .and_then(|s| s.listeners.as_deref())
-        .unwrap_or_default();
-    let addresses_unchanged = addresses.is_empty()
-        || serde_json::to_value(cur_addresses).ok() == serde_json::to_value(addresses).ok();
-    let listeners_unchanged =
-        serde_json::to_value(cur_listeners).ok() == serde_json::to_value(&listeners).ok();
-    let conditions_unchanged = cur.is_some_and(|c| conditions_equal(&desired, c));
+    let addresses_unchanged =
+        addresses.is_empty() || list_unchanged(raw_list(status, "addresses"), addresses);
+    let listeners_unchanged = list_unchanged(raw_list(status, "listeners"), &listeners);
+    // Both condition lists, the Gateway's and each listener's, are merged ones
+    // that carry other controllers' conditions as read: only ours can differ,
+    // so a foreign write alone never makes this pass patch.
+    let conditions_unchanged = cur == Some(desired.as_slice());
     if conditions_unchanged && addresses_unchanged && listeners_unchanged {
         return Ok(());
+    }
+    crowded_out(GATEWAY_CONDITIONS, &desired, "status.conditions")?;
+    for listener in &listeners {
+        crowded_out(
+            LISTENER_CONDITIONS,
+            &listener.conditions,
+            &format!("the conditions of listener {}", listener.name),
+        )?;
     }
     let mut status = serde_json::Map::new();
     status.insert("conditions".to_string(), json!(desired));
@@ -545,11 +721,13 @@ pub(crate) fn gateway_addresses(svc: &Service) -> Vec<GatewayStatusAddresses> {
 ///
 /// kopium emits a distinct struct per kind with no trait in common, so this is
 /// the controller-side neutral one. It serialises to byte-identical JSON (same
-/// field names, same `skip_serializing_if`), which is what makes it usable both
-/// as what we read the current status into and as what we patch back.
+/// field names, same `skip_serializing_if`, conditions kept as read, see
+/// [`RawCondition`]), which is what makes it usable both as what we read the
+/// current status into and as what we patch back: an entry of another
+/// controller goes back as it was read.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RouteParentStatus {
-    pub conditions: Vec<Condition>,
+    pub conditions: Vec<RawCondition>,
     #[serde(rename = "controllerName")]
     pub controller_name: String,
     #[serde(rename = "parentRef")]
@@ -560,6 +738,8 @@ pub struct RouteParentStatus {
 /// reference, `sectionName` and `port` included: a route may legally name the
 /// same Gateway several times, once per listener, and each of those parentRefs
 /// gets its own entry. Matching on `(name, namespace)` alone collapses them.
+/// Two spellings of one reference are one identity, see
+/// [`RouteParentRef::same_parent`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RouteParentRef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -579,18 +759,40 @@ pub struct RouteParentRef {
     pub section_name: Option<String>,
 }
 
+impl RouteParentRef {
+    /// Whether two references on one route name the same parent once the
+    /// Gateway API's defaults fill what either leaves out: the Gateway group
+    /// and kind, and the route's own namespace (the same defaults
+    /// [`GatewayScope::owns_parent`] reads ownership with). `sectionName` and
+    /// `port` compare as given: leaving one out names the whole Gateway, not
+    /// a default listener. Literal equality would miss an entry of ours
+    /// written without its namespace while ownership claims it, so a fresh
+    /// entry would replace it and the conditions of other controllers in it
+    /// would be lost. Matched this way, it keeps its conditions and goes back
+    /// once with the reference spelled out, as we write every one of ours.
+    fn same_parent(&self, other: &RouteParentRef, route_namespace: &str) -> bool {
+        let same = |a: &Option<String>, b: &Option<String>, default: &str| {
+            a.as_deref().unwrap_or(default) == b.as_deref().unwrap_or(default)
+        };
+        same(&self.group, &other.group, GW_GROUP)
+            && same(&self.kind, &other.kind, "Gateway")
+            && same(&self.namespace, &other.namespace, route_namespace)
+            && self.name == other.name
+            && self.section_name == other.section_name
+            && self.port == other.port
+    }
+}
+
 /// A Gateway API route kind that reports per-parent status.
 ///
-/// The one thing a route object must offer the writer is its current
-/// `status.parents[]` — everything else (condition building, the loop-safety
-/// comparison, the patch) is kind-independent. Implementations are mechanical
-/// field copies rather than a serde round-trip so the compiler, not a runtime
-/// shape mismatch, catches a generated struct that drifts.
+/// The writer reads the route it patches untyped (see [`RawCondition`]), so
+/// the one thing a *cached* route object must offer is whether it holds an
+/// entry of ours: a route whose last parent left still needs that entry
+/// pruned. Everything else (condition building, the loop-safety comparison,
+/// the patch) is kind-independent.
 pub trait RouteParents {
-    fn route_parents(&self) -> Vec<RouteParentStatus>;
-    /// Whether any existing entry is ours, without materialising the parents.
-    /// Most cached routes belong to another instance, so the pruning check runs
-    /// far more often than the copy that follows it.
+    /// Whether any existing entry is ours. Most cached routes belong to
+    /// another instance, so the check runs far more often than a write.
     fn has_owned_parent(
         &self,
         controller_name: &str,
@@ -605,25 +807,6 @@ pub trait RouteParents {
 macro_rules! impl_route_parents {
     ($kind:ty) => {
         impl RouteParents for $kind {
-            fn route_parents(&self) -> Vec<RouteParentStatus> {
-                self.status
-                    .iter()
-                    .flat_map(|s| s.parents.iter())
-                    .map(|p| RouteParentStatus {
-                        conditions: p.conditions.clone(),
-                        controller_name: p.controller_name.clone(),
-                        parent_ref: RouteParentRef {
-                            group: p.parent_ref.group.clone(),
-                            kind: p.parent_ref.kind.clone(),
-                            name: p.parent_ref.name.clone(),
-                            namespace: p.parent_ref.namespace.clone(),
-                            port: p.parent_ref.port,
-                            section_name: p.parent_ref.section_name.clone(),
-                        },
-                    })
-                    .collect()
-            }
-
             fn has_owned_parent(
                 &self,
                 controller_name: &str,
@@ -650,7 +833,8 @@ impl_route_parents!(TcpRoute);
 impl_route_parents!(UdpRoute);
 
 /// The `status.parents[]` we want on a route: every entry owned by another
-/// controller or Gateway instance kept verbatim, plus our resolved parents.
+/// controller or Gateway instance kept as read, plus our resolved parents,
+/// each keeping the conditions of types other than ours that it already holds.
 /// Our instances sort only their own controller's entries. Foreign controllers
 /// retain their relative order, avoiding competing list-order conventions.
 ///
@@ -685,16 +869,18 @@ fn route_parents(
             port: parent.port,
             section_name: parent.section_name.clone(),
         };
-        // Matched on the full reference. Keying on (name, namespace) made two
-        // parentRefs to one Gateway that differ only by `sectionName` share a
-        // single entry: each pass rebuilt the second one against the first
-        // one's conditions, `lastTransitionTime` moved, the no-op guard never
-        // held, and the controller re-patched forever.
-        let existing = current
-            .iter()
-            .find(|p| p.controller_name == controller_name && p.parent_ref == parent_ref);
+        // Matched on the full reference, defaults applied. Keying on (name,
+        // namespace) made two parentRefs to one Gateway that differ only by
+        // `sectionName` share a single entry: each pass rebuilt the second one
+        // against the first one's conditions, `lastTransitionTime` moved, the
+        // no-op guard never held, and the controller re-patched forever.
+        let existing = current.iter().find(|p| {
+            p.controller_name == controller_name
+                && p.parent_ref.same_parent(&parent_ref, &route.namespace)
+        });
         let parent_problems: Vec<&Problem> = parent.problems.iter().collect();
         let conditions = build_conditions(
+            ROUTE_PARENT_CONDITIONS,
             &[
                 Desired {
                     type_: "Accepted",
@@ -837,21 +1023,26 @@ async fn write_route<K>(
     scope: &GatewayScope,
 ) -> Result<(), kube::Error>
 where
-    K: RouteParents + Resource<Scope = NamespaceResourceScope> + Clone + DeserializeOwned,
-    K: std::fmt::Debug,
+    K: Resource<Scope = NamespaceResourceScope>,
     K::DynamicType: Default,
 {
     let route = &update.route;
-    let api: Api<K> = Api::namespaced(client.clone(), &route.namespace);
+    let api = raw_api::<K>(client, Some(&route.namespace));
     let mut conflicts = 0;
     loop {
         let current = api.get(&route.name).await?;
-        if current.meta().generation != update.generation || current.meta().uid != route.uid {
+        if current.metadata.generation != update.generation || current.metadata.uid != route.uid {
             // The watch will rebuild the changed or recreated route. Reusing
             // this stale result would claim to have observed an unseen spec.
             return Ok(());
         }
-        let current_parents = current.route_parents();
+        let current_parents: Vec<RouteParentStatus> =
+            match current.data.get("status").and_then(|s| s.get("parents")) {
+                Some(parents) => {
+                    serde_json::from_value(parents.clone()).map_err(kube::Error::SerdeError)?
+                }
+                None => Vec::new(),
+            };
         let parents = route_parents(
             controller_name,
             route,
@@ -862,7 +1053,17 @@ where
         if current_parents == parents {
             return Ok(());
         }
-        let version = current.meta().resource_version.as_ref().ok_or_else(|| {
+        for parent in parents
+            .iter()
+            .filter(|p| p.controller_name == controller_name)
+        {
+            crowded_out(
+                ROUTE_PARENT_CONDITIONS,
+                &parent.conditions,
+                &format!("the conditions of parent {}", parent.parent_ref.name),
+            )?;
+        }
+        let version = current.metadata.resource_version.as_ref().ok_or_else(|| {
             kube::Error::Service(Box::new(std::io::Error::other(
                 "route has no resourceVersion",
             )))
@@ -963,7 +1164,13 @@ async fn write_one_ingress(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
     use sozu_gw_builder::RouteParentResult;
+
+    /// A condition as `metav1.Condition`, to read its fields in assertions.
+    fn typed(condition: &RawCondition) -> Condition {
+        serde_json::from_value(condition.clone()).unwrap()
+    }
 
     fn parent(section: Option<&str>, accepted: bool) -> RouteParentResult {
         RouteParentResult {
@@ -1061,20 +1268,20 @@ mod tests {
                 Some(3),
                 &GatewayScope::default(),
             );
-            let accepted = &status_for_section(&parents, "shared").conditions[0];
+            let accepted = typed(&status_for_section(&parents, "shared").conditions[0]);
             assert_eq!(accepted.status, "True");
             assert_eq!(accepted.reason, "Accepted");
             assert!(accepted.message.contains(&format!("{protocol} port 5432")));
             assert!(accepted.message.contains("other/older"));
             assert!(accepted.message.contains("does not receive traffic"));
             for parent in &parents {
-                let refs = &parent.conditions[1];
+                let refs = typed(&parent.conditions[1]);
                 assert_eq!(refs.status, "True");
                 assert_eq!(refs.reason, "ResolvedRefs");
                 assert_eq!(refs.message, "All backend references resolved");
             }
             assert_eq!(
-                status_for_section(&parents, "dedicated").conditions[0].message,
+                status_for_section(&parents, "dedicated").conditions[0]["message"],
                 "Route accepted by sozu-gateway"
             );
         }
@@ -1124,12 +1331,12 @@ mod tests {
             Some(1),
             &GatewayScope::default(),
         );
-        let accepted = &parents[0].conditions[0];
+        let accepted = typed(&parents[0].conditions[0]);
         assert_eq!(
             (accepted.status.as_str(), accepted.reason.as_str()),
             ("True", "Accepted")
         );
-        let refs = &parents[0].conditions[1];
+        let refs = typed(&parents[0].conditions[1]);
         assert_eq!(refs.status, "False");
         assert_eq!(refs.reason, "UnsupportedProtocol");
         assert!(
@@ -1161,11 +1368,11 @@ mod tests {
             Some(3),
             &GatewayScope::default(),
         );
-        let accepted = &parents[0].conditions[0];
+        let accepted = typed(&parents[0].conditions[0]);
         assert_eq!(accepted.status, "True");
         assert_eq!(accepted.reason, "Accepted");
         assert_eq!(accepted.message, "Route accepted by sozu-gateway");
-        let refs = &parents[0].conditions[1];
+        let refs = typed(&parents[0].conditions[1]);
         assert_eq!(refs.status, "False");
         assert_eq!(refs.reason, "BackendNotFound");
         assert!(refs.message.contains("missing-backend"));
@@ -1186,8 +1393,7 @@ mod tests {
         r.kind = RouteKind::TcpRoute;
         let mut first = route_parents(controller, &r, &[], Some(3), &GatewayScope::default());
         for condition in &mut first[0].conditions {
-            condition.last_transition_time =
-                serde_json::from_value(json!("2026-01-01T00:00:00Z")).unwrap();
+            condition["lastTransitionTime"] = json!("2026-01-01T00:00:00Z");
         }
         r.parents[0].problems.reverse();
         let duplicate = r.parents[0].problems[0].clone();
@@ -1215,13 +1421,13 @@ mod tests {
         let cleared = route_parents(controller, &r, &first, Some(3), &GatewayScope::default());
         let first_shared = status_for_section(&first, "shared");
         let cleared_shared = status_for_section(&cleared, "shared");
-        let accepted = &cleared_shared.conditions[0];
+        let accepted = typed(&cleared_shared.conditions[0]);
         assert_eq!(accepted.status, "True");
         assert_eq!(accepted.reason, "Accepted");
         assert_eq!(accepted.message, "Route accepted by sozu-gateway");
         assert_ne!(
-            cleared_shared.conditions[0].message,
-            first_shared.conditions[0].message
+            cleared_shared.conditions[0]["message"],
+            first_shared.conditions[0]["message"]
         );
         assert_eq!(cleared_shared.conditions[1], first_shared.conditions[1]);
         assert_eq!(
@@ -1308,11 +1514,12 @@ mod tests {
             let infrastructure = parameters.then(|| json!({
                 "parametersRef": { "group": "invalid.io", "kind": "InvalidParameters", "name": "invalid" }
             }));
-            let mut current: Gateway = serde_json::from_value(json!({
+            let object = json!({
                 "metadata": { "name": "gw", "namespace": "demo", "generation": 3 },
                 "spec": { "gatewayClassName": "sozu", "listeners": listeners, "infrastructure": infrastructure }
-            }))
-            .unwrap();
+            });
+            let typed_gateway: Gateway = serde_json::from_value(object.clone()).unwrap();
+            let mut current: DynamicObject = serde_json::from_value(object).unwrap();
             let class: GatewayClass = serde_json::from_value(json!({
                 "metadata": { "name": "sozu" },
                 "spec": { "controllerName": "sozu.io/gateway-controller" }
@@ -1320,35 +1527,36 @@ mod tests {
             .unwrap();
             let inputs = sozu_gw_builder::Inputs {
                 gateway_classes: vec![std::sync::Arc::new(class)],
-                gateways: vec![std::sync::Arc::new(current.clone())],
+                gateways: vec![std::sync::Arc::new(typed_gateway)],
                 ..Default::default()
             };
             let result = sozu_gw_builder::build(&sozu_gw_builder::BuildConfig::default(), &inputs);
             let gateway = &result.gateways[0];
             let mut conditions = build_gateway_conditions(gateway, &current, awaiting_address);
-            assert_eq!(conditions[0].status, accepted);
-            assert_eq!(conditions[0].reason, reason);
-            assert_eq!(conditions[0].observed_generation, Some(3));
+            let (first, second) = (typed(&conditions[0]), typed(&conditions[1]));
+            assert_eq!(first.status, accepted);
+            assert_eq!(first.reason, reason);
+            assert_eq!(first.observed_generation, Some(3));
             if reason == "ListenersNotValid" {
-                assert!(conditions[0].message.contains("example.com/unsupported"));
+                assert!(first.message.contains("example.com/unsupported"));
             }
             if awaiting_address && gateway.programmed {
-                assert_eq!(conditions[1].status, "False");
-                assert_eq!(conditions[1].reason, "AddressNotAssigned");
+                assert_eq!(second.status, "False");
+                assert_eq!(second.reason, "AddressNotAssigned");
             }
             if parameters {
-                assert_eq!(conditions[1].status, "False");
-                assert_eq!(conditions[1].reason, "Invalid");
-                assert!(conditions[0]
+                assert_eq!(second.status, "False");
+                assert_eq!(second.reason, "Invalid");
+                assert!(first
                     .message
                     .contains("invalid.io/InvalidParameters demo/invalid"));
-                assert!(conditions[0].message.contains("not supported"));
+                assert!(first.message.contains("not supported"));
             }
 
             let mut listeners = build_listeners_status(gateway, &current, Some(3));
             for (listener, protocol) in listeners.iter().zip(&protocols) {
                 assert_eq!(
-                    listener.conditions[0].reason,
+                    listener.conditions[0]["reason"],
                     if *protocol != "HTTP" {
                         "UnsupportedProtocol"
                     } else if parameters {
@@ -1361,27 +1569,21 @@ mod tests {
 
             // Existing timestamps make accidental renewal visible even when
             // two reconciles run within the same clock tick.
-            let previous = Time("2000-01-01T00:00:00Z".parse().unwrap());
+            let previous = json!("2000-01-01T00:00:00Z");
             for condition in &mut conditions {
-                condition.last_transition_time = previous.clone();
+                condition["lastTransitionTime"] = previous.clone();
             }
             for listener in &mut listeners {
                 for condition in &mut listener.conditions {
-                    condition.last_transition_time = previous.clone();
+                    condition["lastTransitionTime"] = previous.clone();
                 }
             }
-            current.status = Some(
-                serde_json::from_value(json!({
-                    "conditions": conditions,
-                    "listeners": listeners
-                }))
-                .unwrap(),
-            );
+            current.data["status"] = json!({
+                "conditions": conditions,
+                "listeners": listeners
+            });
             let rebuilt = build_gateway_conditions(gateway, &current, awaiting_address);
-            assert!(
-                conditions_equal(&conditions, &rebuilt),
-                "reconciliation must be a no-op"
-            );
+            assert_eq!(conditions, rebuilt, "reconciliation must be a no-op");
             assert_eq!(
                 serde_json::to_value(&listeners).unwrap(),
                 serde_json::to_value(build_listeners_status(gateway, &current, Some(3))).unwrap()
@@ -1389,10 +1591,10 @@ mod tests {
 
             current.metadata.generation = Some(4);
             let updated = build_gateway_conditions(gateway, &current, awaiting_address);
-            assert!(!conditions_equal(&conditions, &updated));
+            assert_ne!(conditions, updated);
             for condition in updated {
-                assert_eq!(condition.observed_generation, Some(4));
-                assert_eq!(condition.last_transition_time, previous);
+                assert_eq!(condition["observedGeneration"], 4);
+                assert_eq!(condition["lastTransitionTime"], previous);
             }
         }
     }
@@ -1425,15 +1627,16 @@ mod tests {
                 owner: "victim/web".into(),
             }],
         }];
-        let programmed = |listeners: &[GatewayStatusListeners], index: usize| {
-            listeners[index]
-                .conditions
-                .iter()
-                .find(|c| c.type_ == "Programmed")
-                .cloned()
-                .expect("a Programmed condition")
+        let programmed = |listeners: &[ListenerStatus], index: usize| {
+            typed(
+                listeners[index]
+                    .conditions
+                    .iter()
+                    .find(|c| c["type"] == "Programmed")
+                    .expect("a Programmed condition"),
+            )
         };
-        let mut current: Gateway = serde_json::from_value(current_gateway()).unwrap();
+        let mut current: DynamicObject = serde_json::from_value(current_gateway()).unwrap();
         let first = build_listeners_status(&gw, &current, Some(1));
         let claimed = programmed(&first, 0);
         assert_eq!(
@@ -1455,7 +1658,7 @@ mod tests {
             "Listener programmed into Sōzu"
         );
 
-        current.status = Some(serde_json::from_value(json!({ "listeners": first })).unwrap());
+        current.data["status"] = json!({ "listeners": first });
         assert_eq!(
             serde_json::to_value(build_listeners_status(&gw, &current, Some(1))).unwrap(),
             serde_json::to_value(&first).unwrap(),
@@ -1485,16 +1688,16 @@ mod tests {
     /// the new list and then never write it.
     #[test]
     fn the_no_op_guard_notices_a_changed_feature_list() {
+        let read = |names: &[&str]| -> Vec<Value> {
+            names.iter().map(|name| json!({ "name": name })).collect()
+        };
         assert!(features_equal(
-            Some(&features(&["A", "B"])),
+            Some(&read(&["A", "B"])),
             &features(&["A", "B"])
         ));
+        assert!(!features_equal(Some(&read(&["A"])), &features(&["A", "B"])));
         assert!(!features_equal(
-            Some(&features(&["A"])),
-            &features(&["A", "B"])
-        ));
-        assert!(!features_equal(
-            Some(&features(&["A", "B"])),
+            Some(&read(&["A", "B"])),
             &features(&["A", "C"])
         ));
         // Never written before: `None` is not an empty list. Claiming nothing is
@@ -1828,7 +2031,11 @@ mod tests {
                         state.object = replacement;
                     }
                     let gateway = state.object["kind"] == "Gateway";
-                    let versioned = gateway || state.object["kind"] == "HTTPRoute";
+                    // Every status writer merges into what it read, so every
+                    // one of them must send the version it read.
+                    let versioned = gateway
+                        || state.object["kind"] == "HTTPRoute"
+                        || state.object["kind"] == "GatewayClass";
                     if versioned {
                         assert!(patch["metadata"]["resourceVersion"].is_string());
                     }
@@ -2145,5 +2352,581 @@ mod tests {
         .await;
         assert_eq!(state.lock().unwrap().gets, 1);
         assert_eq!(state.lock().unwrap().patches, 1);
+    }
+
+    /// A condition of a type another controller writes, as the conformance
+    /// suite seeds it (`GatewayPreserveForeignConditions`), but with a
+    /// `lastTransitionTime` that `metav1.Condition` would re-spell (a fraction
+    /// of a second and an offset, which the CRD's `date-time` admits), so every
+    /// test that expects one back unchanged checks it byte for byte.
+    fn foreign_condition(type_: &str, generation: i64) -> serde_json::Value {
+        json!({
+            "type": type_, "status": "True", "reason": "Seeded", "message": "",
+            "observedGeneration": generation,
+            "lastTransitionTime": "2026-01-01T01:00:00.123456+01:00"
+        })
+    }
+
+    fn conditions_of(value: &serde_json::Value) -> Vec<RawCondition> {
+        value.as_array().unwrap().clone()
+    }
+
+    fn desired(type_: &'static str, status: bool) -> Desired {
+        Desired {
+            type_,
+            status,
+            reason: if status { "Fine" } else { "Broken" },
+            message: String::new(),
+        }
+    }
+
+    /// The Gateway API forbids removing, changing or reordering a condition
+    /// whose type the implementation is not responsible for. Ours replace the
+    /// entry of their type where it stands, a missing one is appended, and the
+    /// result fed back is a fixed point that a foreign change alone never moves.
+    #[test]
+    fn foreign_conditions_keep_their_place_and_content() {
+        let first_foreign = foreign_condition("example.net/First", 7);
+        let last_foreign = foreign_condition("example.net/Last", 7);
+        let current = conditions_of(&json!([
+            first_foreign,
+            {
+                "type": "Accepted", "status": "Unknown", "reason": "Pending",
+                "message": "Waiting for controller", "lastTransitionTime": "1970-01-01T00:00:00Z"
+            },
+            last_foreign,
+        ]));
+        let ours = [desired("Accepted", true), desired("Programmed", false)];
+        let merged = build_conditions(GATEWAY_CONDITIONS, &ours, Some(&current), Some(2));
+        let types: Vec<&str> = merged.iter().filter_map(condition_type).collect();
+        assert_eq!(
+            types,
+            [
+                "example.net/First",
+                "Accepted",
+                "example.net/Last",
+                "Programmed"
+            ]
+        );
+        assert_eq!(
+            merged[0], current[0],
+            "foreign conditions are kept unchanged"
+        );
+        assert_eq!(
+            merged[2], current[2],
+            "foreign conditions are kept unchanged"
+        );
+        assert_eq!(
+            (&merged[1]["status"], &merged[1]["observedGeneration"]),
+            (&json!("True"), &json!(2))
+        );
+
+        assert_eq!(
+            build_conditions(GATEWAY_CONDITIONS, &ours, Some(&merged), Some(2)),
+            merged,
+            "a second pass is a no-op"
+        );
+        let mut moved = merged.clone();
+        moved[0]["status"] = json!("False");
+        moved[0]["reason"] = json!("Changed");
+        moved[2]["observedGeneration"] = json!(9);
+        assert_eq!(
+            build_conditions(GATEWAY_CONDITIONS, &ours, Some(&moved), Some(2)),
+            moved,
+            "another controller's write alone must not make us patch"
+        );
+
+        // A list the CRD would refuse (two entries of our type) is repaired
+        // in the first entry's place rather than carried over.
+        let mut doubled = merged.clone();
+        doubled.push(merged[1].clone());
+        assert_eq!(
+            build_conditions(GATEWAY_CONDITIONS, &ours, Some(&doubled), Some(2)),
+            merged
+        );
+    }
+
+    /// The parent entries we write on a route follow the same rule
+    /// (`RouteParentStatus.conditions`): a condition another controller added
+    /// to our entry stays where it is, across passes and condition changes.
+    #[test]
+    fn our_route_parent_entry_keeps_foreign_conditions() {
+        let controller = "sozu.io/gateway-controller";
+        let scope = GatewayScope::default();
+        let mut r = route(vec![parent(None, true)]);
+        let mut current = route_parents(controller, &r, &[], Some(1), &scope);
+        let foreign = foreign_condition("example.net/Policy", 1);
+        current[0].conditions.insert(1, foreign.clone());
+
+        assert_eq!(
+            route_parents(controller, &r, &current, Some(1), &scope),
+            current,
+            "a foreign condition in our entry must not make us patch"
+        );
+        r.parents[0].accepted = false;
+        let updated = route_parents(controller, &r, &current, Some(2), &scope);
+        let conditions = &updated[0].conditions;
+        assert_eq!(conditions.len(), 3);
+        assert_eq!(conditions[1], foreign);
+        assert_eq!(conditions[0]["type"], "Accepted");
+        assert_eq!(conditions[0]["status"], "False");
+        assert_eq!(conditions[2]["type"], "ResolvedRefs");
+        assert_eq!(conditions[2]["observedGeneration"], 2);
+    }
+
+    /// End to end through the writer, as `GatewayPreserveForeignConditions`
+    /// runs it: conditions seeded on the Gateway and on a listener survive our
+    /// first write, a no-op pass, a change of their own, and the write a
+    /// generation bump forces.
+    #[tokio::test]
+    async fn gateway_status_keeps_foreign_gateway_and_listener_conditions() {
+        let gateway_foreign = foreign_condition("example.net/GatewayCheck", 1);
+        let listener_foreign = foreign_condition("example.net/ListenerCheck", 1);
+        let mut current = current_gateway();
+        current["spec"]["listeners"] = json!([{ "name": "http", "protocol": "HTTP", "port": 80 }]);
+        current["status"]["conditions"] = json!([gateway_foreign]);
+        current["status"]["listeners"] = json!([{
+            "name": "http", "attachedRoutes": 0, "supportedKinds": [],
+            "conditions": [listener_foreign]
+        }]);
+        let mut gateway = gateway_result();
+        gateway.listeners = vec![sozu_gw_builder::ListenerStatus {
+            name: "http".into(),
+            supported_kinds: vec!["HTTPRoute".into()],
+            attached_routes: 0,
+            accepted: true,
+            accepted_reason: "Accepted",
+            programmed: true,
+            programmed_reason: "Programmed",
+            resolved_refs: true,
+            resolved_refs_reason: "ResolvedRefs",
+        }];
+        let (client, state) = mock_client(current, false, false);
+        let write = || write_gateway(&client, &gateway, &Publication::NotPublished);
+
+        write().await.unwrap();
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(state.patches, 1);
+            let status = &state.object["status"];
+            assert_eq!(status["conditions"][0], gateway_foreign);
+            assert_eq!(status["conditions"].as_array().unwrap().len(), 3);
+            assert_eq!(status["listeners"][0]["conditions"][0], listener_foreign);
+            assert_eq!(
+                status["listeners"][0]["conditions"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                4
+            );
+        }
+        write().await.unwrap();
+        assert_eq!(state.lock().unwrap().patches, 1, "a second pass is a no-op");
+
+        // Another controller rewrites its own conditions: nothing for us to do.
+        {
+            let mut state = state.lock().unwrap();
+            state.object["status"]["conditions"][0]["status"] = json!("False");
+            state.object["status"]["listeners"][0]["conditions"][0]["reason"] = json!("Moved");
+        }
+        write().await.unwrap();
+        assert_eq!(
+            state.lock().unwrap().patches,
+            1,
+            "a foreign change alone must not make us patch"
+        );
+
+        // A generation bump makes us write ours again, around theirs.
+        let (seeded_gateway, seeded_listener) = {
+            let mut state = state.lock().unwrap();
+            state.object["metadata"]["generation"] = json!(2);
+            (
+                state.object["status"]["conditions"][0].clone(),
+                state.object["status"]["listeners"][0]["conditions"][0].clone(),
+            )
+        };
+        write().await.unwrap();
+        let state = state.lock().unwrap();
+        assert_eq!(state.patches, 2);
+        let status = &state.object["status"];
+        assert_eq!(status["conditions"][0], seeded_gateway);
+        assert_eq!(status["listeners"][0]["conditions"][0], seeded_listener);
+        for condition in status["conditions"].as_array().unwrap()[1..]
+            .iter()
+            .chain(&status["listeners"][0]["conditions"].as_array().unwrap()[1..])
+        {
+            assert_eq!(condition["observedGeneration"], 2, "{condition}");
+        }
+    }
+
+    fn current_gatewayclass() -> serde_json::Value {
+        json!({
+            "apiVersion":"gateway.networking.k8s.io/v1","kind":"GatewayClass",
+            "metadata":{"name":"sozu","generation":1,"resourceVersion":"1"},
+            "spec":{"controllerName":"sozu.io/gateway-controller"},
+            "status":{"conditions":[foreign_condition("example.net/ClassCheck", 1)]}
+        })
+    }
+
+    /// The GatewayClass writer merges as the Gateway's does, and says which
+    /// version it merged against: a status written in between (here a foreign
+    /// condition added) is refused rather than overwritten, then merged into.
+    #[tokio::test]
+    async fn gatewayclass_status_keeps_foreign_conditions_and_is_versioned() {
+        let class = GatewayClassResult {
+            name: "sozu".into(),
+            accepted: true,
+        };
+        let (client, state) = mock_client(current_gatewayclass(), false, false);
+        write_gatewayclass(&client, &class).await.unwrap();
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(state.patches, 1);
+            assert_eq!(
+                state.last_patch.as_ref().unwrap()["metadata"],
+                json!({ "resourceVersion": "1" })
+            );
+            let conditions = state.object["status"]["conditions"].as_array().unwrap();
+            assert_eq!(conditions.len(), 2);
+            assert_eq!(
+                conditions[0],
+                foreign_condition("example.net/ClassCheck", 1)
+            );
+            assert_eq!(conditions[1]["type"], "Accepted");
+            assert_eq!(conditions[1]["status"], "True");
+        }
+        write_gatewayclass(&client, &class).await.unwrap();
+        assert_eq!(state.lock().unwrap().patches, 1, "a second pass is a no-op");
+
+        let (client, state) = mock_client(current_gatewayclass(), false, false);
+        let mut newer = current_gatewayclass();
+        newer["metadata"]["resourceVersion"] = json!("2");
+        newer["status"]["conditions"]
+            .as_array_mut()
+            .unwrap()
+            .push(foreign_condition("example.net/Later", 1));
+        state.lock().unwrap().replace_before_patch = Some(newer.clone());
+        write_gatewayclass(&client, &class).await.unwrap();
+        let state = state.lock().unwrap();
+        assert_eq!((state.gets, state.patches, state.conflicts), (2, 2, 1));
+        assert_eq!(
+            state.last_patch.as_ref().unwrap()["metadata"],
+            json!({ "resourceVersion": "2" }),
+            "the retry merges into the version that refused the first write"
+        );
+        let conditions = state.object["status"]["conditions"].as_array().unwrap();
+        assert_eq!(
+            conditions[..2],
+            newer["status"]["conditions"].as_array().unwrap()[..]
+        );
+        assert_eq!(conditions[2]["type"], "Accepted");
+        assert_eq!(conditions.len(), 3);
+    }
+
+    /// Every replica of the default instance writes the same GatewayClass
+    /// status. The one that loses the race re-reads, finds what it wanted,
+    /// and stops there: no second write, and no error to log.
+    #[tokio::test]
+    async fn gatewayclass_status_settles_a_race_between_replicas_quietly() {
+        let class = GatewayClassResult {
+            name: "sozu".into(),
+            accepted: true,
+        };
+        let (other, written) = mock_client(current_gatewayclass(), false, false);
+        write_gatewayclass(&other, &class).await.unwrap();
+        let by_the_other_replica = written.lock().unwrap().object.clone();
+
+        let (client, state) = mock_client(current_gatewayclass(), false, false);
+        state.lock().unwrap().replace_before_patch = Some(by_the_other_replica.clone());
+        write_gatewayclass(&client, &class).await.unwrap();
+        {
+            let state = state.lock().unwrap();
+            assert_eq!((state.gets, state.patches, state.conflicts), (2, 1, 1));
+            assert_eq!(state.object, by_the_other_replica);
+        }
+
+        // A writer that keeps getting in is given up on after three attempts,
+        // as on a route; the next pass tries again.
+        let (client, state) = mock_client(current_gatewayclass(), false, true);
+        let result = write_gatewayclass(&client, &class).await;
+        assert!(matches!(result, Err(kube::Error::Api(error)) if error.code == 409));
+        assert_eq!(state.lock().unwrap().patches, 3);
+    }
+
+    /// The types the Gateway API defines at a level are ours whether we write
+    /// them on this pass or not: one we no longer want is removed — the
+    /// conditionally written `InsecureFrontendValidationMode`, a reserved
+    /// `Ready` an earlier implementation left — while a domain-prefixed type,
+    /// or one the API does not define, is another controller's and stays.
+    #[test]
+    fn an_owned_type_no_longer_wanted_is_removed_and_foreign_ones_stay() {
+        let current = conditions_of(&json!([
+            foreign_condition("example.net/First", 1),
+            foreign_condition("Ready", 1),
+            foreign_condition("Accepted", 1),
+            foreign_condition("Healthy", 1),
+        ]));
+        let base = [desired("Accepted", true), desired("Programmed", true)];
+        let with_mode = [
+            desired("Accepted", true),
+            desired("Programmed", true),
+            desired("InsecureFrontendValidationMode", true),
+        ];
+        let types = |conditions: &[RawCondition]| -> Vec<String> {
+            conditions
+                .iter()
+                .filter_map(condition_type)
+                .map(str::to_string)
+                .collect()
+        };
+
+        let on = build_conditions(GATEWAY_CONDITIONS, &with_mode, Some(&current), Some(1));
+        assert_eq!(
+            types(&on),
+            [
+                "example.net/First",
+                "Accepted",
+                "Healthy",
+                "Programmed",
+                "InsecureFrontendValidationMode"
+            ]
+        );
+        assert_eq!(on[0], current[0]);
+        assert_eq!(on[2], current[3]);
+        assert_eq!(
+            build_conditions(GATEWAY_CONDITIONS, &with_mode, Some(&on), Some(1)),
+            on,
+            "a second pass is a no-op"
+        );
+
+        let off = build_conditions(GATEWAY_CONDITIONS, &base, Some(&on), Some(1));
+        assert_eq!(
+            types(&off),
+            ["example.net/First", "Accepted", "Healthy", "Programmed"]
+        );
+        assert_eq!(
+            off[..],
+            [on[0].clone(), on[1].clone(), on[2].clone(), on[3].clone()]
+        );
+        assert_eq!(
+            build_conditions(GATEWAY_CONDITIONS, &base, Some(&off), Some(1)),
+            off,
+            "removed for good"
+        );
+
+        // The level decides: `Ready` is the Gateway's, but no route type.
+        let route = build_conditions(ROUTE_PARENT_CONDITIONS, &base, Some(&current), Some(1));
+        assert_eq!(
+            types(&route),
+            [
+                "example.net/First",
+                "Ready",
+                "Accepted",
+                "Healthy",
+                "Programmed"
+            ]
+        );
+    }
+
+    /// `metav1.Condition` would re-spell a `lastTransitionTime` written with a
+    /// fraction of a second or an offset. Kept as read, a foreign condition
+    /// goes back exactly as it was, one of ours whose content did not move
+    /// keeps the time it holds, and neither spelling alone makes us write.
+    #[test]
+    fn conditions_go_back_exactly_as_read() {
+        let foreign = foreign_condition("example.net/Python", 1);
+        let mut accepted = json!({
+            "type": "Accepted", "status": "True", "reason": "Fine", "message": "",
+            "observedGeneration": 1, "lastTransitionTime": "2026-01-01T00:00:00.5Z"
+        });
+        let current = vec![foreign.clone(), accepted.clone()];
+        let ours = [desired("Accepted", true)];
+        assert_eq!(
+            build_conditions(GATEWAY_CLASS_CONDITIONS, &ours, Some(&current), Some(1)),
+            current,
+            "the spelling alone must not make us patch"
+        );
+
+        let bumped = build_conditions(GATEWAY_CLASS_CONDITIONS, &ours, Some(&current), Some(2));
+        accepted["observedGeneration"] = json!(2);
+        assert_eq!(bumped, [foreign, accepted]);
+        let patch = serde_json::to_string(&json!({ "status": { "conditions": bumped } })).unwrap();
+        for spelled in [
+            "\"2026-01-01T01:00:00.123456+01:00\"",
+            "\"2026-01-01T00:00:00.5Z\"",
+        ] {
+            assert!(patch.contains(spelled), "{patch}");
+        }
+    }
+
+    /// Through the route writer: another controller's parent entry, and a
+    /// foreign condition inside ours, reach the patch exactly as read while
+    /// ours change around them.
+    #[tokio::test]
+    async fn route_status_writes_back_what_it_does_not_own_as_read() {
+        let controller = "sozu.io/gateway-controller";
+        let scope = GatewayScope::default();
+        let mut ours = route_parents(
+            controller,
+            &route(vec![parent(None, true)]),
+            &[],
+            Some(1),
+            &scope,
+        );
+        let policy = foreign_condition("example.net/Policy", 1);
+        ours[0].conditions.insert(1, policy.clone());
+        let theirs = json!({
+            "controllerName": "example.net/other",
+            "parentRef": { "group": GW_GROUP, "kind": "Gateway", "name": "other-gw", "namespace": "other" },
+            "conditions": [foreign_condition("Accepted", 1)]
+        });
+        let mut current = current_route();
+        current["status"]["parents"] = json!([theirs, ours[0]]);
+        let (client, state) = mock_client(current, false, false);
+        let update = RouteStatusUpdate {
+            route: route(vec![parent(None, false)]),
+            generation: Some(1),
+        };
+        write_route::<HttpRoute>(&client, controller, &update, &scope)
+            .await
+            .unwrap();
+        let state = state.lock().unwrap();
+        assert_eq!(state.patches, 1);
+        let parents = &state.last_patch.as_ref().unwrap()["status"]["parents"];
+        assert_eq!(parents[0], theirs);
+        assert_eq!(parents[1]["conditions"][1], policy);
+        assert_eq!(parents[1]["conditions"][0]["status"], "False");
+        assert_eq!(parents.as_array().unwrap().len(), 2);
+    }
+
+    /// A `parentRef` may leave out what the Gateway API defaults: the group,
+    /// the kind, and the namespace, which is then the route's own. Our entry
+    /// spelled that way (by another writer, or by hand) names the same parent
+    /// as the reference we spell out, so the conditions it holds carry over,
+    /// a foreign one included, instead of the entry being replaced by a fresh
+    /// one without them. The reference is spelled out once, then the writer
+    /// settles.
+    #[tokio::test]
+    async fn an_entry_naming_its_parent_by_default_keeps_its_conditions() {
+        let controller = "sozu.io/gateway-controller";
+        let scope = GatewayScope::default();
+        let mut local = parent(Some("http"), true);
+        local.gateway_namespace = "demo".into();
+        let r = route(vec![local]);
+        let mut ours = route_parents(controller, &r, &[], Some(1), &scope);
+        ours[0]
+            .conditions
+            .insert(1, foreign_condition("example.net/Policy", 1));
+        let mut entry = serde_json::to_value(&ours[0]).unwrap();
+        let spelled_out = entry["parentRef"].clone();
+        entry["parentRef"] = json!({ "name": "gw", "sectionName": "http" });
+        let mut current = current_route();
+        current["status"]["parents"] = json!([entry]);
+        let (client, state) = mock_client(current, false, false);
+        let update = RouteStatusUpdate {
+            route: r,
+            generation: Some(1),
+        };
+
+        write_route::<HttpRoute>(&client, controller, &update, &scope)
+            .await
+            .unwrap();
+        {
+            let state = state.lock().unwrap();
+            let parents = state.object["status"]["parents"].as_array().unwrap();
+            assert_eq!(parents.len(), 1, "{parents:?}");
+            assert_eq!(parents[0]["parentRef"], spelled_out);
+            assert_eq!(
+                parents[0]["conditions"], entry["conditions"],
+                "the conditions go back exactly as read"
+            );
+            assert_eq!(state.patches, 1);
+        }
+        write_route::<HttpRoute>(&client, controller, &update, &scope)
+            .await
+            .unwrap();
+        assert_eq!(state.lock().unwrap().patches, 1, "a second pass is a no-op");
+    }
+
+    /// The defaults apply on both sides and to nothing else: the core group
+    /// spelled `""`, another namespace, kind, `sectionName` or `port` is
+    /// another parent.
+    #[test]
+    fn parent_references_compare_with_the_api_defaults_applied() {
+        let spelled_out = RouteParentRef {
+            group: Some(GW_GROUP.into()),
+            kind: Some("Gateway".into()),
+            name: "gw".into(),
+            namespace: Some("demo".into()),
+            port: Some(80),
+            section_name: Some("http".into()),
+        };
+        let by_default = RouteParentRef {
+            group: None,
+            kind: None,
+            namespace: None,
+            ..spelled_out.clone()
+        };
+        assert!(by_default.same_parent(&spelled_out, "demo"));
+        assert!(spelled_out.same_parent(&by_default, "demo"));
+        assert!(by_default.same_parent(&by_default, "demo"));
+        assert!(!by_default.same_parent(&spelled_out, "other"));
+        for other in [
+            RouteParentRef {
+                group: Some(String::new()),
+                ..by_default.clone()
+            },
+            RouteParentRef {
+                kind: Some("ListenerSet".into()),
+                ..by_default.clone()
+            },
+            RouteParentRef {
+                namespace: Some("other".into()),
+                ..by_default.clone()
+            },
+            RouteParentRef {
+                section_name: None,
+                ..by_default.clone()
+            },
+            RouteParentRef {
+                port: None,
+                ..by_default.clone()
+            },
+            RouteParentRef {
+                name: "gw2".into(),
+                ..by_default.clone()
+            },
+        ] {
+            assert!(!other.same_parent(&spelled_out, "demo"), "{other:?}");
+            assert!(!spelled_out.same_parent(&other, "demo"), "{other:?}");
+        }
+    }
+
+    /// A list other controllers have filled is never trimmed to make room,
+    /// and the write that cannot fit says so instead of being sent.
+    #[tokio::test]
+    async fn conditions_crowded_out_by_other_controllers_are_told_not_sent() {
+        let mut current = current_gatewayclass();
+        current["status"]["conditions"] = json!((0..8)
+            .map(|i| foreign_condition(&format!("example.net/Check{i}"), 1))
+            .collect::<Vec<_>>());
+        let (client, state) = mock_client(current.clone(), false, false);
+        let class = GatewayClassResult {
+            name: "sozu".into(),
+            accepted: true,
+        };
+        let error = write_gatewayclass(&client, &class).await.unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("limit of 8") && message.contains("example.net/Check7"),
+            "{message}"
+        );
+        let state = state.lock().unwrap();
+        assert_eq!(state.patches, 0);
+        assert_eq!(state.object, current);
+        drop(state);
+
+        let full = conditions_of(&current["status"]["conditions"]);
+        assert!(crowded_out(GATEWAY_CLASS_CONDITIONS, &full, "status.conditions").is_ok());
     }
 }
