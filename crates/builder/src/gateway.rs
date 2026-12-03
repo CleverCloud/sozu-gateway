@@ -75,7 +75,7 @@ use sozu_gw_gateway_api::httproute::{
     HttpRouteRulesMatchesHeadersType, HttpRouteRulesMatchesMethod, HttpRouteRulesMatchesPath,
     HttpRouteRulesMatchesPathType, HttpRouteRulesRetry,
 };
-use sozu_gw_gateway_api::{TcpRoute, UdpRoute};
+use sozu_gw_gateway_api::{Gateway, TcpRoute, UdpRoute};
 use sozu_gw_ir as ir;
 
 use crate::selector::NamespaceSelector;
@@ -118,6 +118,48 @@ pub struct GatewayResult {
     pub problems: Vec<Problem>,
     /// Per-listener status (one entry per declared listener, in spec order).
     pub listeners: Vec<ListenerStatus>,
+    /// The `spec.addresses` entries of a type this controller can serve, in
+    /// spec order. Whether each is one the gateway actually serves depends on
+    /// the publish Service, which only the controller reads: it checks them
+    /// against that Service's addresses when it writes `Programmed`.
+    pub requested_addresses: Vec<RequestedAddress>,
+}
+
+/// The `spec.addresses` types a Gateway may request: the two a Service's
+/// addresses come as. `NamedAddress` and implementation-specific types name
+/// nothing this controller could look up or assign.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum AddressType {
+    IpAddress,
+    Hostname,
+}
+
+impl AddressType {
+    /// Unset reads as `IPAddress`, the CRD's default.
+    fn parse(address_type: Option<&str>) -> Option<Self> {
+        match address_type.unwrap_or("IPAddress") {
+            "IPAddress" => Some(AddressType::IpAddress),
+            "Hostname" => Some(AddressType::Hostname),
+            _ => None,
+        }
+    }
+
+    /// The type's Gateway API spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AddressType::IpAddress => "IPAddress",
+            AddressType::Hostname => "Hostname",
+        }
+    }
+}
+
+/// One `spec.addresses` entry of a type this controller can serve.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RequestedAddress {
+    pub address_type: AddressType,
+    /// `None` (or an empty value) asks for whichever address of the type the
+    /// gateway has.
+    pub value: Option<String>,
 }
 
 /// Status of one listener, written to `Gateway.status.listeners[]`.
@@ -596,6 +638,36 @@ impl AllowedFrom {
     }
 }
 
+/// Split a Gateway's `spec.addresses` into the entries this controller can
+/// serve and one [`Problem::GatewayAddressUnsupported`] per entry it cannot.
+///
+/// A Gateway is served on the addresses of the Service in front of its Sōzu
+/// (the shared publish Service, or a provisioned instance's own), so the only
+/// addresses it can have are the two kinds a Service carries: an IP address
+/// or a load-balancer hostname. Any other type (`NamedAddress`, or a
+/// domain-prefixed one) is a request nothing here can look up, which the
+/// Gateway API answers with `Accepted: False` / `UnsupportedAddress`. An entry
+/// with no value stays a supported request, for whichever address of its type
+/// the gateway has (`GatewayAddressEmpty`).
+fn requested_addresses(gw: &Gateway) -> (Vec<RequestedAddress>, Vec<Problem>) {
+    let mut requested = Vec::new();
+    let mut unsupported = Vec::new();
+    for address in gw.spec.addresses.iter().flatten() {
+        let value = address.value.clone().filter(|v| !v.is_empty());
+        match AddressType::parse(address.r#type.as_deref()) {
+            Some(address_type) => requested.push(RequestedAddress {
+                address_type,
+                value,
+            }),
+            None => unsupported.push(Problem::GatewayAddressUnsupported {
+                address_type: address.r#type.clone().unwrap_or_default(),
+                value,
+            }),
+        }
+    }
+    (requested, unsupported)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_gateway(
     cfg: &BuildConfig,
@@ -684,7 +756,8 @@ pub(crate) fn build_gateway(
             .infrastructure
             .as_ref()
             .and_then(|infrastructure| infrastructure.parameters_ref.as_ref());
-        let (accepted, accepted_reason) = if let Some(parameters) = parameters {
+        let mut rejection = None;
+        if let Some(parameters) = parameters {
             problems.push(Problem::GatewayParametersUnsupported {
                 reference: format!(
                     "{}/{} {}/{}",
@@ -698,6 +771,14 @@ pub(crate) fn build_gateway(
                     parameters.name
                 ),
             });
+            rejection = Some("InvalidParameters");
+        }
+        let (requested_addresses, unsupported_addresses) = requested_addresses(gw);
+        if !unsupported_addresses.is_empty() {
+            problems.extend(unsupported_addresses);
+            rejection = rejection.or(Some("UnsupportedAddress"));
+        }
+        let (accepted, accepted_reason) = if let Some(reason) = rejection {
             // A rejected Gateway cannot contribute routes or certificates to
             // the shared proxy, even when its listeners validate on their own.
             for listener in &mut listeners {
@@ -708,7 +789,7 @@ pub(crate) fn build_gateway(
                 listener.programmed = false;
                 listener.programmed_reason = "Invalid";
             }
-            (false, "InvalidParameters")
+            (false, reason)
         } else {
             certificates.extend(gateway_certificates);
             let accepted = listeners.iter().any(|l| l.accepted);
@@ -733,6 +814,7 @@ pub(crate) fn build_gateway(
             problems,
             // Filled after route attachment, once attachedRoutes is known.
             listeners: Vec::new(),
+            requested_addresses,
         });
     }
 

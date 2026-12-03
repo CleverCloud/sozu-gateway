@@ -11,7 +11,7 @@ use k8s_openapi::ByteString;
 use serde_json::json;
 
 use sozu_gw_builder::{
-    build, BuildConfig, ExposedPort, ExposedProtocol, Inputs, Problem, RetryGap,
+    build, AddressType, BuildConfig, ExposedPort, ExposedProtocol, Inputs, Problem, RetryGap,
 };
 use sozu_gw_gateway_api::{Gateway, GatewayClass, HttpRoute, TcpRoute, UdpRoute};
 use sozu_gw_ir as ir;
@@ -2834,14 +2834,25 @@ fn unsupported_gateway_parameters_block_routes_and_certificates() {
     }
 }
 
+/// A Gateway rejected for its `parametersRef` or for an address type programs
+/// nothing, and takes nothing from the other Gateways or the Ingresses.
 #[test]
-fn rejecting_gateway_parameters_preserves_other_gateways() {
+fn rejecting_a_gateway_preserves_other_gateways_and_ingresses() {
     let mut healthy = https_gateway();
     healthy.metadata.name = Some("healthy".to_string());
     let mut healthy_route = route_to_web(false);
     healthy_route.metadata.name = Some("healthy-route".to_string());
     healthy_route.spec.parent_refs.as_mut().unwrap()[0].name = "healthy".to_string();
+    let ingress: Ingress = from_json(json!({
+        "metadata": { "name": "web", "namespace": "demo" },
+        "spec": { "ingressClassName": "sozu", "rules": [{
+            "host": "ing.example.com",
+            "http": { "paths": [{ "path": "/", "pathType": "Prefix",
+                "backend": { "service": { "name": "web", "port": { "number": 80 } } } }] }
+        }]}
+    }));
     let mut inputs = Inputs {
+        ingresses: arcs(vec![ingress]),
         gateway_classes: arcs(vec![gateway_class("sozu.io/gateway-controller")]),
         gateways: arcs(vec![healthy.clone()]),
         http_routes: arcs(vec![healthy_route]),
@@ -2851,27 +2862,191 @@ fn rejecting_gateway_parameters_preserves_other_gateways() {
         ..Default::default()
     };
     let expected = build(&BuildConfig::default(), &inputs);
-    let rejected = with_parameters(
-        https_gateway(),
-        json!({
-            "group": "invalid.io", "kind": "InvalidParameters", "name": "invalid"
-        }),
+    assert!(
+        expected
+            .ir
+            .frontends
+            .iter()
+            .any(|f| f.hostname == "ing.example.com"),
+        "the Ingress is part of what must survive"
     );
     inputs.http_routes.push(Arc::new(route_to_web(false)));
-    for gateways in [
-        vec![healthy.clone(), rejected.clone()],
-        vec![rejected.clone(), healthy.clone()],
+    for (rejected, reason) in [
+        (
+            with_parameters(
+                https_gateway(),
+                json!({
+                    "group": "invalid.io", "kind": "InvalidParameters", "name": "invalid"
+                }),
+            ),
+            "InvalidParameters",
+        ),
+        (
+            with_addresses(
+                https_gateway(),
+                json!([{ "type": "NamedAddress", "value": "pool" }]),
+            ),
+            "UnsupportedAddress",
+        ),
     ] {
-        inputs.gateways = arcs(gateways);
-        let out = build(&BuildConfig::default(), &inputs);
-        assert_eq!(
-            out.ir, expected.ir,
-            "another Gateway's routes and certificates must survive"
-        );
-        let healthy = out.gateways.iter().find(|g| g.name == "healthy").unwrap();
-        assert!(healthy.accepted && healthy.programmed);
-        assert_eq!(healthy.listeners[0].attached_routes, 1);
+        for gateways in [
+            vec![healthy.clone(), rejected.clone()],
+            vec![rejected.clone(), healthy.clone()],
+        ] {
+            inputs.gateways = arcs(gateways);
+            let out = build(&BuildConfig::default(), &inputs);
+            assert_eq!(
+                out.ir, expected.ir,
+                "{reason}: another Gateway's and the Ingress's routes and certificates must \
+                 survive"
+            );
+            let rejected = out.gateways.iter().find(|g| g.name != "healthy").unwrap();
+            assert!(!rejected.accepted);
+            assert_eq!(rejected.accepted_reason, reason);
+            let healthy = out.gateways.iter().find(|g| g.name == "healthy").unwrap();
+            assert!(healthy.accepted && healthy.programmed);
+            assert_eq!(healthy.listeners[0].attached_routes, 1);
+            assert!(out.results.iter().all(|i| i.problems.is_empty()));
+        }
     }
+}
+
+fn with_addresses(mut gateway: Gateway, addresses: serde_json::Value) -> Gateway {
+    gateway.spec.addresses = Some(from_json(addresses));
+    gateway
+}
+
+/// The inputs of an HTTPS Gateway with one route, a Service behind it and a
+/// certificate, so a rejection shows on everything it could program.
+fn served_https_gateway(gateway: Gateway) -> Inputs {
+    Inputs {
+        gateway_classes: arcs(vec![gateway_class("sozu.io/gateway-controller")]),
+        gateways: arcs(vec![gateway]),
+        http_routes: arcs(vec![route_to_web(false)]),
+        services: arcs(vec![web_service()]),
+        endpointslices: arcs(vec![web_slice()]),
+        secrets: arcs(vec![tls_secret()]),
+        ..Default::default()
+    }
+}
+
+/// The Gateway API rejects a Gateway requesting an address type the
+/// implementation does not support (`Accepted: False` / `UnsupportedAddress`,
+/// what `GatewayStaticAddresses` checks first). A rejected Gateway programs
+/// nothing, as one with an unsupported `parametersRef` does.
+#[test]
+fn an_unsupported_address_type_rejects_the_gateway() {
+    for address in [
+        json!({ "type": "test/fake-invalid-type", "value": "fake address teehee!" }),
+        json!({ "type": "NamedAddress", "value": "my-ip-address" }),
+        json!({ "type": "example.com/pool" }),
+    ] {
+        let gateway = with_addresses(
+            https_gateway(),
+            json!([{ "type": "IPAddress", "value": "198.51.100.4" }, address.clone()]),
+        );
+        let out = build(&BuildConfig::default(), &served_https_gateway(gateway));
+        let gateway = &out.gateways[0];
+        assert!(!gateway.accepted, "{address}");
+        assert_eq!(gateway.accepted_reason, "UnsupportedAddress");
+        assert!(!gateway.programmed);
+        let [Problem::GatewayAddressUnsupported {
+            address_type,
+            value,
+        }] = gateway.problems.as_slice()
+        else {
+            panic!("one address problem: {:?}", gateway.problems);
+        };
+        assert_eq!(address_type, address["type"].as_str().unwrap());
+        assert_eq!(value.as_deref(), address["value"].as_str());
+        let message = gateway.problems[0].to_string();
+        assert!(message.contains(address_type.as_str()), "{message}");
+        assert!(message.contains("cannot be accepted"), "{message}");
+        assert!(!gateway.listeners[0].accepted);
+        assert_eq!(gateway.listeners[0].accepted_reason, "Invalid");
+        assert!(!gateway.listeners[0].programmed);
+        assert_eq!(gateway.listeners[0].attached_routes, 0);
+        assert!(!out.routes[0].parents[0].accepted);
+        assert!(out.ir.frontends.is_empty());
+        assert!(out.ir.certificates.is_empty());
+        assert!(out.ir.clusters.is_empty());
+    }
+}
+
+/// `IPAddress` (also as the unset type, the CRD default) and `Hostname` are the
+/// addresses a Service has: requesting them neither rejects the Gateway nor
+/// changes what it programs. Whether the gateway has them is the controller's
+/// call, against the publish Service, so they travel with the result, an empty
+/// value as none (`GatewayAddressEmpty`).
+#[test]
+fn supported_address_requests_are_carried_to_the_controller() {
+    let plain = build(
+        &BuildConfig::default(),
+        &served_https_gateway(https_gateway()),
+    );
+    assert!(plain.gateways[0].requested_addresses.is_empty());
+    let gateway = with_addresses(
+        https_gateway(),
+        json!([
+            { "type": "IPAddress", "value": "198.51.100.4" },
+            { "value": "2001:db8::4" },
+            { "type": "Hostname", "value": "lb.example.com" },
+            { "type": "IPAddress" },
+            { "type": "Hostname", "value": "" }
+        ]),
+    );
+    let out = build(&BuildConfig::default(), &served_https_gateway(gateway));
+    let gateway = &out.gateways[0];
+    assert!(gateway.accepted && gateway.programmed);
+    assert_eq!(gateway.accepted_reason, "Accepted");
+    assert!(gateway.problems.is_empty(), "{:?}", gateway.problems);
+    assert_eq!(out.ir, plain.ir, "an address request programs nothing");
+    let requested: Vec<_> = gateway
+        .requested_addresses
+        .iter()
+        .map(|a| (a.address_type, a.value.as_deref()))
+        .collect();
+    assert_eq!(
+        requested,
+        [
+            (AddressType::IpAddress, Some("198.51.100.4")),
+            (AddressType::IpAddress, Some("2001:db8::4")),
+            (AddressType::Hostname, Some("lb.example.com")),
+            (AddressType::IpAddress, None),
+            (AddressType::Hostname, None),
+        ]
+    );
+}
+
+#[test]
+fn invalid_parameters_and_an_unsupported_address_keep_one_reason_and_both_reports() {
+    let gateway = with_addresses(
+        with_parameters(
+            https_gateway(),
+            json!({ "group": "invalid.io", "kind": "InvalidParameters", "name": "invalid" }),
+        ),
+        json!([{ "type": "NamedAddress", "value": "pool" }]),
+    );
+    let out = build(&BuildConfig::default(), &served_https_gateway(gateway));
+    let gateway = &out.gateways[0];
+    assert!(!gateway.accepted);
+    assert_eq!(gateway.accepted_reason, "InvalidParameters");
+    assert_eq!(gateway.problems.len(), 2, "{:?}", gateway.problems);
+    assert!(out.ir.frontends.is_empty());
+}
+
+/// The report is a Warning Event note, which the apiserver refuses past 1 kB,
+/// and the value of a type the CRD does not know has no grammar at all.
+#[test]
+fn an_unsupported_address_report_stays_within_an_event_note() {
+    let value: String = "\u{1}".repeat(253);
+    let problem = Problem::GatewayAddressUnsupported {
+        address_type: format!("example.com/{}", "a".repeat(240)),
+        value: Some(value),
+    };
+    let message = problem.to_string();
+    assert!(message.len() <= 900, "{} bytes", message.len());
+    assert!(message.contains("example.com/"), "{message}");
 }
 
 #[test]

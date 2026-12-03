@@ -97,12 +97,30 @@ echo "==> Gateway status.addresses under the default rbac values"
 # this suite leaves off. Judged against the Service on every poll: its
 # load-balancer addresses with Programmed True or, while it has none (a cluster
 # without a load-balancer implementation), AddressNotAssigned.
+# Whether the Gateway's addresses are the Service's as the controller publishes
+# them: every one of them, or 16 of them when the Service has more (the
+# controller's MAX_STATUS_ADDRESSES), never one the Service does not have.
+addresses_cover_lb() {
+  local addresses=$1 lb=$2 n=0 want a
+  for a in $addresses; do
+    case " $lb " in
+      *" $a "*) n=$((n + 1)) ;;
+      *) return 1 ;;
+    esac
+  done
+  want=$(wc -w <<<"$lb")
+  [ "$want" -gt 16 ] && want=16
+  [ "$n" -eq "$want" ]
+}
+
 gateway_address_seen() {
   local lb addresses programmed
-  # Each point as the controller publishes it: its IP, else its hostname.
+  # Each point as the controller publishes it: its IP and its hostname, each
+  # value once.
   lb="$(kubectl -n "$NS" get svc "$RELEASE" \
     -o jsonpath='{range .status.loadBalancer.ingress[*]}{.ip}{","}{.hostname}{"\n"}{end}' \
-    | awk -F, 'NF { print ($1 != "" ? $1 : $2) }' | sort | paste -sd' ' -)" || return 1
+    | awk -F, 'NF { if ($1 != "") print $1; if ($2 != "") print $2 }' \
+    | sort -u | paste -sd' ' -)" || return 1
   addresses="$(kubectl -n "$DEMO_NS" get gateway examples-gw \
     -o jsonpath='{range .status.addresses[*]}{.value}{"\n"}{end}' \
     | sort | paste -sd' ' -)" || return 1
@@ -111,7 +129,8 @@ gateway_address_seen() {
     || return 1
   if [ -z "$lb" ] && [ "$programmed" = "False/AddressNotAssigned" ]; then
     echo consistent
-  elif [ -n "$lb" ] && [ "$programmed" = "True/Programmed" ] && [ "$addresses" = "$lb" ]; then
+  elif [ -n "$lb" ] && [ "$programmed" = "True/Programmed" ] \
+    && addresses_cover_lb "$addresses" "$lb"; then
     echo consistent
   else
     echo "Service [$lb], Gateway $programmed [$addresses]"
