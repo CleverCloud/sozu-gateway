@@ -14,7 +14,8 @@
 //!    (`PathPrefix`/`Exact`/`RegularExpression`), method and header
 //!    (`Exact`/`RegularExpression`, Sōzu ≥ 2.3 header predicates) matches, and
 //!    either one Service `backendRef` or a redirect-only rule (no backend);
-//!  - filters (Phase 3): RequestHeaderModifier / ResponseHeaderModifier,
+//!  - filters (Phase 3): RequestHeaderModifier / ResponseHeaderModifier (the
+//!    latter never beside a redirect, whose answer Sōzu sends without it),
 //!    RequestRedirect (scheme, status, hostname/path/port targets), and
 //!    URLRewrite `hostname` (Sōzu's `rewrite_host`, faithful since 2.3.4) and
 //!    `path` of type `ReplaceFullPath` (`rewrite_path`);
@@ -1750,7 +1751,9 @@ fn host_target_refusal(target: &str) -> Option<&'static str> {
 /// status, hostname/path/port targets) and URLRewrite (`hostname`, and a
 /// `ReplaceFullPath` `path` where `keeps_query`, see
 /// [`keeps_query_on_rewrite`]). Unsupported filters/sub-fields (incl. a
-/// URLRewrite `ReplacePrefixMatch`) are reported.
+/// URLRewrite `ReplacePrefixMatch`) are reported, and so are the combinations
+/// Sōzu cannot serve as asked: a RequestRedirect beside a URLRewrite or beside
+/// a ResponseHeaderModifier.
 fn parse_filters(
     filters: &[HttpRouteRulesFilters],
     keeps_query: bool,
@@ -2187,6 +2190,37 @@ fn parse_filters(
         problems.push(Problem::FilterUnsupported {
             kind: "URLRewrite hostname with a RequestHeaderModifier that sets or removes \
                    X-Forwarded-Host (Sōzu writes its own after the edits on a host rewrite)"
+                .to_string(),
+        });
+        unprogrammable = true;
+    }
+    // Sōzu answers a redirect itself, and that answer never gets the
+    // frontend's response header edits: `route_from_request` (mux/router.rs)
+    // returns on the redirect before it snapshots them, which only a forwarded
+    // request reaches (an HTTPS answer gets the listener's HSTS alone, never a
+    // route's edit). Measured on 2.3.7 for 301/302/308, on both listeners and
+    // over HTTP/2 (`docs/probes/redirect-response-headers_sozu-2.3.7_2026-12-03.txt`).
+    // A redirect without them is not what the rule asks for, so the rule is
+    // refused, whatever the filter order; a ResponseHeaderModifier naming no
+    // header asks for nothing. Request edits stay: a redirect forwards no
+    // request for them to edit (and one of `Host` does not move a
+    // hostname-less redirect's `Location`, same record; the redirect's own
+    // `hostname` does). Sōzu's per-frontend `redirect_template` could carry
+    // the edits, but a template Sōzu cannot compile is accepted and then
+    // answered without them, and its compiler is sozu-lib's, not linked here
+    // (PROTOCOL.md §13, `docs/probes/redirect-template_sozu-2.3.7_2026-12-03.txt`).
+    let edits_responses = filters.iter().any(|f| {
+        matches!(f.r#type, HttpRouteRulesFiltersType::ResponseHeaderModifier)
+            && f.response_header_modifier.as_ref().is_some_and(|m| {
+                m.set.iter().flatten().next().is_some()
+                    || m.add.iter().flatten().next().is_some()
+                    || m.remove.iter().flatten().next().is_some()
+            })
+    });
+    if has_redirect && edits_responses {
+        problems.push(Problem::FilterUnsupported {
+            kind: "ResponseHeaderModifier beside a RequestRedirect (Sōzu answers the redirect \
+                   without the rule's response header edits)"
                 .to_string(),
         });
         unprogrammable = true;

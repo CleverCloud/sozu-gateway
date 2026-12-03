@@ -665,6 +665,43 @@ tab, and a path target outside the Gateway API's path character set (§13 item 5
 `:authority`, and a Gateway `add` of `Host` acts as a `set`; a delete still removes nothing. The
 CR/LF half is unchanged.
 
+### A redirect carries none of the frontend's response edits — measured on 2.3.7
+
+A frontend whose `redirect` is `PERMANENT`, `FOUND` or `PERMANENT_REDIRECT` is answered by Sōzu
+itself, with its `301`/`302`/`308` default answer, and that answer gets none of the frontend's
+`Response` `headers`. In `lib/src/protocol/mux/router.rs` (`route_from_request`) the redirect
+branch returns before the frontend's response edits are copied onto the stream, which only a
+forwarded request reaches; ahead of it an HTTPS listener copies only `Set`/`SetIfAbsent` edits,
+the listener's HSTS, while a frontend `Header` always loads as an `Append` edit
+(`lib/src/router/mod.rs`). Measured under all three policies, on the HTTP listener and on the
+HTTPS one over HTTP/1.1 and HTTP/2: a `set` or `add` is absent from the answer and a `remove` of
+`Sozu-Id` leaves it there, while on a forwarding frontend the same edits all apply, both removals
+included: the backend's `X-Served-By`, and the `Sozu-Id` Sōzu adds to every forwarded response as
+it does to its own answers (`HttpContext::on_response_headers`, `lib/src/protocol/kawa_h1/editor.rs`).
+`Request` headers are not applied either, there being no forwarded request, and a request edit
+of `Host` does not change the `Location` of a redirect without `rewrite_host`. The builder
+therefore refuses a `RequestRedirect` beside a `ResponseHeaderModifier` that names a header, and
+programs request edits beside one as before. Raw run:
+[docs/probes/redirect-response-headers_sozu-2.3.7_2026-12-03.txt](docs/probes/redirect-response-headers_sozu-2.3.7_2026-12-03.txt).
+
+Sōzu has a way to send headers with a redirect, not wired: a frontend's own `redirect_template`
+(field 11, in the proto since at least 2.3.2), a whole HTTP/1.1 response that
+`HttpAnswers::render_inline_redirect` (`lib/src/protocol/mux/answers.rs`) renders in place of the
+listener's and the cluster's answer for that frontend. Measured on 2.3.7, a template's fixed
+headers reach the redirect on both listeners and over HTTP/2, so a `set` or `add` could be written
+into it and a `remove` honoured by leaving the header out. What keeps it unwired: Sōzu compiles
+the template only when a request meets it, and one it cannot compile (a status line other than
+the policy's, the once-only `%REDIRECT_LOCATION` spelled twice) is acknowledged by the main
+process and every worker, then answered with the default answer, without its headers, an `ERROR`
+log line and the `http.redirect_template.compile_error` counter its only trace — the silent
+approximation the refusal above exists to avoid. The compiler is sozu-lib's
+(`HttpAnswers::template`), which the builder does not link, so it could not refuse such a
+template with the calls Sōzu makes. A header value that is a whole template variable is replaced,
+with no escape (measured: `%ROUTE` became `GET app.example.com:32991/tpl?q=1`; `%OFF` stayed), so
+such tenant values would have to be refused. And the template must spell the whole answer,
+`Location: %REDIRECT_LOCATION` and the default `Connection` and `Sozu-Id` lines included. Raw run:
+[docs/probes/redirect-template_sozu-2.3.7_2026-12-03.txt](docs/probes/redirect-template_sozu-2.3.7_2026-12-03.txt).
+
 ---
 
 ## 14. Header predicates (HTTPRoute header matches) — measured on Sōzu 2.3.2, re-measured unchanged on 2.3.6
