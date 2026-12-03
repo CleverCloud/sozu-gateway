@@ -54,6 +54,11 @@ chart-lint:
     helm template {{HELM_RELEASE}} {{CHART}} > /dev/null
     helm template {{HELM_RELEASE}} {{CHART}} --set rbac.allowStatusWrites=true > /dev/null
     helm template {{HELM_RELEASE}} {{CHART}} --set replicaCount=1 > /dev/null
+    # The controller probes ListenerSet at startup and a 403 there is fatal, so
+    # the grant must ship with the watch; its status write rides the status flag.
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/rbac.yaml | grep -qx '      - listenersets'
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/rbac.yaml | grep -qx '      - listenersets/status'
+    out="$(helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/rbac.yaml --set rbac.allowGatewayStatusWrites=false)" && ! printf '%s\n' "$out" | grep -q 'listenersets/status'
     # Timeouts: non-default values, and the HSTS sub-table they share a file with.
     helm template {{HELM_RELEASE}} {{CHART}} --set sozu.timeouts.front=45 --set sozu.timeouts.request=8 > /dev/null
     helm template {{HELM_RELEASE}} {{CHART}} --set sozu.hardening.hsts.enabled=true > /dev/null

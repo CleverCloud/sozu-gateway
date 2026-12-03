@@ -169,12 +169,14 @@ rbac:
   # the controller not to write Ingress status. Gateway addresses do not depend
   # on it: they follow allowGatewayStatusWrites below.
   allowStatusWrites: false
-  # Grant gatewayclasses/gateways/*routes status writes. Unlike the optional
-  # Ingress LB-address write above, status is integral to the Gateway API — it
-  # IS its UX (Accepted/Programmed/ResolvedRefs, and the address a Gateway is
-  # reached at) — so this defaults to on. Turn it off for least-privilege
-  # deployments that accept degraded status; the chart then also tells the
-  # controller to skip the writes (they are best-effort either way).
+  # Grant the Gateway API status writes: GatewayClasses, Gateways, every route
+  # kind, and the refusal each ListenerSet naming our Gateways reads. Unlike
+  # the optional Ingress LB-address write above, status is integral to the
+  # Gateway API — it IS its UX (Accepted/Programmed/ResolvedRefs, and the
+  # address a Gateway is reached at) — so this defaults to on. Turn it off for
+  # least-privilege deployments that accept degraded status; the chart then
+  # also tells the controller to skip the writes (they are best-effort either
+  # way).
   #
   # With it on, each Gateway's status.addresses carries this release's Service
   # address (what external-dns's gateway sources and the conformance suite
@@ -574,8 +576,11 @@ affinity: {}
 # installation and the deleted Gateway UID. No Gateway names are predeclared.
 #
 # Opt-in: enabling this moves existing Gateway traffic to new addresses. The
-# original Deployment and Service continue serving Ingresses. With it disabled,
-# both Ingress and Gateway routes retain the existing shared deployment model.
+# original Deployment and Service continue serving Ingresses, and that
+# Deployment still writes the GatewayClass status and the status of every
+# ListenerSet naming any of these Gateways (the generated instances write
+# neither). With it disabled, both Ingress and Gateway routes retain the
+# existing shared deployment model.
 gatewayProvisioning:
   enabled: false
   # Null inherits replicaCount. Every instance also inherits images, resources,

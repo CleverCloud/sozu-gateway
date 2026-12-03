@@ -66,3 +66,49 @@ fn known_members_are_unaffected() {
         HttpRouteRulesFiltersType::RequestRedirect
     ));
 }
+
+/// ListenerSet's enums get the same post-processing as the other kinds': a
+/// page carrying a member no release defines, under the CRD's `Pending` status
+/// defaults, must still decode whole.
+#[test]
+fn a_listener_set_page_survives_an_unknown_member() {
+    use sozu_gw_gateway_api::listenerset::{
+        ListenerSetListenersAllowedRoutesNamespacesFrom, ListenerSetListenersTlsMode,
+    };
+    use sozu_gw_gateway_api::ListenerSet;
+    let pending = |kind: &str| {
+        serde_json::json!({ "type": kind, "status": "Unknown", "reason": "Pending",
+            "message": "Waiting for controller", "lastTransitionTime": "1970-01-01T00:00:00Z" })
+    };
+    let page = serde_json::json!({
+        "apiVersion": "v1", "kind": "List",
+        "items": [{
+            "apiVersion": "gateway.networking.k8s.io/v1", "kind": "ListenerSet",
+            "metadata": { "name": "ls", "namespace": "demo" },
+            "spec": {
+                "parentRef": { "name": "gw" },
+                "listeners": [{
+                    "name": "a", "port": 443, "protocol": "HTTPS",
+                    "tls": { "mode": "AModeFromAFutureRelease" },
+                    "allowedRoutes": { "namespaces": { "from": "AFromOfAFutureRelease" } }
+                }]
+            },
+            "status": { "conditions": [pending("Accepted"), pending("Programmed")] }
+        }]
+    });
+    let list: kube::core::ObjectList<ListenerSet> =
+        serde_json::from_value(page).expect("the page must still decode");
+    let listener = &list.items[0].spec.listeners[0];
+    assert!(matches!(
+        listener.tls.as_ref().and_then(|t| t.mode.as_ref()),
+        Some(ListenerSetListenersTlsMode::Unknown)
+    ));
+    assert!(matches!(
+        listener
+            .allowed_routes
+            .as_ref()
+            .and_then(|r| r.namespaces.as_ref())
+            .and_then(|n| n.from.as_ref()),
+        Some(ListenerSetListenersAllowedRoutesNamespacesFrom::Unknown)
+    ));
+}

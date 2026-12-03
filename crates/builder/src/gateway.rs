@@ -770,8 +770,9 @@ pub(crate) fn build_gateway(
         // when it opens TLS to a backend, which only a BackendTLSPolicy asks
         // of it and Sōzu never does: it changes nothing about what is served,
         // so it is reported, and the Gateway stays accepted, as the API keeps
-        // it on an invalid one. `allowedListeners` decides which namespaces
-        // may contribute listeners — a permission, not a preference.
+        // it on an invalid one. `allowedListeners` is read to answer each
+        // ListenerSet (`listenerset.rs`), but none is ever attached, so a
+        // Gateway asking for some is told so.
         let frontend_tls = gw.spec.tls.as_ref().and_then(|tls| tls.frontend.as_ref());
         if gw
             .spec
@@ -783,11 +784,7 @@ pub(crate) fn build_gateway(
                 field: "spec.tls.backend",
             });
         }
-        if gw.spec.allowed_listeners.is_some() {
-            problems.push(Problem::GatewaySpecUnsupported {
-                field: "spec.allowedListeners",
-            });
-        }
+        problems.extend(crate::listenerset::gateway_problem(gw));
         // Every declared listener gets a status entry, even unsupported / cert-less
         // ones (a route can still attach to them; they just aren't programmed).
         let mut gateway_certificates = Vec::new();

@@ -428,10 +428,26 @@ in (#80). The root `/` must stay Sōzu's native `Prefix "/"`: a root regex compe
 other regex and the last added wins (measured).
 
 The CRDs are **optional**, in two tiers: GatewayClass/Gateway/HTTPRoute/ReferenceGrant are
-*required* (any one missing ⇒ Ingress-only), TCPRoute/UDPRoute are *optional* (missing ⇒ no
-layer-4 routing, everything else unaffected). `crd_served` reads **only a 404** as absent, so the
-RBAC grant must cover every probed kind: the v1.6.1 standard channel ships tcproutes/udproutes, and
-an ungranted probe answers **403**, which is fatal by design. Status
+*required* (any one missing ⇒ Ingress-only), TCPRoute/UDPRoute/ListenerSet are *optional*
+(missing ⇒ no layer-4 routing, no ListenerSet to answer; everything else unaffected). `crd_served`
+reads **only a 404** as absent, so the RBAC grant must cover every probed kind: the v1.6.1 standard
+channel ships tcproutes/udproutes/listenersets, and an ungranted probe answers **403**, which is
+fatal by design. **ListenerSets are never attached**: each one naming our Gateway is only refused
+in status ([`builder/src/listenerset.rs`](crates/builder/src/listenerset.rs)) — `NotAllowed` when
+the Gateway's `allowedListeners` does not admit it, `ListenersNotValid` (listeners
+`TooManyListeners`) when it does — and never reaches the IR. ListenerSet status is written by the
+**default instance alone** (Ingress-only included, as with automatic provisioning), from every
+Gateway of our class *before* scope filtering (`status::answer_listener_sets_then_scope`): no
+scoped instance owns the name a `parentRef` moves to, and a provisioned per-Gateway instance stops
+reconciling once its Gateway is gone, so scoped instances neither watch nor write them. Its status
+names no controller, so a refusal's message ends with `; refused by <controllerName>` (kept whole
+under the message bound below, `refusal_message`), and that name (with a refusal's reason) is what
+makes one ours, never the words before it, which a later build may reword; every refusal under our
+name that the default instance no longer answers goes back to the CRD's `Pending`, and one under
+another name (another sozu-gateway deployment writes the same words) is never touched, so two
+deployments never undo each other. Like a Gateway's, a ListenerSet's status is merged with what
+other controllers wrote (`LISTENER_SET_CONDITIONS`, and `LISTENER_SET_LISTENER_CONDITIONS` for its
+listener entries) and is written only by a result built from its live generation. Status
 (`Accepted`/`Programmed`/`ResolvedRefs`, and `PartiallyInvalid` on route parents) is written by [`controller/src/status.rs`](crates/controller/src/status.rs),
 which is **loop-safe** — it reuses `lastTransitionTime` for unchanged conditions and skips no-op
 patches, so the controller's own status writes never re-trigger it. Status writes are best-effort.
@@ -471,8 +487,9 @@ trait in common, so `RouteParents` is declared controller-side and implemented p
 name a Gateway once per listener, and matching on `(name, namespace)` alone collapses those entries
 into one whose `lastTransitionTime` then moves on every pass.
 `Problem`s also surface to users: as the detail in `False` condition messages, and as Warning
-**Events** on the owning Ingress/Gateway/route ([`controller/src/events.rs`](crates/controller/src/events.rs),
-diffed against the previous pass so resyncs never flood etcd).
+**Events** on the owning Ingress/Gateway/route/ListenerSet ([`controller/src/events.rs`](crates/controller/src/events.rs),
+diffed against the previous pass so resyncs never flood etcd, each note clipped to the apiserver's
+1 KiB).
 
 **Conformance is documented, not claimed.** Every profile result the run log records is
 `failure` — not "partial", which upstream reserves for skipped tests or unexpected setup steps with
@@ -627,7 +644,8 @@ changes.
   the takeover only against tenants whose objects are all newer. Losers get one
   `CertificateNameClaimed` per certificate, listing the names (a tenant sets their number; keep
   this path linear, see the 100,000-name test) in a message held to 900 bytes, every piece clipped
-  on a character boundary — an Event note over 1 kB is refused, and `events.rs` never retries one.
+  on a character boundary — the apiserver refuses an Event note over 1 kB, so `events.rs` clips
+  every note to 1 KiB, and this budget keeps the list of names whole within it.
   Arbitration settles names only: the material a leaf is served with is chosen afterwards among
   **every** entry carrying it, name-less ones included (fullest chain, then smallest material), so
   a holder stripped of its names still lends its chain and losing a name never downgrades another

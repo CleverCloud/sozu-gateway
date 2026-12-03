@@ -4,7 +4,11 @@
 //! `spec.tls.frontend` selects `AllowInsecureFallback`, also
 //! InsecureFrontendValidationMode) and Accepted/ResolvedRefs (routes, per
 //! parent) conditions back to the objects, plus PartiallyInvalid on a route
-//! parent that stays accepted while some of its rules are dropped.
+//! parent that stays accepted while some of its rules are dropped. Also the
+//! refusal of every ListenerSet naming one of our Gateways (Accepted and
+//! Programmed, and its listeners when the refusal is about them), written by
+//! the default instance alone, for every Gateway of our class
+//! ([`answer_listener_sets_then_scope`]).
 //!
 //! **Loop-safe:** it reads the current status, reuses `lastTransitionTime` for
 //! conditions whose (status, reason, message) are unchanged, and skips the PATCH
@@ -14,8 +18,10 @@
 //!
 //! **Read-merge-write:** what this controller does not own is written back
 //! exactly as it was read, in its place: a condition of a type the Gateway API
-//! does not define at that level — on a GatewayClass, a Gateway, a listener or
-//! our own route parent entry — and a route parent entry of another controller
+//! does not define at that level — on a GatewayClass, a Gateway, a listener,
+//! our own route parent entry, a ListenerSet or one of the listener entries it
+//! still writes (a `NotAllowed` refusal or a release drops them whole) — and a
+//! route parent entry of another controller
 //! or instance (see [`RawCondition`] and [`build_conditions`]). The types the
 //! API defines are ours, and one we no longer want is removed. Every write
 //! carries the `resourceVersion` it was merged against, so it cannot land on a
@@ -29,7 +35,7 @@
 //! nothing in common — they are foreign types, so the trait tying them together
 //! ([`RouteParents`]) is declared here and implemented once per kind.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::scope::GatewayScope;
@@ -44,12 +50,13 @@ use serde_json::{json, Value};
 use tracing::{debug, warn};
 
 use sozu_gw_builder::{
-    AddressType, DroppedRule, ExposedPort, ExposedProtocol, GatewayClassResult, GatewayResult,
-    IngressResult, Inputs, Problem, RequestedAddress, RouteKind, RouteResult,
+    build_listener_sets, clip, AddressType, BuildConfig, DroppedRule, ExposedPort, ExposedProtocol,
+    GatewayClassResult, GatewayResult, IngressResult, Inputs, ListenerSetRefusal,
+    ListenerSetResult, Problem, RequestedAddress, RouteKind, RouteResult,
 };
 use sozu_gw_gateway_api::gateway::{GatewayStatusAddresses, GatewayStatusListenersSupportedKinds};
 use sozu_gw_gateway_api::gatewayclass::GatewayClassStatusSupportedFeatures;
-use sozu_gw_gateway_api::{Gateway, GatewayClass, HttpRoute, TcpRoute, UdpRoute};
+use sozu_gw_gateway_api::{Gateway, GatewayClass, HttpRoute, ListenerSet, TcpRoute, UdpRoute};
 
 const GW_GROUP: &str = "gateway.networking.k8s.io";
 
@@ -177,20 +184,9 @@ fn dropped_rules_message(dropped: &[DroppedRule]) -> String {
     share_out(&entries, &more_suffix(extra), MAX_BYTES)
 }
 
-/// `s` cut to at most `max` bytes on a character boundary, `…` marking a cut.
-fn clip(s: &str, max: usize) -> String {
-    const CUT: char = '…';
-    if s.len() <= max {
-        return s.to_string();
-    }
-    let mut end = max.saturating_sub(CUT.len_utf8());
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}{CUT}", &s[..end])
-}
-
 /// `features` is the GatewayClass feature list, from [`supported_features`].
+/// `listener_sets_served`: the cluster serves the ListenerSet kind, so each
+/// Gateway's `status.attachedListenerSets` is reported.
 #[allow(clippy::too_many_arguments)]
 pub async fn write_status(
     client: &Client,
@@ -201,6 +197,7 @@ pub async fn write_status(
     published: &Publication,
     scope: &GatewayScope,
     features: &[GatewayClassStatusSupportedFeatures],
+    listener_sets_served: bool,
 ) {
     for gc in gateway_classes
         .iter()
@@ -210,8 +207,10 @@ pub async fn write_status(
             warn!(name = %gc.name, error = %e, "failed to write GatewayClass status");
         }
     }
+    // No ListenerSet is ever attached (the builder's `listenerset` module).
+    let attached_listener_sets = listener_sets_served.then_some(0);
     for gw in gateways {
-        if let Err(e) = write_gateway(client, gw, published).await {
+        if let Err(e) = write_gateway(client, gw, published, attached_listener_sets).await {
             warn!(namespace = %gw.namespace, name = %gw.name, error = %e, "failed to write Gateway status");
         }
     }
@@ -236,13 +235,34 @@ pub async fn write_status(
     }
 }
 
+/// Write the refusal of every ListenerSet naming one of our Gateways, and hand
+/// back to the CRD's `Pending` each refusal of ours that nothing of ours
+/// answers any more. Best-effort and loop-safe, like [`write_status`].
+pub async fn write_listener_set_status(
+    client: &Client,
+    controller_name: &str,
+    answers: &ListenerSetAnswers,
+) {
+    for ls in &answers.refusals {
+        if let Err(e) = write_listener_set(client, ls, controller_name).await {
+            warn!(namespace = %ls.namespace, name = %ls.name, error = %e, "failed to write ListenerSet status");
+        }
+    }
+    for release in &answers.releases {
+        if let Err(e) = release_listener_set(client, release, controller_name).await {
+            warn!(namespace = %release.namespace, name = %release.name, error = %e, "failed to release ListenerSet status");
+        }
+    }
+}
+
 fn now() -> Time {
     Time(k8s_openapi::jiff::Timestamp::now())
 }
 
 /// The condition types the Gateway API defines on a GatewayClass, a Gateway, a
-/// Gateway listener and a route's parent entry (the `…ConditionType` constants
-/// of `apis/v1`, deprecated and reserved ones included). Those are the
+/// Gateway listener, a route's parent entry, a ListenerSet and an entry of a
+/// ListenerSet's `status.listeners` (the `…ConditionType` constants of
+/// `apis/v1`, deprecated and reserved ones included). Those are the
 /// implementation's to write, so on an object this controller reconciles they
 /// are this controller's, whether or not it writes them today: one that a pass
 /// does not want is removed, so a condition written only some of the time
@@ -270,6 +290,17 @@ const LISTENER_CONDITIONS: &[&str] = &[
     "ResolvedRefs",
 ];
 const ROUTE_PARENT_CONDITIONS: &[&str] = &["Accepted", "PartiallyInvalid", "ResolvedRefs"];
+/// `ListenerSetConditionType`.
+const LISTENER_SET_CONDITIONS: &[&str] = &["Accepted", "Programmed"];
+/// `ListenerEntryConditionType`, which a ListenerSet's listener entries use
+/// rather than the Gateway listeners' `ListenerConditionType`.
+const LISTENER_SET_LISTENER_CONDITIONS: &[&str] = &[
+    "Accepted",
+    "Conflicted",
+    "Programmed",
+    "Ready",
+    "ResolvedRefs",
+];
 
 /// The CRDs cap every one of those `conditions` lists at eight entries.
 const MAX_CONDITIONS: usize = 8;
@@ -359,7 +390,7 @@ fn build_conditions(
     let current = current.unwrap_or_default();
     let ours = |d: &Desired| {
         let status = if d.status { "True" } else { "False" };
-        let message = clip(&d.message, MAX_MESSAGE_BYTES);
+        let message = clip(&d.message, MAX_MESSAGE_BYTES).into_owned();
         let last_transition_time = current
             .iter()
             .find(|c| condition_type(c) == Some(d.type_))
@@ -377,16 +408,31 @@ fn build_conditions(
         if let Some(generation) = generation {
             condition["observedGeneration"] = json!(generation);
         }
-        condition
+        (d.type_, condition)
     };
-    let mut written: Vec<&str> = Vec::with_capacity(desired.len());
-    let mut merged = Vec::with_capacity(current.len().max(desired.len()));
+    let ours: Vec<(&str, RawCondition)> = desired.iter().map(ours).collect();
+    merge_conditions(level, &ours, current)
+}
+
+/// `current` with `ours`, each under its type, put in as
+/// [`build_conditions`] puts them: in place of the entry of their type, the
+/// missing ones appended, every other type of `level` removed, and every type
+/// outside it carried through in place exactly as read. Split out for the one
+/// list whose conditions are no [`Desired`]: the CRD's own `Pending` pair a
+/// released ListenerSet goes back to ([`released_conditions`]).
+fn merge_conditions(
+    level: &[&str],
+    ours: &[(&str, RawCondition)],
+    current: &[RawCondition],
+) -> Vec<RawCondition> {
+    let mut written: Vec<&str> = Vec::with_capacity(ours.len());
+    let mut merged = Vec::with_capacity(current.len().max(ours.len()));
     for condition in current {
         let type_ = condition_type(condition);
-        match desired.iter().find(|d| Some(d.type_) == type_) {
-            Some(d) if !written.contains(&d.type_) => {
-                written.push(d.type_);
-                merged.push(ours(d));
+        match ours.iter().find(|(t, _)| Some(*t) == type_) {
+            Some((t, condition)) if !written.contains(t) => {
+                written.push(t);
+                merged.push(condition.clone());
             }
             // A second entry of one of our types (the CRD keys the list on
             // `type`, so only a hand-edited object could hold one): merged
@@ -397,8 +443,8 @@ fn build_conditions(
             None => merged.push(condition.clone()),
         }
     }
-    for d in desired.iter().filter(|d| !written.contains(&d.type_)) {
-        merged.push(ours(d));
+    for (_, condition) in ours.iter().filter(|(t, _)| !written.contains(t)) {
+        merged.push(condition.clone());
     }
     merged
 }
@@ -1021,10 +1067,13 @@ fn list_message(items: impl Iterator<Item = String>) -> String {
     message
 }
 
+/// `attached_listener_sets`: the `status.attachedListenerSets` to report, or
+/// `None` to leave the field alone (the cluster serves no ListenerSet).
 async fn write_gateway(
     client: &Client,
     gw: &GatewayResult,
     published: &Publication,
+    attached_listener_sets: Option<i32>,
 ) -> Result<(), kube::Error> {
     let addresses = status_addresses(&gw.requested_addresses, published.addresses());
     let api = raw_api::<Gateway>(client, Some(&gw.namespace));
@@ -1068,7 +1117,18 @@ async fn write_gateway(
     // that carry other controllers' conditions as read: only ours can differ,
     // so a foreign write alone never makes this pass patch.
     let conditions_unchanged = cur == Some(desired.as_slice());
-    if conditions_unchanged && addresses_unchanged && listeners_unchanged {
+    // Absent reads as 0, which is what it means (the conformance suite reads it
+    // so too). Comparing it with `None` instead would re-patch on every pass
+    // against a Gateway CRD older than the field, which prunes it: the count
+    // goes out with the next write that has a reason of its own.
+    let attached_unchanged = attached_listener_sets.is_none_or(|count| {
+        status
+            .and_then(|s| s.get("attachedListenerSets"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            == i64::from(count)
+    });
+    if conditions_unchanged && addresses_unchanged && listeners_unchanged && attached_unchanged {
         return Ok(());
     }
     crowded_out(GATEWAY_CONDITIONS, &desired, "status.conditions")?;
@@ -1084,6 +1144,9 @@ async fn write_gateway(
     status.insert("listeners".to_string(), json!(listeners));
     if !addresses.is_empty() {
         status.insert("addresses".to_string(), json!(addresses));
+    }
+    if let Some(count) = attached_listener_sets {
+        status.insert("attachedListenerSets".to_string(), json!(count));
     }
     let uid = current.metadata.uid.as_ref().ok_or_else(|| {
         kube::Error::Service(Box::new(std::io::Error::other("Gateway has no UID")))
@@ -1606,6 +1669,399 @@ where
                 debug!(kind = route.kind.as_str(), namespace = %route.namespace, name = %route.name, "route status updated");
                 return Ok(());
             }
+        }
+    }
+}
+
+// ---- ListenerSet status ----------------------------------------------------
+
+/// What separates a refusal's message from the name of the controller that
+/// wrote it. A ListenerSet's status names no controller, unlike a route's
+/// parent entries, and another sozu-gateway deployment writes the very same
+/// messages for its own Gateways: the name is how a refusal is known to be
+/// ours to release, and theirs never. A GatewayClass `controllerName` holds no
+/// space, so what follows the last separator is the whole name.
+const REFUSED_BY: &str = "; refused by ";
+
+/// The refusal's condition message: why, then whose. `why` is clipped to what
+/// [`MAX_MESSAGE_BYTES`] leaves beside the name, so the clip
+/// [`build_conditions`] applies to every message never cuts the name off: a
+/// refusal without it would be nobody's, and never released. (A
+/// `controllerName` is at most 253 bytes; a longer one names no GatewayClass,
+/// so it answers no ListenerSet.)
+fn refusal_message(why: &str, controller_name: &str) -> String {
+    let by = format!("{REFUSED_BY}{controller_name}");
+    format!(
+        "{}{by}",
+        clip(why, MAX_MESSAGE_BYTES.saturating_sub(by.len()))
+    )
+}
+
+/// The ListenerSet status this instance answers for: one refusal per
+/// ListenerSet naming a Gateway of our class, and the refusals of ours that
+/// nothing of ours answers any more, to hand back to the CRD's `Pending`.
+#[derive(Debug, Default)]
+pub struct ListenerSetAnswers {
+    pub refusals: Vec<ListenerSetResult>,
+    pub releases: Vec<ListenerSetRelease>,
+}
+
+/// Narrows `inputs` to what this instance serves
+/// ([`GatewayScope::filter_inputs`]), and returns the ListenerSet status it
+/// answers, taken from `inputs` **before** they are narrowed.
+///
+/// A refusal never touches Sōzu, so which data plane serves its Gateway, if
+/// any yet, does not matter to it. It is cluster-wide status, like
+/// GatewayClass status, and goes to the default instance alone, over every
+/// Gateway of our class: one writer, which survives every Gateway. Narrowed
+/// first, the Ingress-only default of automatic provisioning would keep no
+/// Gateway, answer nothing and release every refusal it wrote. The scoped
+/// instances could not do it either: none owns the name a `parentRef` is
+/// moved to, and a provisioned one stops reconciling the moment its Gateway
+/// is deleted. Scoped instances answer nothing.
+pub fn answer_listener_sets_then_scope(
+    cfg: &BuildConfig,
+    inputs: &mut Inputs,
+    scope: &GatewayScope,
+) -> ListenerSetAnswers {
+    let answers = listener_set_answers(cfg, inputs, scope);
+    scope.filter_inputs(inputs);
+    answers
+}
+
+/// What `scope` answers of ListenerSet status, from `inputs` not yet narrowed
+/// (see [`answer_listener_sets_then_scope`], the only way in).
+fn listener_set_answers(
+    cfg: &BuildConfig,
+    inputs: &Inputs,
+    scope: &GatewayScope,
+) -> ListenerSetAnswers {
+    if !scope.answers_listener_sets() {
+        return ListenerSetAnswers::default();
+    }
+    let refusals = build_listener_sets(cfg, inputs);
+    let releases = listener_set_releases(&refusals, &inputs.listener_sets, &cfg.controller_name);
+    ListenerSetAnswers { refusals, releases }
+}
+
+/// One entry of a ListenerSet's `status.listeners` as written: kopium's
+/// `ListenerSetStatusListeners`, its conditions kept as read (see
+/// [`RawCondition`]). `supportedKinds` is left out: the listener is not
+/// attached, so it supports no route kind, and saying nothing is the honest
+/// spelling of that.
+#[derive(Debug, Serialize)]
+struct ListenerSetListenerStatus {
+    name: String,
+    #[serde(rename = "attachedRoutes")]
+    attached_routes: i32,
+    conditions: Vec<RawCondition>,
+}
+
+/// What a refused ListenerSet's status should read: its conditions, and its
+/// `status.listeners` (empty when the refusal is about the whole set, which
+/// removes the field). `Accepted` and `Programmed` replace the CRD's `Pending`
+/// defaults; both carry the refusal's reason, as the Gateway API's own
+/// examples do, and the problem saying why. Both condition lists are merged
+/// ones ([`build_conditions`]): a condition of a type the API does not define
+/// at that level stays where it was, as read.
+///
+/// Pure, so the loop-safety property is testable without an apiserver:
+/// feeding it its own output must be a fixed point.
+fn listener_set_status(
+    ls: &ListenerSetResult,
+    status: Option<&Value>,
+    controller_name: &str,
+) -> (Vec<RawCondition>, Vec<ListenerSetListenerStatus>) {
+    let problems: Vec<&Problem> = ls.problems.iter().collect();
+    let message = refusal_message(
+        &problems_message(&problems, "ListenerSet refused by sozu-gateway"),
+        controller_name,
+    );
+    let reason = ls.refusal.reason();
+    let conditions = build_conditions(
+        LISTENER_SET_CONDITIONS,
+        &[
+            Desired {
+                type_: "Accepted",
+                status: false,
+                reason,
+                message: message.clone(),
+            },
+            Desired {
+                type_: "Programmed",
+                status: false,
+                reason,
+                message,
+            },
+        ],
+        raw_list(status, "conditions"),
+        ls.generation,
+    );
+
+    let cur_listeners = raw_list(status, "listeners").unwrap_or_default();
+    let listeners = ls
+        .listeners
+        .iter()
+        .map(|name| {
+            let prev = cur_listeners
+                .iter()
+                .find(|l| l["name"] == *name)
+                .and_then(|l| raw_list(Some(l), "conditions"));
+            let conditions = build_conditions(
+                LISTENER_SET_LISTENER_CONDITIONS,
+                &[
+                    // The reason GEP-1713 sets aside for an implementation
+                    // that rejects ListenerSet listeners: a Gateway here
+                    // takes none beyond its own.
+                    Desired {
+                        type_: "Accepted",
+                        status: false,
+                        reason: "TooManyListeners",
+                        message: "This controller attaches no ListenerSet listener: a Gateway \
+                                  serves only the listeners it declares itself"
+                            .to_string(),
+                    },
+                    Desired {
+                        type_: "Programmed",
+                        status: false,
+                        reason: "Invalid",
+                        message: "Listener not programmed into Sōzu: it is not attached"
+                            .to_string(),
+                    },
+                ],
+                prev,
+                ls.generation,
+            );
+            ListenerSetListenerStatus {
+                name: name.clone(),
+                // Routes naming a ListenerSet are not attached to it.
+                attached_routes: 0,
+                conditions,
+            }
+        })
+        .collect();
+    (conditions, listeners)
+}
+
+/// Does the current status already read what we would write? An absent list
+/// and an empty one are the same thing.
+fn listener_set_status_unchanged(
+    status: Option<&Value>,
+    conditions: &[RawCondition],
+    listeners: &[ListenerSetListenerStatus],
+) -> bool {
+    raw_list(status, "conditions").unwrap_or_default() == conditions
+        && list_unchanged(raw_list(status, "listeners"), listeners)
+}
+
+async fn write_listener_set(
+    client: &Client,
+    ls: &ListenerSetResult,
+    controller_name: &str,
+) -> Result<(), kube::Error> {
+    let api = raw_api::<ListenerSet>(client, Some(&ls.namespace));
+    let current = api.get(&ls.name).await?;
+    if current.metadata.generation != ls.generation || current.metadata.uid != ls.uid {
+        // The watch rebuilds a changed or recreated ListenerSet. This result
+        // would claim to have observed a spec it never saw.
+        debug!(
+            namespace = %ls.namespace,
+            name = %ls.name,
+            built = ?ls.generation,
+            live = ?current.metadata.generation,
+            "ListenerSet status deferred: it changed since the build"
+        );
+        return Ok(());
+    }
+    let status = current.data.get("status");
+    let (conditions, listeners) = listener_set_status(ls, status, controller_name);
+    if listener_set_status_unchanged(status, &conditions, &listeners) {
+        return Ok(());
+    }
+    crowded_out(LISTENER_SET_CONDITIONS, &conditions, "status.conditions")?;
+    for listener in &listeners {
+        crowded_out(
+            LISTENER_SET_LISTENER_CONDITIONS,
+            &listener.conditions,
+            &format!("the conditions of listener {}", listener.name),
+        )?;
+    }
+    let version = current.metadata.resource_version.as_ref().ok_or_else(|| {
+        kube::Error::Service(Box::new(std::io::Error::other(
+            "ListenerSet has no resourceVersion",
+        )))
+    })?;
+    // A merge patch replaces both lists whole; `null` removes `listeners`.
+    let listeners = if listeners.is_empty() {
+        Value::Null
+    } else {
+        json!(listeners)
+    };
+    let patch = json!({
+        "metadata": { "resourceVersion": version },
+        "status": { "conditions": conditions, "listeners": listeners },
+    });
+    match api
+        .patch_status(&ls.name, &PatchParams::default(), &Patch::Merge(&patch))
+        .await
+    {
+        // Someone wrote in between. That write is itself a watch event, so
+        // the next pass re-reads it and merges our conditions again.
+        Err(kube::Error::Api(error)) if error.code == 409 => {
+            debug!(namespace = %ls.namespace, name = %ls.name, "ListenerSet status changed under us; the next pass rewrites it");
+            Ok(())
+        }
+        Err(error) => Err(error),
+        Ok(_) => {
+            debug!(namespace = %ls.namespace, name = %ls.name, reason = ls.refusal.reason(), "ListenerSet status updated");
+            Ok(())
+        }
+    }
+}
+
+/// A ListenerSet still reading a refusal of ours that nothing of ours answers
+/// any more, to hand back to the CRD's `Pending`. Carries the identity and
+/// generation it was chosen at, like [`RouteStatusUpdate`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListenerSetRelease {
+    namespace: String,
+    name: String,
+    uid: Option<String>,
+    generation: Option<i64>,
+}
+
+/// Does this ListenerSet status, as read, hold a refusal `controller_name`
+/// wrote? Decided on its `Accepted` condition, the one both refusals and the
+/// conformance suite key on: `False`, a refusal's reason, and our name after
+/// [`REFUSED_BY`]. The name is the proof, never the words before it, so that a
+/// build which rewords a refusal still releases those an earlier one wrote.
+fn carries_our_refusal(status: Option<&Value>, controller_name: &str) -> bool {
+    raw_list(status, "conditions")
+        .unwrap_or_default()
+        .iter()
+        .find(|c| condition_type(c) == Some("Accepted"))
+        .is_some_and(|c| {
+            c["status"] == "False"
+                && ListenerSetRefusal::ALL
+                    .iter()
+                    .any(|refusal| c["reason"] == refusal.reason())
+                && c["message"]
+                    .as_str()
+                    .and_then(|message| message.rsplit_once(REFUSED_BY))
+                    .is_some_and(|(_, by)| by == controller_name)
+        })
+}
+
+/// The ListenerSets reading a refusal of ours that `answered` (every refusal
+/// the default instance writes, over every Gateway of our class) leaves out:
+/// whatever moved — the Gateway deleted or moved to another class, or the
+/// `parentRef` moved to a missing Gateway, another class's or no Gateway at
+/// all — nothing of ours answers them any more. A refusal another controller
+/// wrote, another sozu-gateway deployment's included, names that controller
+/// and is left alone, so two deployments never undo each other.
+///
+/// Read from the cache, so the common case (nothing of ours to release) costs
+/// no apiserver call; the status of a ListenerSet that is answered is not even
+/// looked at.
+fn listener_set_releases(
+    answered: &[ListenerSetResult],
+    listener_sets: &[Arc<ListenerSet>],
+    controller_name: &str,
+) -> Vec<ListenerSetRelease> {
+    let answered: HashSet<(&str, &str)> = answered
+        .iter()
+        .map(|r| (r.namespace.as_str(), r.name.as_str()))
+        .collect();
+    listener_sets
+        .iter()
+        .filter_map(|ls| {
+            let namespace = ls.metadata.namespace.as_deref().unwrap_or("default");
+            let name = ls.metadata.name.as_deref().unwrap_or_default();
+            if answered.contains(&(namespace, name)) {
+                return None;
+            }
+            // The cache decodes the status; the check reads it raw, as the
+            // live object is read before a release.
+            let status = serde_json::to_value(&ls.status).ok();
+            carries_our_refusal(status.as_ref(), controller_name).then(|| ListenerSetRelease {
+                namespace: namespace.to_string(),
+                name: name.to_string(),
+                uid: ls.metadata.uid.clone(),
+                generation: ls.metadata.generation,
+            })
+        })
+        .collect()
+}
+
+/// The conditions of a released ListenerSet: the CRD's own `Pending` pair,
+/// byte for byte what it defaults a ListenerSet nobody answered to, in place
+/// of our refusal, and every condition of a type the API does not define on a
+/// ListenerSet where it was, as read ([`merge_conditions`]).
+fn released_conditions(current: Option<&[RawCondition]>) -> Vec<RawCondition> {
+    let pending = |type_: &'static str| {
+        (
+            type_,
+            json!({
+                "type": type_,
+                "status": "Unknown",
+                "reason": "Pending",
+                "message": "Waiting for controller",
+                "lastTransitionTime": "1970-01-01T00:00:00Z",
+            }),
+        )
+    };
+    merge_conditions(
+        LISTENER_SET_CONDITIONS,
+        &[pending("Accepted"), pending("Programmed")],
+        current.unwrap_or_default(),
+    )
+}
+
+async fn release_listener_set(
+    client: &Client,
+    release: &ListenerSetRelease,
+    controller_name: &str,
+) -> Result<(), kube::Error> {
+    let api = raw_api::<ListenerSet>(client, Some(&release.namespace));
+    let current = api.get(&release.name).await?;
+    let status = current.data.get("status");
+    if current.metadata.generation != release.generation
+        || current.metadata.uid != release.uid
+        || !carries_our_refusal(status, controller_name)
+    {
+        // Changed since the cache showed it, or answered by someone else
+        // meanwhile: the watch brings a fresh decision.
+        return Ok(());
+    }
+    let conditions = released_conditions(raw_list(status, "conditions"));
+    crowded_out(LISTENER_SET_CONDITIONS, &conditions, "status.conditions")?;
+    let version = current.metadata.resource_version.as_ref().ok_or_else(|| {
+        kube::Error::Service(Box::new(std::io::Error::other(
+            "ListenerSet has no resourceVersion",
+        )))
+    })?;
+    // The listener entries are ours: nothing else answers a ListenerSet that
+    // reads our refusal.
+    let patch = json!({
+        "metadata": { "resourceVersion": version },
+        "status": { "conditions": conditions, "listeners": Value::Null },
+    });
+    match api
+        .patch_status(
+            &release.name,
+            &PatchParams::default(),
+            &Patch::Merge(&patch),
+        )
+        .await
+    {
+        Err(kube::Error::Api(error)) if error.code == 409 => {
+            debug!(namespace = %release.namespace, name = %release.name, "ListenerSet status changed under us; the next pass decides again");
+            Ok(())
+        }
+        Err(error) => Err(error),
+        Ok(_) => {
+            debug!(namespace = %release.namespace, name = %release.name, "ListenerSet refusal released: nothing of ours answers it any more");
+            Ok(())
         }
     }
 }
@@ -3134,6 +3590,7 @@ mod tests {
                     not_published,
                     scope,
                     &features,
+                    false,
                 )
                 .await
             }
@@ -3527,7 +3984,8 @@ mod tests {
                     // one of them must send the version it read.
                     let versioned = gateway
                         || state.object["kind"] == "HTTPRoute"
-                        || state.object["kind"] == "GatewayClass";
+                        || state.object["kind"] == "GatewayClass"
+                        || state.object["kind"] == "ListenerSet";
                     if versioned {
                         assert!(patch["metadata"]["resourceVersion"].is_string());
                     }
@@ -3712,7 +4170,7 @@ mod tests {
         replacement["metadata"]["uid"] = json!("gateway-replacement");
         replacement["metadata"]["resourceVersion"] = json!("2");
         let (client, state) = mock_client(replacement.clone(), false, false);
-        write_gateway(&client, &gateway_result(), &pending())
+        write_gateway(&client, &gateway_result(), &pending(), None)
             .await
             .unwrap();
         let state = state.lock().unwrap();
@@ -3734,7 +4192,7 @@ mod tests {
             let (client, state) = mock_client(current_gateway(), false, false);
             state.lock().unwrap().replace_before_patch = Some(newer.clone());
 
-            let result = write_gateway(&client, &gateway_result(), &pending()).await;
+            let result = write_gateway(&client, &gateway_result(), &pending(), None).await;
             assert!(matches!(result, Err(kube::Error::Api(error)) if error.code == 409));
             let state = state.lock().unwrap();
             assert_eq!(state.gets, 1);
@@ -3756,7 +4214,7 @@ mod tests {
             .unwrap()
             .remove("resourceVersion");
         let (client, state) = mock_client(current, false, false);
-        let result = write_gateway(&client, &gateway_result(), &pending()).await;
+        let result = write_gateway(&client, &gateway_result(), &pending(), None).await;
         assert!(matches!(result, Err(kube::Error::Service(_))));
         assert_eq!(state.lock().unwrap().patches, 0);
     }
@@ -3806,7 +4264,9 @@ mod tests {
             resolved_refs: true,
             resolved_refs_reason: "ResolvedRefs",
         }];
-        write_gateway(&client, &built, &published).await.unwrap();
+        write_gateway(&client, &built, &published, None)
+            .await
+            .unwrap();
         {
             let state = state.lock().unwrap();
             assert_eq!(state.gets, 1);
@@ -3815,7 +4275,9 @@ mod tests {
         }
 
         built.generation = Some(2);
-        write_gateway(&client, &built, &published).await.unwrap();
+        write_gateway(&client, &built, &published, None)
+            .await
+            .unwrap();
         {
             let state = state.lock().unwrap();
             assert_eq!(state.patches, 1);
@@ -3824,7 +4286,9 @@ mod tests {
             assert!(stamps.iter().all(|g| *g == json!(2)), "{stamps:?}");
             assert_eq!(state.object["status"]["addresses"], json!(assigned));
         }
-        write_gateway(&client, &built, &published).await.unwrap();
+        write_gateway(&client, &built, &published, None)
+            .await
+            .unwrap();
         assert_eq!(
             state.lock().unwrap().patches,
             1,
@@ -3837,7 +4301,9 @@ mod tests {
         built.generation = Some(1);
         built.listeners.clear();
         let written = state.lock().unwrap().object.clone();
-        write_gateway(&client, &built, &published).await.unwrap();
+        write_gateway(&client, &built, &published, None)
+            .await
+            .unwrap();
         let state = state.lock().unwrap();
         assert_eq!(state.patches, 1);
         assert_eq!(state.object, written);
@@ -3849,7 +4315,9 @@ mod tests {
         let current = current_gateway();
         let gateway = gateway_result();
         let (client, state) = mock_client(current, false, false);
-        write_gateway(&client, &gateway, &pending()).await.unwrap();
+        write_gateway(&client, &gateway, &pending(), None)
+            .await
+            .unwrap();
         {
             let state = state.lock().unwrap();
             let condition = state.object["status"]["conditions"]
@@ -3867,15 +4335,22 @@ mod tests {
             );
             assert_eq!(state.patches, 1);
         }
-        write_gateway(&client, &gateway, &pending()).await.unwrap();
+        write_gateway(&client, &gateway, &pending(), None)
+            .await
+            .unwrap();
         assert_eq!(state.lock().unwrap().patches, 1, "waiting is a fixed point");
         let assigned = vec![GatewayStatusAddresses {
             r#type: Some("IPAddress".into()),
             value: "198.51.100.20".into(),
         }];
-        write_gateway(&client, &gateway, &Publication::Ready(assigned.clone()))
-            .await
-            .unwrap();
+        write_gateway(
+            &client,
+            &gateway,
+            &Publication::Ready(assigned.clone()),
+            None,
+        )
+        .await
+        .unwrap();
         {
             let state = state.lock().unwrap();
             let condition = state.object["status"]["conditions"]
@@ -3889,15 +4364,20 @@ mod tests {
             assert_eq!(state.object["status"]["addresses"], json!(assigned));
             assert_eq!(state.patches, 2);
         }
-        write_gateway(&client, &gateway, &Publication::Ready(assigned.clone()))
-            .await
-            .unwrap();
+        write_gateway(
+            &client,
+            &gateway,
+            &Publication::Ready(assigned.clone()),
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             state.lock().unwrap().patches,
             2,
             "assigned is a fixed point"
         );
-        write_gateway(&client, &gateway, &Publication::NotPublished)
+        write_gateway(&client, &gateway, &Publication::NotPublished, None)
             .await
             .unwrap();
         assert_eq!(
@@ -3931,7 +4411,7 @@ mod tests {
         let mut gateway = gateway_result();
         gateway.insecure_frontend_validation = true;
         let (client, state) = mock_client(current, false, false);
-        write_gateway(&client, &gateway, &published())
+        write_gateway(&client, &gateway, &published(), None)
             .await
             .unwrap();
         let accepted_since = {
@@ -3957,7 +4437,7 @@ mod tests {
             assert_eq!(conditions(&state.object)[0], foreign);
             condition(&state.object, "Accepted").unwrap()["lastTransitionTime"].clone()
         };
-        write_gateway(&client, &gateway, &published())
+        write_gateway(&client, &gateway, &published(), None)
             .await
             .unwrap();
         assert_eq!(state.lock().unwrap().patches, 1, "a fixed point");
@@ -3965,7 +4445,7 @@ mod tests {
         // Back to AllowValidOnly, or no validation: the condition goes, and
         // the others keep their transition times and their places.
         gateway.insecure_frontend_validation = false;
-        write_gateway(&client, &gateway, &published())
+        write_gateway(&client, &gateway, &published(), None)
             .await
             .unwrap();
         let state = state.lock().unwrap();
@@ -4260,7 +4740,7 @@ mod tests {
         };
         let built = sozu_gw_builder::build(&sozu_gw_builder::BuildConfig::default(), &inputs);
         let (client, state) = mock_client(gateway, false, false);
-        write_gateway(&client, &built.gateways[0], &published)
+        write_gateway(&client, &built.gateways[0], &published, None)
             .await
             .unwrap();
         let state = state.lock().unwrap();
@@ -4374,11 +4854,11 @@ mod tests {
             };
             let built = sozu_gw_builder::build(&sozu_gw_builder::BuildConfig::default(), &inputs);
             let (client, state) = mock_client(gateway, false, false);
-            write_gateway(&client, &built.gateways[0], &published)
+            write_gateway(&client, &built.gateways[0], &published, None)
                 .await
                 .unwrap_or_else(|e| panic!("{requests:?}: {e}"));
             let patches = state.lock().unwrap().patches;
-            write_gateway(&client, &built.gateways[0], &published)
+            write_gateway(&client, &built.gateways[0], &published, None)
                 .await
                 .unwrap();
             let state = state.lock().unwrap();
@@ -4584,18 +5064,20 @@ mod tests {
             let built = sozu_gw_builder::build(&sozu_gw_builder::BuildConfig::default(), &inputs);
             if let Some(stale) = previous.take() {
                 let before = state.lock().unwrap().patches;
-                write_gateway(&client, &stale, &published).await.unwrap();
+                write_gateway(&client, &stale, &published, None)
+                    .await
+                    .unwrap();
                 assert_eq!(
                     state.lock().unwrap().patches,
                     before,
                     "generation {generation}: the previous spec's result is deferred"
                 );
             }
-            write_gateway(&client, &built.gateways[0], &published)
+            write_gateway(&client, &built.gateways[0], &published, None)
                 .await
                 .unwrap();
             let patches = state.lock().unwrap().patches;
-            write_gateway(&client, &built.gateways[0], &published)
+            write_gateway(&client, &built.gateways[0], &published, None)
                 .await
                 .unwrap();
             previous = Some(built.gateways[0].clone());
@@ -4673,6 +5155,7 @@ mod tests {
             &Publication::NotPublished,
             &scoped,
             &supported_features(&default_exposure(), false),
+            false,
         )
         .await;
         assert_eq!(state.lock().unwrap().gets, 0);
@@ -4685,6 +5168,7 @@ mod tests {
             &Publication::NotPublished,
             &GatewayScope::default(),
             &supported_features(&default_exposure(), false),
+            false,
         )
         .await;
         assert_eq!(state.lock().unwrap().gets, 1);
@@ -4839,7 +5323,7 @@ mod tests {
             resolved_refs_reason: "ResolvedRefs",
         }];
         let (client, state) = mock_client(current, false, false);
-        let write = || write_gateway(&client, &gateway, &Publication::NotPublished);
+        let write = || write_gateway(&client, &gateway, &Publication::NotPublished, None);
 
         write().await.unwrap();
         {
@@ -4889,7 +5373,7 @@ mod tests {
             "a result built before the bump defers"
         );
         gateway.generation = Some(2);
-        write_gateway(&client, &gateway, &Publication::NotPublished)
+        write_gateway(&client, &gateway, &Publication::NotPublished, None)
             .await
             .unwrap();
         let state = state.lock().unwrap();
@@ -5274,5 +5758,876 @@ mod tests {
 
         let full = conditions_of(&current["status"]["conditions"]);
         assert!(crowded_out(GATEWAY_CLASS_CONDITIONS, &full, "status.conditions").is_ok());
+    }
+
+    /// A problem quoting a tenant-chosen string whole (an unbounded CRD
+    /// field) must not take the condition past what the CRDs accept, which
+    /// would get the whole status patch refused: the message is held to
+    /// [`MAX_MESSAGE_BYTES`], shared out among the problems shown, each one
+    /// clipped on a character boundary, so the others still show.
+    #[test]
+    fn problems_message_fits_a_condition_whatever_the_problems_hold() {
+        let huge: Vec<Problem> = (0..8)
+            .map(|i| Problem::AllowedListenersUnsupported {
+                selector_unevaluable: Some(format!("{i}{}", "é".repeat(40_000))),
+            })
+            .collect();
+        let refs: Vec<&Problem> = huge.iter().collect();
+        let message = problems_message(&refs, "");
+        assert!(
+            message.len() <= MAX_MESSAGE_BYTES,
+            "{} bytes",
+            message.len()
+        );
+        assert!(message.len() <= 32_768, "{} bytes", message.len());
+        assert_eq!(message.matches('…').count(), 5, "five shown, each clipped");
+        assert!(message.ends_with("(+3 more)"));
+
+        let short = Problem::ServiceNotFound {
+            service: "demo/web".into(),
+        };
+        let mixed = problems_message(&[&huge[0], &short], "");
+        assert!(mixed.contains("demo/web"), "not crowded out");
+    }
+
+    // ---- ListenerSet ----------------------------------------------------
+
+    const CONTROLLER: &str = "sozu.io/gateway-controller";
+
+    fn listener_set_result(refusal: ListenerSetRefusal) -> ListenerSetResult {
+        let gateway = "infra/gw".to_string();
+        let (listeners, problem) = match refusal {
+            ListenerSetRefusal::NotAllowed => (
+                vec![],
+                Problem::ListenerSetNotAllowed {
+                    gateway,
+                    reason: "its spec.allowedListeners admits no ListenerSet".into(),
+                },
+            ),
+            ListenerSetRefusal::ListenersNotValid => (
+                vec!["a".to_string(), "b".to_string()],
+                Problem::ListenerSetUnsupported { gateway },
+            ),
+        };
+        ListenerSetResult {
+            namespace: "infra".into(),
+            name: "ls".into(),
+            uid: Some("ls-uid".into()),
+            generation: Some(2),
+            refusal,
+            listeners,
+            problems: vec![problem],
+        }
+    }
+
+    /// A ListenerSet as the apiserver hands it over before any controller
+    /// wrote: the CRD defaults both conditions to `Unknown` / `Pending`.
+    fn current_listener_set() -> serde_json::Value {
+        let pending = |type_: &str| {
+            json!({ "type": type_, "status": "Unknown", "reason": "Pending",
+                "message": "Waiting for controller", "lastTransitionTime": "1970-01-01T00:00:00Z" })
+        };
+        json!({
+            "apiVersion": "gateway.networking.k8s.io/v1", "kind": "ListenerSet",
+            "metadata": { "name": "ls", "namespace": "infra", "generation": 2,
+                "uid": "ls-uid", "resourceVersion": "7" },
+            "spec": { "parentRef": { "name": "gw" },
+                "listeners": [{ "name": "a", "port": 80, "protocol": "HTTP" }] },
+            "status": { "conditions": [pending("Accepted"), pending("Programmed")] }
+        })
+    }
+
+    /// `(type, status, reason)` of each condition, in order.
+    fn summary(conditions: &[RawCondition]) -> Vec<(String, String, String)> {
+        conditions
+            .iter()
+            .map(|c| {
+                let c = typed(c);
+                (c.type_, c.status, c.reason)
+            })
+            .collect()
+    }
+
+    fn triples(expected: &[(&str, &str, &str)]) -> Vec<(String, String, String)> {
+        expected
+            .iter()
+            .map(|(t, s, r)| (t.to_string(), s.to_string(), r.to_string()))
+            .collect()
+    }
+
+    /// What a write leaves in `status`, as the apiserver would hold it.
+    fn written_status(
+        conditions: &[RawCondition],
+        listeners: &[ListenerSetListenerStatus],
+    ) -> serde_json::Value {
+        let mut status = json!({ "conditions": conditions });
+        if !listeners.is_empty() {
+            status["listeners"] = json!(listeners);
+        }
+        status
+    }
+
+    /// The shape `ListenerSetDefaultNotAllowed` and
+    /// `ListenerSetAllowedNamespaceNone` check, built end to end: both
+    /// conditions `False` / `NotAllowed` at the object's generation, the
+    /// CRD's `Pending` defaults gone, and no listener entries.
+    #[test]
+    fn a_listener_set_its_gateway_does_not_allow_reads_not_allowed() {
+        fn object<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> Arc<T> {
+            Arc::new(serde_json::from_value(v).unwrap())
+        }
+        let inputs = sozu_gw_builder::Inputs {
+            gateway_classes: vec![object(json!({
+                "metadata": { "name": "sozu" },
+                "spec": { "controllerName": "sozu.io/gateway-controller" }
+            }))],
+            gateways: vec![object(json!({
+                "metadata": { "name": "gw", "namespace": "infra" },
+                "spec": { "gatewayClassName": "sozu",
+                    "listeners": [{ "name": "http", "protocol": "HTTP", "port": 80 }] }
+            }))],
+            listener_sets: vec![object(current_listener_set())],
+            ..Default::default()
+        };
+        let cfg = sozu_gw_builder::BuildConfig::default();
+        let out = sozu_gw_builder::build(&cfg, &inputs);
+        assert!(out.gateways[0].accepted, "the Gateway itself is unaffected");
+        let current = current_listener_set();
+        let answered = listener_set_answers(&cfg, &inputs, &GatewayScope::default());
+        assert!(answered.releases.is_empty());
+        let (conditions, listeners) =
+            listener_set_status(&answered.refusals[0], current.get("status"), CONTROLLER);
+        let read: Vec<_> = conditions
+            .iter()
+            .map(|c| {
+                let c = typed(c);
+                (c.type_, c.status, c.reason, c.observed_generation)
+            })
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (
+                    "Accepted".into(),
+                    "False".into(),
+                    "NotAllowed".into(),
+                    Some(2)
+                ),
+                (
+                    "Programmed".into(),
+                    "False".into(),
+                    "NotAllowed".into(),
+                    Some(2)
+                ),
+            ]
+        );
+        let message = typed(&conditions[0]).message;
+        assert!(
+            message.starts_with("Gateway infra/gw does not allow this ListenerSet: "),
+            "{message}"
+        );
+        assert!(
+            message.ends_with("; refused by sozu.io/gateway-controller"),
+            "{message}"
+        );
+        assert!(listeners.is_empty());
+        assert!(!listener_set_status_unchanged(
+            current.get("status"),
+            &conditions,
+            &listeners
+        ));
+    }
+
+    /// Admitted, it is refused all the same, and each listener says so.
+    #[test]
+    fn an_admitted_listener_set_refuses_each_listener() {
+        let ls = listener_set_result(ListenerSetRefusal::ListenersNotValid);
+        let (conditions, listeners) = listener_set_status(&ls, None, CONTROLLER);
+        assert!(conditions.iter().map(typed).all(|c| c.status == "False"
+            && c.reason == "ListenersNotValid"
+            && c.observed_generation == Some(2)));
+        assert!(typed(&conditions[0])
+            .message
+            .contains("does not support ListenerSets"));
+        let names: Vec<&str> = listeners.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        for listener in &listeners {
+            assert_eq!(listener.attached_routes, 0);
+            let entry = serde_json::to_value(listener).unwrap();
+            assert!(entry.get("supportedKinds").is_none(), "{entry}");
+            assert_eq!(
+                summary(&listener.conditions),
+                triples(&[
+                    ("Accepted", "False", "TooManyListeners"),
+                    ("Programmed", "False", "Invalid"),
+                ])
+            );
+            assert!(listener
+                .conditions
+                .iter()
+                .all(|c| typed(c).observed_generation == Some(2)));
+            // What kopium generates for the CRD reads the entry back.
+            let _: sozu_gw_gateway_api::listenerset::ListenerSetStatusListeners =
+                serde_json::from_value(entry).unwrap();
+        }
+    }
+
+    /// The loop-safety contract: rebuilding from our own status is a fixed
+    /// point, for both refusals. A condition someone else wrote, on the set or
+    /// in one of its listener entries, stays where it was, byte for byte: the
+    /// fractional, offset `lastTransitionTime` a typed `Condition` would
+    /// re-spell included.
+    #[test]
+    fn rebuilding_a_listener_set_from_our_own_status_is_a_fixed_point() {
+        let foreign = foreign_condition("example.com/Audited", 1);
+        for refusal in [
+            ListenerSetRefusal::NotAllowed,
+            ListenerSetRefusal::ListenersNotValid,
+        ] {
+            let ls = listener_set_result(refusal);
+            let mut seeded = current_listener_set()["status"].clone();
+            seeded["conditions"]
+                .as_array_mut()
+                .unwrap()
+                .insert(0, foreign.clone());
+            seeded["listeners"] = json!([{
+                "name": "a", "attachedRoutes": 0,
+                "conditions": [foreign.clone()]
+            }]);
+            let (conditions, listeners) = listener_set_status(&ls, Some(&seeded), CONTROLLER);
+            assert_eq!(conditions.len(), 3, "{refusal:?}");
+            assert_eq!(conditions[0], foreign, "kept in place, as read");
+            assert_eq!(
+                conditions.iter().filter(|c| **c == foreign).count(),
+                1,
+                "kept once"
+            );
+            if refusal == ListenerSetRefusal::ListenersNotValid {
+                assert_eq!(listeners[0].conditions[0], foreign, "{refusal:?}");
+                assert_eq!(listeners[0].conditions.len(), 3);
+                assert_eq!(listeners[1].conditions.len(), 2);
+            }
+            let written = written_status(&conditions, &listeners);
+            let (again, again_listeners) = listener_set_status(&ls, Some(&written), CONTROLLER);
+            assert_eq!(again, conditions, "{refusal:?}");
+            assert_eq!(
+                serde_json::to_value(&again_listeners).unwrap(),
+                serde_json::to_value(&listeners).unwrap()
+            );
+            assert!(listener_set_status_unchanged(
+                Some(&written),
+                &again,
+                &again_listeners
+            ));
+        }
+    }
+
+    /// A Gateway that stops admitting the set: the listener entries go, and
+    /// the conditions move to `NotAllowed`.
+    #[test]
+    fn losing_admission_clears_the_listener_entries() {
+        let admitted = listener_set_result(ListenerSetRefusal::ListenersNotValid);
+        let (conditions, listeners) = listener_set_status(&admitted, None, CONTROLLER);
+        let written = written_status(&conditions, &listeners);
+        let refused = listener_set_result(ListenerSetRefusal::NotAllowed);
+        let (conditions, listeners) = listener_set_status(&refused, Some(&written), CONTROLLER);
+        assert!(listeners.is_empty());
+        assert_eq!(typed(&conditions[0]).reason, "NotAllowed");
+        assert!(!listener_set_status_unchanged(
+            Some(&written),
+            &conditions,
+            &listeners
+        ));
+    }
+
+    /// Every condition message is clipped to [`MAX_MESSAGE_BYTES`], so a
+    /// refusal whose reason is long must still end with the name that makes
+    /// it ours: cut off, it would be nobody's refusal and never released.
+    #[test]
+    fn a_refusal_keeps_its_owner_whatever_its_reason_holds() {
+        let mut ls = listener_set_result(ListenerSetRefusal::NotAllowed);
+        ls.problems = (0..7)
+            .map(|i| Problem::ListenerSetNotAllowed {
+                gateway: format!("infra/{i}{}", "g".repeat(250)),
+                reason: "é".repeat(20_000),
+            })
+            .collect();
+        let (conditions, _) = listener_set_status(&ls, None, CONTROLLER);
+        for condition in &conditions {
+            let message = typed(condition).message;
+            assert!(
+                message.len() <= MAX_MESSAGE_BYTES,
+                "{} bytes",
+                message.len()
+            );
+            assert!(message.contains('…'), "the cut is marked");
+            assert!(message.ends_with(&format!("{REFUSED_BY}{CONTROLLER}")));
+        }
+        let written = written_status(&conditions, &[]);
+        assert!(carries_our_refusal(Some(&written), CONTROLLER));
+        let (again, _) = listener_set_status(&ls, Some(&written), CONTROLLER);
+        assert_eq!(again, conditions, "a fixed point once clipped");
+    }
+
+    #[tokio::test]
+    async fn a_listener_set_is_written_once_then_left_alone() {
+        let (client, state) = mock_client(current_listener_set(), false, false);
+        let ls = listener_set_result(ListenerSetRefusal::NotAllowed);
+        write_listener_set(&client, &ls, CONTROLLER).await.unwrap();
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(state.patches, 1);
+            let patch = state.last_patch.as_ref().unwrap();
+            assert_eq!(patch["metadata"]["resourceVersion"], "7");
+            assert!(patch["status"]["listeners"].is_null(), "removed, not []");
+            assert_eq!(patch["status"]["conditions"][0]["reason"], "NotAllowed");
+        }
+        write_listener_set(&client, &ls, CONTROLLER).await.unwrap();
+        assert_eq!(state.lock().unwrap().patches, 1, "a fixed point");
+
+        // A result from an older generation, or for a recreated object, is
+        // not written: the watch brings the rebuild.
+        let mut stale = listener_set_result(ListenerSetRefusal::ListenersNotValid);
+        stale.generation = Some(1);
+        write_listener_set(&client, &stale, CONTROLLER)
+            .await
+            .unwrap();
+        let mut recreated = listener_set_result(ListenerSetRefusal::ListenersNotValid);
+        recreated.uid = Some("another-uid".into());
+        write_listener_set(&client, &recreated, CONTROLLER)
+            .await
+            .unwrap();
+        let state = state.lock().unwrap();
+        assert_eq!(state.patches, 1);
+        assert_eq!(state.gets, 4, "each deferral read the live object");
+    }
+
+    /// Someone else writing between our read and our patch is not an error:
+    /// that write is a watch event of its own, and the next pass merges again.
+    #[tokio::test]
+    async fn a_listener_set_conflict_waits_for_the_next_pass() {
+        let (client, state) = mock_client(current_listener_set(), false, true);
+        let ls = listener_set_result(ListenerSetRefusal::NotAllowed);
+        write_listener_set(&client, &ls, CONTROLLER).await.unwrap();
+        assert_eq!(state.lock().unwrap().conflicts, 1);
+    }
+
+    /// A ListenerSet, or one of its listener entries, that other controllers
+    /// have filled to the CRD's eight conditions is never trimmed to make
+    /// room: the write says so instead of being sent.
+    #[tokio::test]
+    async fn listener_set_conditions_crowded_out_are_told_not_sent() {
+        let full: Vec<serde_json::Value> = (0..7)
+            .map(|i| foreign_condition(&format!("example.net/Check{i}"), 1))
+            .collect();
+        let mut at_set = current_listener_set();
+        at_set["status"]["conditions"]
+            .as_array_mut()
+            .unwrap()
+            .extend(full.iter().cloned());
+        let mut at_listener = current_listener_set();
+        at_listener["status"]["listeners"] = json!([{
+            "name": "b", "attachedRoutes": 0, "conditions": full
+        }]);
+        for (current, at) in [(at_set, "status.conditions"), (at_listener, "listener b")] {
+            let (client, state) = mock_client(current.clone(), false, false);
+            let ls = listener_set_result(ListenerSetRefusal::ListenersNotValid);
+            let error = write_listener_set(&client, &ls, CONTROLLER)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("limit of 8") && error.contains(at),
+                "{error}"
+            );
+            let state = state.lock().unwrap();
+            assert_eq!(state.patches, 0);
+            assert_eq!(state.object, current);
+        }
+    }
+
+    // ---- attachedListenerSets ---------------------------------------------
+
+    /// Where the cluster serves ListenerSet, a Gateway reports none attached,
+    /// once; where it does not, the field is never written.
+    #[tokio::test]
+    async fn a_gateway_reports_no_attached_listener_set_where_the_kind_is_served() {
+        let (client, state) = mock_client(current_gateway(), false, false);
+        write_gateway(
+            &client,
+            &gateway_result(),
+            &Publication::NotPublished,
+            Some(0),
+        )
+        .await
+        .unwrap();
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(state.patches, 1);
+            assert_eq!(state.object["status"]["attachedListenerSets"], 0);
+        }
+        write_gateway(
+            &client,
+            &gateway_result(),
+            &Publication::NotPublished,
+            Some(0),
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.lock().unwrap().patches, 1, "a fixed point");
+
+        let (client, state) = mock_client(current_gateway(), false, false);
+        write_gateway(&client, &gateway_result(), &Publication::NotPublished, None)
+            .await
+            .unwrap();
+        let state = state.lock().unwrap();
+        assert_eq!(state.patches, 1);
+        assert!(state.last_patch.as_ref().unwrap()["status"]
+            .get("attachedListenerSets")
+            .is_none());
+    }
+
+    /// A Gateway CRD older than the field prunes it, so it reads back absent
+    /// after every write: absent must read as 0, or every pass re-patches.
+    #[tokio::test]
+    async fn a_pruned_attached_listener_sets_is_not_rewritten() {
+        let (client, state) = mock_client(current_gateway(), false, false);
+        write_gateway(
+            &client,
+            &gateway_result(),
+            &Publication::NotPublished,
+            Some(0),
+        )
+        .await
+        .unwrap();
+        // What an older CRD keeps of that write.
+        state.lock().unwrap().object["status"]
+            .as_object_mut()
+            .unwrap()
+            .remove("attachedListenerSets");
+        write_gateway(
+            &client,
+            &gateway_result(),
+            &Publication::NotPublished,
+            Some(0),
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.lock().unwrap().patches, 1);
+    }
+
+    /// The count rides the Gateway's own write, so it waits with it: a result
+    /// built from an older generation writes no count either.
+    #[tokio::test]
+    async fn attached_listener_sets_waits_for_the_generation_it_was_built_from() {
+        let mut current = current_gateway();
+        current["metadata"]["generation"] = json!(2);
+        let (client, state) = mock_client(current, false, false);
+        write_gateway(
+            &client,
+            &gateway_result(),
+            &Publication::NotPublished,
+            Some(0),
+        )
+        .await
+        .unwrap();
+        let state = state.lock().unwrap();
+        assert_eq!(state.patches, 0);
+        assert!(state.object["status"].get("attachedListenerSets").is_none());
+    }
+
+    // ---- ListenerSet release ----------------------------------------------
+
+    /// A cached ListenerSet in `namespace` naming `parent`, whose status reads
+    /// the refusal `controller` wrote for it.
+    fn refused_by(
+        controller: &str,
+        namespace: &str,
+        name: &str,
+        parent: serde_json::Value,
+    ) -> Arc<ListenerSet> {
+        let (conditions, listeners) = listener_set_status(
+            &listener_set_result(ListenerSetRefusal::ListenersNotValid),
+            None,
+            controller,
+        );
+        let mut object = current_listener_set();
+        object["metadata"]["namespace"] = json!(namespace);
+        object["metadata"]["name"] = json!(name);
+        object["spec"]["parentRef"] = parent;
+        object["status"] = written_status(&conditions, &listeners);
+        Arc::new(serde_json::from_value(object).unwrap())
+    }
+
+    /// The refusal this controller wrote.
+    fn refused_listener_set(
+        namespace: &str,
+        name: &str,
+        parent: serde_json::Value,
+    ) -> Arc<ListenerSet> {
+        refused_by(CONTROLLER, namespace, name, parent)
+    }
+
+    /// The status of a cached ListenerSet, as the release reads it.
+    fn status_value(ls: &ListenerSet) -> serde_json::Value {
+        serde_json::to_value(&ls.status).unwrap()
+    }
+
+    fn gateway_object(namespace: &str, name: &str, class: &str) -> Arc<Gateway> {
+        Arc::new(
+            serde_json::from_value(json!({
+                "metadata": { "namespace": namespace, "name": name },
+                "spec": { "gatewayClassName": class,
+                    "listeners": [{ "name": "http", "protocol": "HTTP", "port": 80 }] }
+            }))
+            .unwrap(),
+        )
+    }
+
+    fn class_object(name: &str, controller: &str) -> Arc<GatewayClass> {
+        Arc::new(
+            serde_json::from_value(json!({
+                "metadata": { "name": name }, "spec": { "controllerName": controller }
+            }))
+            .unwrap(),
+        )
+    }
+
+    fn names(releases: &[ListenerSetRelease]) -> Vec<String> {
+        releases
+            .iter()
+            .map(|r| format!("{}/{}", r.namespace, r.name))
+            .collect()
+    }
+
+    /// Every refusal of ours that nothing of ours answers is handed back,
+    /// whatever moved: its Gateway deleted, its `parentRef` moved to a missing
+    /// Gateway, to another class's (another controller answers there, or
+    /// nothing does) or to no Gateway at all. A refusal another controller
+    /// wrote — another sozu-gateway deployment's, in the very same words but
+    /// for its own name — is left alone, so two deployments never undo each
+    /// other, and so is any other implementation's.
+    #[test]
+    fn every_refusal_of_ours_left_unanswered_is_released() {
+        let mut theirs =
+            (*refused_listener_set("infra", "other-impl", json!({ "name": "gw" }))).clone();
+        let condition = &mut theirs.status.as_mut().unwrap().conditions.as_mut().unwrap()[0];
+        condition.reason = "NotAllowed".into();
+        condition.message = "ListenerSet is not allowed by its parent Gateway".into();
+        let listener_sets = vec![
+            refused_listener_set("infra", "gateway-gone", json!({ "name": "gw" })),
+            refused_listener_set(
+                "apps",
+                "moved-to-missing",
+                json!({ "name": "nothing", "namespace": "infra" }),
+            ),
+            refused_listener_set(
+                "infra",
+                "moved-to-another-class",
+                json!({ "name": "elsewhere" }),
+            ),
+            refused_listener_set(
+                "infra",
+                "not-a-gateway",
+                json!({ "group": "example.com", "kind": "Proxy", "name": "gw" }),
+            ),
+            refused_listener_set("infra", "still-answered", json!({ "name": "gw" })),
+            // Never answered by us: the CRD's defaults.
+            Arc::new(serde_json::from_value(current_listener_set()).unwrap()),
+            refused_by(
+                "example.com/another-sozu-gateway",
+                "infra",
+                "another-deployment",
+                json!({ "name": "elsewhere" }),
+            ),
+            Arc::new(theirs),
+        ];
+        let mut still_answered = listener_set_result(ListenerSetRefusal::NotAllowed);
+        still_answered.name = "still-answered".into();
+        assert_eq!(
+            names(&listener_set_releases(
+                &[still_answered],
+                &listener_sets,
+                CONTROLLER
+            )),
+            [
+                "infra/gateway-gone",
+                "apps/moved-to-missing",
+                "infra/moved-to-another-class",
+                "infra/not-a-gateway",
+            ]
+        );
+    }
+
+    /// The name after the separator is matched whole, and a refusal without it
+    /// is no refusal of ours.
+    #[test]
+    fn a_refusal_is_ours_only_under_our_exact_name() {
+        let ours = |status: &serde_json::Value| carries_our_refusal(Some(status), CONTROLLER);
+        assert!(ours(&status_value(&refused_listener_set(
+            "infra",
+            "ls",
+            json!({ "name": "gw" })
+        ))));
+        for other in [
+            "sozu.io/gateway-controller-2",
+            "example.com/sozu.io/gateway-controller",
+            "sozu.io/gateway",
+        ] {
+            let status = status_value(&refused_by(other, "infra", "ls", json!({ "name": "gw" })));
+            assert!(!ours(&status), "{other}");
+        }
+        let mut untagged = status_value(&refused_listener_set(
+            "infra",
+            "ls",
+            json!({ "name": "gw" }),
+        ));
+        let accepted = &mut untagged["conditions"][0];
+        let message = accepted["message"].as_str().unwrap();
+        accepted["message"] = json!(message.rsplit_once(REFUSED_BY).unwrap().0);
+        assert!(!ours(&untagged), "{}", untagged["conditions"][0]["message"]);
+    }
+
+    /// A refusal is ours by its reason and the name it ends with, never by the
+    /// words before it: a later build that rewords a refusal still releases
+    /// the ones an earlier build wrote, and none is left behind.
+    #[test]
+    fn a_refusal_of_ours_is_known_by_its_name_not_its_words() {
+        let ours = |status: &serde_json::Value| carries_our_refusal(Some(status), CONTROLLER);
+        for refusal in [
+            ListenerSetRefusal::NotAllowed,
+            ListenerSetRefusal::ListenersNotValid,
+        ] {
+            let (conditions, _) =
+                listener_set_status(&listener_set_result(refusal), None, CONTROLLER);
+            let reworded = |status: &str, reason: &str| {
+                let conditions: Vec<RawCondition> = conditions
+                    .iter()
+                    .cloned()
+                    .map(|mut c| {
+                        c["status"] = json!(status);
+                        c["reason"] = json!(reason);
+                        c["message"] =
+                            json!(refusal_message("An older wording, any wording", CONTROLLER));
+                        c
+                    })
+                    .collect();
+                json!({ "conditions": conditions })
+            };
+            assert!(ours(&reworded("False", refusal.reason())), "{refusal:?}");
+            // Never a condition that is no refusal, whatever it ends with.
+            assert!(!ours(&reworded("True", refusal.reason())));
+            assert!(!ours(&reworded("Unknown", "Pending")));
+            assert!(!ours(&reworded("False", "Invalid")));
+        }
+    }
+
+    /// With automatic provisioning, the default instance runs Ingress-only and
+    /// each Gateway gets a scoped instance, which stops reconciling once its
+    /// Gateway is gone and owns no other name. The default instance answers
+    /// every ListenerSet of our class and hands each refusal back once its
+    /// Gateway is deleted or its `parentRef` moves; a scoped instance never
+    /// writes one, so the two never contend. Taken the way `reconcile` takes
+    /// them, so the answers must come from the Gateways the scope then drops:
+    /// the Ingress-only default keeps none.
+    #[test]
+    fn with_provisioning_the_default_instance_answers_and_releases() {
+        let cfg = BuildConfig::default();
+        let provisioned_default = GatewayScope {
+            ingress_only: true,
+            ..Default::default()
+        };
+        let worker = GatewayScope {
+            gateway_scope: Some("infra/gw".parse().unwrap()),
+            ..Default::default()
+        };
+        // An unscoped default instance that leaves infra/gw to a worker of
+        // its own answers its ListenerSets just the same.
+        let excluding = GatewayScope {
+            exclude_gateway: vec!["infra/gw".parse().unwrap()],
+            ..Default::default()
+        };
+        let mut inputs = Inputs {
+            gateway_classes: vec![
+                class_object("sozu", CONTROLLER),
+                class_object("other", "example.com/other"),
+            ],
+            gateways: vec![
+                gateway_object("infra", "gw", "sozu"),
+                gateway_object("infra", "elsewhere", "other"),
+            ],
+            listener_sets: vec![Arc::new(
+                serde_json::from_value(current_listener_set()).unwrap(),
+            )],
+            ..Default::default()
+        };
+        // The refusals and releases, and the Gateways left to build from.
+        let answered = |inputs: &Inputs, scope: &GatewayScope| {
+            let mut inputs = Inputs {
+                gateway_classes: inputs.gateway_classes.clone(),
+                gateways: inputs.gateways.clone(),
+                listener_sets: inputs.listener_sets.clone(),
+                ..Default::default()
+            };
+            let answers = answer_listener_sets_then_scope(&cfg, &mut inputs, scope);
+            let refusals: Vec<String> = answers
+                .refusals
+                .iter()
+                .map(|r| format!("{}/{}", r.namespace, r.name))
+                .collect();
+            let built: Vec<String> = inputs
+                .gateways
+                .iter()
+                .map(|g| g.metadata.name.clone().unwrap_or_default())
+                .collect();
+            (refusals, names(&answers.releases), built)
+        };
+        let refused = || vec!["infra/ls".to_string()];
+        let built =
+            |names: &[&str]| -> Vec<String> { names.iter().map(|n| n.to_string()).collect() };
+        assert_eq!(
+            answered(&inputs, &provisioned_default),
+            (refused(), vec![], built(&[]))
+        );
+        assert_eq!(
+            answered(&inputs, &excluding),
+            (refused(), vec![], built(&["elsewhere"]))
+        );
+        assert_eq!(answered(&inputs, &worker), (vec![], vec![], built(&["gw"])));
+
+        // From now on the ListenerSet reads the refusal the default wrote,
+        // which stays as long as the Gateway does.
+        inputs.listener_sets = vec![refused_listener_set("infra", "ls", json!({ "name": "gw" }))];
+        for scope in [&provisioned_default, &excluding] {
+            assert_eq!(answered(&inputs, scope).0, refused());
+            assert_eq!(answered(&inputs, scope).1, Vec::<String>::new());
+        }
+        for (gateways, parent) in [
+            // The Gateway deleted (its worker exits on the next pass).
+            (vec![], json!({ "name": "gw" })),
+            // The parentRef moved to a missing Gateway, to another class's,
+            // to no Gateway.
+            (inputs.gateways.clone(), json!({ "name": "missing" })),
+            (inputs.gateways.clone(), json!({ "name": "elsewhere" })),
+            (
+                inputs.gateways.clone(),
+                json!({ "group": "", "kind": "Service", "name": "gw" }),
+            ),
+        ] {
+            inputs.gateways = gateways;
+            inputs.listener_sets = vec![refused_listener_set("infra", "ls", parent.clone())];
+            let (refusals, releases, _) = answered(&inputs, &provisioned_default);
+            assert_eq!((refusals, releases), (vec![], refused()), "{parent}");
+            let (refusals, releases, _) = answered(&inputs, &worker);
+            assert_eq!((refusals, releases), (vec![], vec![]), "{parent}");
+        }
+    }
+
+    /// Released, a ListenerSet reads the CRD's own `Pending` pair again, in
+    /// place of our refusal, its listener entries gone and others' conditions
+    /// kept where they were, byte for byte; and once released it no longer
+    /// reads as ours, so the next pass leaves it alone.
+    #[tokio::test]
+    async fn a_released_listener_set_reads_pending_once() {
+        let cached = refused_listener_set("infra", "ls", json!({ "name": "gw" }));
+        let mut object = serde_json::to_value(&*cached).unwrap();
+        object["apiVersion"] = json!("gateway.networking.k8s.io/v1");
+        object["kind"] = json!("ListenerSet");
+        let first = foreign_condition("example.com/First", 1);
+        let audited = json!({
+            "type": "example.com/Audited", "status": "True", "reason": "Seen", "message": "",
+            "lastTransitionTime": "2026-01-01T00:00:00Z"
+        });
+        let conditions = object["status"]["conditions"].as_array_mut().unwrap();
+        conditions.insert(0, first.clone());
+        conditions.push(audited.clone());
+        let (client, state) = mock_client(object, false, false);
+        let listener_sets = vec![cached];
+        let releases = listener_set_releases(&[], &listener_sets, CONTROLLER);
+        assert_eq!(releases.len(), 1);
+
+        release_listener_set(&client, &releases[0], CONTROLLER)
+            .await
+            .unwrap();
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(state.patches, 1);
+            let status = &state.object["status"];
+            assert!(status["listeners"].is_null(), "removed");
+            let conditions = status["conditions"].as_array().unwrap();
+            assert_eq!(
+                summary(conditions),
+                triples(&[
+                    ("example.com/First", "True", "Seeded"),
+                    ("Accepted", "Unknown", "Pending"),
+                    ("Programmed", "Unknown", "Pending"),
+                    ("example.com/Audited", "True", "Seen"),
+                ])
+            );
+            assert_eq!(conditions[0], first, "kept in place, byte for byte");
+            assert_eq!(conditions[3], audited, "kept in place, byte for byte");
+            assert_eq!(conditions[1]["message"], "Waiting for controller");
+            assert_eq!(conditions[1]["lastTransitionTime"], "1970-01-01T00:00:00Z");
+            assert!(conditions[1].get("observedGeneration").is_none());
+        }
+        release_listener_set(&client, &releases[0], CONTROLLER)
+            .await
+            .unwrap();
+        assert_eq!(state.lock().unwrap().patches, 1, "no longer ours");
+
+        // Chosen at another generation: left to the watch's next decision.
+        let mut object = serde_json::to_value(&*listener_sets[0]).unwrap();
+        object["apiVersion"] = json!("gateway.networking.k8s.io/v1");
+        object["kind"] = json!("ListenerSet");
+        let (client, state) = mock_client(object, false, false);
+        let mut stale = releases[0].clone();
+        stale.generation = Some(1);
+        release_listener_set(&client, &stale, CONTROLLER)
+            .await
+            .unwrap();
+        assert_eq!(state.lock().unwrap().patches, 0);
+
+        // Answered by another controller meanwhile: theirs, left alone.
+        let mut object = serde_json::to_value(&*refused_by(
+            "example.com/another-sozu-gateway",
+            "infra",
+            "ls",
+            json!({ "name": "gw" }),
+        ))
+        .unwrap();
+        object["apiVersion"] = json!("gateway.networking.k8s.io/v1");
+        object["kind"] = json!("ListenerSet");
+        let (client, state) = mock_client(object, false, false);
+        release_listener_set(&client, &releases[0], CONTROLLER)
+            .await
+            .unwrap();
+        assert_eq!(state.lock().unwrap().patches, 0);
+    }
+
+    /// The release puts the `Pending` pair in place of ours exactly as
+    /// [`build_conditions`] puts ours: a second entry of one of our types is
+    /// folded into the first, one missing is appended, foreign ones stay.
+    #[test]
+    fn released_conditions_follow_the_merge_rules() {
+        let foreign = foreign_condition("example.net/Check", 3);
+        let refused = json!({ "type": "Accepted", "status": "False", "reason": "NotAllowed",
+            "message": "x; refused by sozu.io/gateway-controller",
+            "lastTransitionTime": "2026-01-01T00:00:00Z", "observedGeneration": 2 });
+        let current = conditions_of(&json!([refused, foreign, refused]));
+        let released = released_conditions(Some(&current));
+        assert_eq!(
+            summary(&released),
+            triples(&[
+                ("Accepted", "Unknown", "Pending"),
+                ("example.net/Check", "True", "Seeded"),
+                ("Programmed", "Unknown", "Pending"),
+            ])
+        );
+        assert_eq!(released[1], foreign);
+        assert_eq!(
+            released_conditions(Some(&released)),
+            released,
+            "fixed point"
+        );
     }
 }

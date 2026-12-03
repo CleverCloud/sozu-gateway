@@ -12,6 +12,10 @@
 //! is silent — the type compiles, and the controller's CRD probe takes a real
 //! 404 on older clusters and quietly drops to Ingress-only.
 //!
+//! `ListenerSet` entered the standard channel as `v1` in v1.5.0, and its
+//! schema is the same from there to v1.7.0: the v1.6.1 bundle generates the
+//! very same type.
+//!
 //! The modules are generated code; lints are relaxed on them so the rest of the
 //! workspace can keep `clippy -D warnings`.
 #![forbid(unsafe_code)]
@@ -23,6 +27,8 @@ pub mod gatewayclass;
 #[allow(clippy::all, non_snake_case)]
 pub mod httproute;
 #[allow(clippy::all, non_snake_case)]
+pub mod listenerset;
+#[allow(clippy::all, non_snake_case)]
 pub mod referencegrant;
 #[allow(clippy::all, non_snake_case)]
 pub mod tcproute;
@@ -32,6 +38,7 @@ pub mod udproute;
 pub use gateway::{Gateway, GatewaySpec, GatewayStatus};
 pub use gatewayclass::{GatewayClass, GatewayClassSpec, GatewayClassStatus};
 pub use httproute::{HttpRoute, HttpRouteSpec, HttpRouteStatus};
+pub use listenerset::{ListenerSet, ListenerSetSpec, ListenerSetStatus};
 pub use referencegrant::{ReferenceGrant, ReferenceGrantSpec};
 pub use tcproute::{TcpRoute, TcpRouteSpec, TcpRouteStatus};
 pub use udproute::{UdpRoute, UdpRouteSpec, UdpRouteStatus};

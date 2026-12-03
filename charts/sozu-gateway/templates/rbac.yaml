@@ -33,12 +33,14 @@ rules:
   # tolerates these CRDs being absent (Ingress-only mode), so the grant is inert
   # on clusters without Gateway API installed.
   #
-  # tcproutes/udproutes are listed even though the controller treats them as
-  # optional, and that is not belt-and-braces: its CRD probe reads only a 404 as
-  # "not installed". The v1.6.1 standard channel ships both kinds, so on a
+  # tcproutes/udproutes/listenersets are listed even though the controller
+  # treats them as optional, and that is not belt-and-braces: its CRD probe
+  # reads only a 404 as "not installed". The standard channel ships these
+  # kinds (listenersets since v1.5, tcproutes/udproutes since v1.6), so on a
   # current cluster an ungranted probe answers 403 — which is fatal by design,
   # because reading "forbidden" as "absent" would silently drop layer-4 routing
-  # wherever someone tightened this role.
+  # wherever someone tightened this role. ListenerSets are only read and
+  # answered with their refusal: none is attached to a Gateway.
   - apiGroups: ["gateway.networking.k8s.io"]
     resources:
       - gatewayclasses
@@ -47,6 +49,7 @@ rules:
       - referencegrants
       - tcproutes
       - udproutes
+      - listenersets
     verbs: ["get", "list", "watch"]
 {{- if .Values.rbac.allowGatewayStatusWrites }}
   # Gateway API status conditions — on by default, they are the API's UX
@@ -58,6 +61,7 @@ rules:
       - httproutes/status
       - tcproutes/status
       - udproutes/status
+      - listenersets/status
     verbs: ["update", "patch"]
 {{- end }}
   # Problem reporting as Events on the owning Ingress/Gateway/HTTPRoute
