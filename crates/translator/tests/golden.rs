@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 
 use sozu_command_lib::proto::command::request::RequestType;
 use sozu_command_lib::proto::command::{
-    LoadBalancingParams, PathRuleKind, Request, RequestHttpFrontend,
+    LoadBalancingParams, PathRuleKind, RedirectPolicy, Request, RequestHttpFrontend,
 };
 use sozu_command_lib::state::ConfigState;
 use sozu_gw_ir as ir;
@@ -1658,6 +1658,58 @@ fn a_hostname_rewrite_sets_rewrite_host_alone() {
         assert_eq!(payload.cluster_id.as_deref(), Some("app"));
         // A desired state equal to itself diffs to nothing.
         assert!(tr::reconcile(&model, &model).expect("reconcile").is_empty());
+    }
+}
+
+/// A redirect naming only its status (an HTTPRoute `RequestRedirect` with
+/// every target unset) sets the policy and nothing else: no `redirect_scheme`
+/// and no `rewrite_*` field, so Sōzu builds the `Location` from the request.
+#[test]
+fn a_status_only_redirect_sets_the_policy_alone() {
+    for (status, policy) in [
+        (
+            ir::RedirectStatus::MovedPermanently,
+            RedirectPolicy::Permanent,
+        ),
+        (ir::RedirectStatus::Found, RedirectPolicy::Found),
+        (
+            ir::RedirectStatus::PermanentRedirect,
+            RedirectPolicy::PermanentRedirect,
+        ),
+    ] {
+        for tls in [false, true] {
+            let mut f = frontend(
+                "app.example.com",
+                ir::PathMatch::Prefix("/permanent".into()),
+                "x",
+                tls,
+            );
+            f.cluster_id = None;
+            f.filters.redirect = Some(ir::Redirect {
+                scheme: None,
+                status,
+                hostname: None,
+                path: None,
+                port: None,
+            });
+            let model = ir::Ir {
+                frontends: vec![f],
+                ..Default::default()
+            };
+            let reqs = tr::reconcile(&ir::Ir::default(), &model).expect("reconcile");
+            let adds: Vec<_> = reqs.iter().filter_map(added_frontend).collect();
+            assert_eq!(adds.len(), 1, "{}", dump(&reqs));
+            let (https, payload) = adds[0];
+            assert_eq!(https, tls);
+            assert_eq!(payload.redirect, Some(policy as i32));
+            assert_eq!(payload.redirect_scheme, None);
+            assert_eq!(payload.rewrite_host, None);
+            assert_eq!(payload.rewrite_path, None);
+            assert_eq!(payload.rewrite_port, None);
+            assert_eq!(payload.cluster_id, None);
+            // A desired state equal to itself diffs to nothing.
+            assert!(tr::reconcile(&model, &model).expect("reconcile").is_empty());
+        }
     }
 }
 

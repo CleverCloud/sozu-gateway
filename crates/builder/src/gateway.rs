@@ -1836,18 +1836,28 @@ fn parse_filters(
             }
             HttpRouteRulesFiltersType::RequestRedirect => {
                 if let Some(r) = &filter.request_redirect {
-                    // `Unknown` folds to None: the scheme-less guard below
-                    // refuses it only when no other target is set; beside a
-                    // hostname, path or port the redirect is served as if
-                    // the rule named no scheme (the Gateway API asks for
-                    // `Accepted: False` / `UnsupportedValue` instead).
-                    let scheme = r.scheme.as_ref().and_then(|s| match s {
-                        HttpRouteRulesFiltersRequestRedirectScheme::Http => Some(ir::Scheme::Http),
-                        HttpRouteRulesFiltersRequestRedirectScheme::Https => {
+                    let scheme = match r.scheme.as_ref() {
+                        None => None,
+                        Some(HttpRouteRulesFiltersRequestRedirectScheme::Http) => {
+                            Some(ir::Scheme::Http)
+                        }
+                        Some(HttpRouteRulesFiltersRequestRedirectScheme::Https) => {
                             Some(ir::Scheme::Https)
                         }
-                        HttpRouteRulesFiltersRequestRedirectScheme::Unknown => None,
-                    });
+                        // The spec asks for `Accepted=False`/`UnsupportedValue`
+                        // on a scheme the implementation does not know. Never
+                        // fold it into an unset scheme: that is the request's
+                        // own, a redirect the author did not ask for, whatever
+                        // other target sits beside it.
+                        Some(HttpRouteRulesFiltersRequestRedirectScheme::Unknown) => {
+                            problems.push(Problem::FilterUnsupported {
+                                kind: "RequestRedirect scheme this controller build does not know"
+                                    .to_string(),
+                            });
+                            unprogrammable = true;
+                            continue;
+                        }
+                    };
                     // Exhaustive on purpose. The catch-all this replaces turned
                     // every status Sōzu cannot emit into a 302: a route asking
                     // for 303 or 307 was served as something else entirely, and
@@ -1961,22 +1971,19 @@ fn parse_filters(
                         },
                     };
 
-                    // Every target unset means the `Location` is the request's
-                    // own scheme, host and path — a redirect to itself, which
-                    // the client follows forever. Nothing about that is
-                    // expressible *or* desirable, so it stays refused. This
-                    // reads the rule as written: a target that equals the
-                    // request's own value on one listener (`port: 80` on an
-                    // HTTP listener at 80) is the author's, and served.
-                    if scheme.is_none() && hostname.is_none() && path.is_none() && port.is_none() {
-                        refuse(
-                            "RequestRedirect that changes nothing (it would redirect to itself)",
-                            problems,
-                        );
-                        unprogrammable = true;
-                        continue;
-                    }
-
+                    // Every target may be unset, a redirect naming only its
+                    // status included: the Gateway API defines each unset
+                    // field as the request's own value, so the `Location` is
+                    // the request URL, which the conformance suite asserts
+                    // (HTTPRoute308Redirect). With no rewrite field set, Sōzu
+                    // builds it from the request: its scheme, its host without
+                    // the port, its path and its query (measured on 2.3.7).
+                    // The port it drops is put back per listener
+                    // (`filters_on_listener`): the listener's own, left out on
+                    // 80 for HTTP and 443 for HTTPS. A client that follows it
+                    // comes back to this route, as after a `scheme` or `port`
+                    // naming the listener's own, which were never refused
+                    // either.
                     ff.redirect = Some(ir::Redirect {
                         scheme,
                         status,

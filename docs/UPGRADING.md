@@ -40,6 +40,45 @@ this controller included, updates that status in between, the controller reads
 it again and merges into it, up to three attempts. Beyond removing leftovers
 you do not want, nothing to do.
 
+## A `RequestRedirect` naming only its status is programmed
+
+An HTTPRoute `RequestRedirect` that sets none of `scheme`, `hostname`, `path`
+and `port` (only `statusCode`, or nothing) used to be refused as a redirect
+to itself: `Accepted: False` / `UnsupportedValue`, and its rule not
+programmed, so the requests it matched went to whatever else matched them on
+the host, or got a `404`. The Gateway API defines each unset field as the
+request's own value, and its conformance suite checks that such a route
+answers with its status and the request's URL as `Location`
+(`HTTPRoute308Redirect`). The route is now accepted, and Sōzu answers its
+requests `301`, `302` or `308` with the request's scheme, host, path and
+query, and the port of the listener it came in on, as for any redirect that
+sets neither `scheme` nor `port` (next entry): none on a listener declared at
+80 (HTTP) or 443 (HTTPS), `:8080` on an HTTP listener declared at 8080
+([measured on 2.3.7](probes/redirect-status-only_sozu-2.3.7_2026-12-03.txt)).
+A client that follows redirects comes back to the same route until it gives
+up. `303` and `307` stay refused.
+
+Such a rule now also takes part in route arbitration. Where it is the older
+object, it takes the hostname and path of a newer route that serves them
+today: that route turns `Accepted: False` / `RouteCollision`, and its
+requests are redirected to themselves. Header matches on the same hostname
+weigh it like any other plain route: one it outranks gets a copy of it, or is
+skipped where Sōzu could not order the two. Fix or remove the filter before
+upgrading if it was not meant to answer. To list the HTTPRoutes this turns on:
+
+```sh
+kubectl get httproute -A -o json | jq -r '.items[]
+  | select(any(.spec.rules[]?; any(.filters[]?; .type == "RequestRedirect"
+      and (.requestRedirect | (.scheme // .hostname // .path // .port) == null
+        and ((.statusCode // 302) | IN(301, 302, 308))))))
+  | "\(.metadata.namespace)/\(.metadata.name)"'
+```
+
+A `scheme` this build does not know, which only a newer CRD than the one the
+chart ships could admit, is refused with `Accepted: False` /
+`UnsupportedValue`, as the Gateway API asks, beside a `hostname`, `path` or
+`port` target too. Such a redirect used to keep the request's scheme.
+
 ## A redirect keeps the port of its listener
 
 A `RequestRedirect` that sets neither `scheme` nor `port` now sends the client
