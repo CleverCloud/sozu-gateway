@@ -1,0 +1,352 @@
+apiVersion: gateway.networking.k8s.io/v1
+date: "2026-12-01T16:37:21Z"
+gatewayAPIChannel: standard
+gatewayAPIVersion: v1.7.0
+implementation:
+  contact:
+  - https://github.com/CleverCloud/sozu-gateway/issues
+  organization: clevercloud
+  project: sozu-gateway
+  url: https://github.com/CleverCloud/sozu-gateway
+  version: 7edc47b7b188c3c60133f36a274c5329804a865e (clevercloud/sozu:2.3.7)
+kind: ConformanceReport
+mode: default
+profiles:
+- core:
+    failedTests:
+    - GatewayPreserveForeignConditions
+    - TLSRouteHostnameIntersection
+    - TLSRouteInvalidBackendRefNonexistent
+    - TLSRouteInvalidBackendRefUnknownKind
+    - TLSRouteInvalidNoMatchingListener
+    - TLSRouteInvalidNoMatchingListenerHostname
+    - TLSRouteInvalidReferenceGrant
+    - TLSRouteListenerPassthroughSupportedKinds
+    - TLSRouteSimpleSameNamespace
+    result: failure
+    statistics:
+      Failed: 9
+      Passed: 12
+      Skipped: 0
+  extended:
+    failedTests:
+    - BackendTLSPolicyTLSRouteTerminate
+    - GatewayInfrastructureMetadata
+    - GatewayStaticAddresses
+    - ListenerSetAllowedNamespaceNone
+    - ListenerSetAllowedNamespaceSame
+    - ListenerSetAllowedNamespaceSelector
+    - ListenerSetAllowedRoutesSupportedKinds
+    - ListenerSetDefaultNotAllowed
+    - ListenerSetHostnameConflict
+    - ListenerSetProtocolConflict
+    - ListenerSetReferenceGrant
+    - TLSRouteListenerTerminateSupportedKinds
+    - TLSRouteMixedTerminationSameNamespace
+    - TLSRouteMultipleRoutesAttachmentSameHostnameIntersection
+    - TLSRouteTerminateSimpleSameNamespace
+    result: failure
+    statistics:
+      Failed: 15
+      Passed: 3
+      Skipped: 0
+    supportedFeatures:
+    - BackendTLSPolicy
+    - BackendTLSPolicySANValidation
+    - GatewayAddressEmpty
+    - GatewayBackendClientCertificate
+    - GatewayFrontendClientCertificateValidation
+    - GatewayFrontendClientCertificateValidationInsecureFallback
+    - GatewayHTTPListenerIsolation
+    - GatewayHTTPSListenerDetectMisdirectedRequests
+    - GatewayInfrastructure
+    - GatewayPort8080
+    - GatewayRouteHostnameIntersectionPrecedence
+    - GatewayStaticAddresses
+    - ListenerSet
+    - TLSRouteModeMixed
+    - TLSRouteModeTerminate
+    unsupportedFeatures:
+    - ClusterTrustBundle
+    - GatewayAddressRoutability
+    - GatewayAddressRoutabilityCluster
+    - GatewayListenerFilters
+  name: GATEWAY-TLS
+  summary: Core tests failed with 9 test failures. Extended tests failed with 15 test
+    failures.
+- core:
+    failedTests:
+    - GatewayPreserveForeignConditions
+    - TCPRouteWeightedRouting
+    result: failure
+    statistics:
+      Failed: 2
+      Passed: 18
+      Skipped: 0
+  extended:
+    failedTests:
+    - GatewayInfrastructureMetadata
+    - GatewayStaticAddresses
+    - ListenerSetAllowedNamespaceNone
+    - ListenerSetAllowedNamespaceSame
+    - ListenerSetAllowedNamespaceSelector
+    - ListenerSetDefaultNotAllowed
+    - ListenerSetHostnameConflict
+    - ListenerSetProtocolConflict
+    - ListenerSetReferenceGrant
+    result: failure
+    statistics:
+      Failed: 9
+      Passed: 2
+      Skipped: 0
+    supportedFeatures:
+    - GatewayAddressEmpty
+    - GatewayBackendClientCertificate
+    - GatewayFrontendClientCertificateValidation
+    - GatewayFrontendClientCertificateValidationInsecureFallback
+    - GatewayHTTPListenerIsolation
+    - GatewayHTTPSListenerDetectMisdirectedRequests
+    - GatewayInfrastructure
+    - GatewayPort8080
+    - GatewayRouteHostnameIntersectionPrecedence
+    - GatewayStaticAddresses
+    - ListenerSet
+    - TCPRoute
+    unsupportedFeatures:
+    - ClusterTrustBundle
+    - GatewayAddressRoutability
+    - GatewayAddressRoutabilityCluster
+    - GatewayListenerFilters
+  name: GATEWAY-TCP
+  summary: Core tests failed with 2 test failures. Extended tests failed with 9 test
+    failures.
+- core:
+    failedTests:
+    - GatewayPreserveForeignConditions
+    - UDPRouteNotAllowedByListeners
+    - UDPRouteWeightedRouting
+    result: failure
+    statistics:
+      Failed: 3
+      Passed: 18
+      Skipped: 0
+  extended:
+    failedTests:
+    - GatewayInfrastructureMetadata
+    - GatewayStaticAddresses
+    - ListenerSetAllowedNamespaceNone
+    - ListenerSetAllowedNamespaceSame
+    - ListenerSetAllowedNamespaceSelector
+    - ListenerSetDefaultNotAllowed
+    - ListenerSetHostnameConflict
+    - ListenerSetProtocolConflict
+    - ListenerSetReferenceGrant
+    result: failure
+    statistics:
+      Failed: 9
+      Passed: 2
+      Skipped: 0
+    supportedFeatures:
+    - GatewayAddressEmpty
+    - GatewayBackendClientCertificate
+    - GatewayFrontendClientCertificateValidation
+    - GatewayFrontendClientCertificateValidationInsecureFallback
+    - GatewayHTTPListenerIsolation
+    - GatewayHTTPSListenerDetectMisdirectedRequests
+    - GatewayInfrastructure
+    - GatewayPort8080
+    - GatewayRouteHostnameIntersectionPrecedence
+    - GatewayStaticAddresses
+    - ListenerSet
+    - UDPRoute
+    unsupportedFeatures:
+    - ClusterTrustBundle
+    - GatewayAddressRoutability
+    - GatewayAddressRoutabilityCluster
+    - GatewayListenerFilters
+  name: GATEWAY-UDP
+  summary: Core tests failed with 3 test failures. Extended tests failed with 9 test
+    failures.
+- core:
+    failedTests:
+    - GatewayPreserveForeignConditions
+    - HTTPRouteHeaderMatching
+    - HTTPRouteHostnameIntersection
+    - HTTPRouteInvalidBackendRefUnknownKind
+    - HTTPRouteInvalidCrossNamespaceBackendRef
+    - HTTPRouteInvalidNonExistentBackendRef
+    - HTTPRouteInvalidReferenceGrant
+    - HTTPRouteListenerHostnameMatching
+    - HTTPRouteMatching
+    - HTTPRouteMultipleGateways
+    - HTTPRouteNoBackendRefs
+    - HTTPRoutePartiallyInvalidViaInvalidReferenceGrant
+    - HTTPRoutePathMatchOrder
+    - HTTPRoutePreserveForeignStatus
+    - HTTPRouteReferenceGrant
+    - HTTPRouteRuleOrder
+    - HTTPRouteWeight
+    result: failure
+    statistics:
+      Failed: 17
+      Passed: 23
+      Skipped: 0
+  extended:
+    failedTests:
+    - BackendTLSPolicy
+    - BackendTLSPolicyConflictResolution
+    - BackendTLSPolicyInvalidCACertificateRef
+    - BackendTLSPolicyInvalidKind
+    - BackendTLSPolicyObservedGenerationBump
+    - BackendTLSPolicyPreserveForeignStatus
+    - BackendTLSPolicySANValidation
+    - GatewayFrontendClientCertificateValidation
+    - GatewayFrontendClientCertificateValidationInsecureFallback
+    - GatewayFrontendInvalidDefaultClientCertificateValidation
+    - GatewayHTTPListenerIsolation
+    - GatewayInfrastructureMetadata
+    - GatewayInvalidFrontendClientCertificateValidation
+    - GatewayInvalidTLSBackendConfiguration
+    - GatewayStaticAddresses
+    - GatewayTLSBackendClientCertificate
+    - HTTPRoute303Redirect
+    - HTTPRoute307Redirect
+    - HTTPRoute308Redirect
+    - HTTPRouteBackendProtocolH2C
+    - HTTPRouteBackendRequestHeaderModifier
+    - HTTPRouteBackendURLRewrite
+    - HTTPRouteCORS
+    - HTTPRouteHTTPSListenerDetectMisdirectedRequests
+    - HTTPRouteMethodMatching
+    - HTTPRouteMultipleRoutesAttachmentSameHostnameIntersection
+    - HTTPRouteQueryParamMatching
+    - HTTPRouteRedirectPath
+    - HTTPRouteRedirectPortAndScheme
+    - HTTPRouteRequestHeaderModifierBackendWeights
+    - HTTPRouteRequestMirror
+    - HTTPRouteRequestMultipleMirrors
+    - HTTPRouteRequestPercentageMirror
+    - HTTPRouteRetry
+    - HTTPRouteRetryWithBackendTimeout
+    - HTTPRouteRetryWithRequestTimeout
+    - HTTPRouteRewritePath
+    - HTTPRouteTimeoutBackendRequest
+    - HTTPRouteTimeoutRequest
+    - ListenerSetAllowedNamespaceNone
+    - ListenerSetAllowedNamespaceSame
+    - ListenerSetAllowedNamespaceSelector
+    - ListenerSetAllowedRoutesNamespaces
+    - ListenerSetDefaultNotAllowed
+    - ListenerSetDualParentRefIndependence
+    - ListenerSetGatewayParentSectionNameNotFound
+    - ListenerSetHTTPRouting
+    - ListenerSetHostnameConflict
+    - ListenerSetProtocolConflict
+    - ListenerSetReferenceGrant
+    - ListenerSetRouteStatusScopedToParentRef
+    result: failure
+    statistics:
+      Failed: 51
+      Passed: 13
+      Skipped: 0
+    supportedFeatures:
+    - BackendTLSPolicy
+    - BackendTLSPolicySANValidation
+    - GatewayAddressEmpty
+    - GatewayBackendClientCertificate
+    - GatewayFrontendClientCertificateValidation
+    - GatewayFrontendClientCertificateValidationInsecureFallback
+    - GatewayHTTPListenerIsolation
+    - GatewayHTTPSListenerDetectMisdirectedRequests
+    - GatewayInfrastructure
+    - GatewayPort8080
+    - GatewayRouteHostnameIntersectionPrecedence
+    - GatewayStaticAddresses
+    - HTTPRoute303RedirectStatusCode
+    - HTTPRoute307RedirectStatusCode
+    - HTTPRoute308RedirectStatusCode
+    - HTTPRouteBackendProtocolH2C
+    - HTTPRouteBackendProtocolWebSocket
+    - HTTPRouteBackendRequestHeaderModification
+    - HTTPRouteBackendTimeout
+    - HTTPRouteBackendURLRewrite
+    - HTTPRouteCORS
+    - HTTPRouteDestinationPortMatching
+    - HTTPRouteHostRewrite
+    - HTTPRouteMethodMatching
+    - HTTPRouteNamedRouteRule
+    - HTTPRouteParentRefPort
+    - HTTPRoutePathRedirect
+    - HTTPRoutePathRewrite
+    - HTTPRoutePortRedirect
+    - HTTPRouteQueryParamMatching
+    - HTTPRouteRequestMirror
+    - HTTPRouteRequestMultipleMirrors
+    - HTTPRouteRequestPercentageMirror
+    - HTTPRouteRequestTimeout
+    - HTTPRouteResponseHeaderModification
+    - HTTPRouteRetryCodes
+    - HTTPRouteRetryConnectionError
+    - HTTPRouteSchemeRedirect
+    - ListenerSet
+    unsupportedFeatures:
+    - ClusterTrustBundle
+    - GatewayAddressRoutability
+    - GatewayAddressRoutabilityCluster
+    - GatewayListenerFilters
+  name: GATEWAY-HTTP
+  summary: Core tests failed with 17 test failures. Extended tests failed with 51
+    test failures.
+- core:
+    failedTests:
+    - GRPCExactMethodMatching
+    - GRPCRouteHeaderMatching
+    - GRPCRouteListenerHostnameMatching
+    - GRPCRouteMultipleGateways
+    - GRPCRouteWeight
+    - GatewayPreserveForeignConditions
+    result: failure
+    statistics:
+      Failed: 6
+      Passed: 11
+      Skipped: 0
+  extended:
+    failedTests:
+    - BackendTLSPolicyGRPCRoute
+    - GRPCRouteMultipleRoutesAttachmentSameHostnameIntersection
+    - GatewayInfrastructureMetadata
+    - GatewayStaticAddresses
+    - ListenerSetAllowedNamespaceNone
+    - ListenerSetAllowedNamespaceSame
+    - ListenerSetAllowedNamespaceSelector
+    - ListenerSetDefaultNotAllowed
+    - ListenerSetHostnameConflict
+    - ListenerSetProtocolConflict
+    - ListenerSetReferenceGrant
+    result: failure
+    statistics:
+      Failed: 11
+      Passed: 2
+      Skipped: 0
+    supportedFeatures:
+    - BackendTLSPolicy
+    - BackendTLSPolicySANValidation
+    - GatewayAddressEmpty
+    - GatewayBackendClientCertificate
+    - GatewayFrontendClientCertificateValidation
+    - GatewayFrontendClientCertificateValidationInsecureFallback
+    - GatewayHTTPListenerIsolation
+    - GatewayHTTPSListenerDetectMisdirectedRequests
+    - GatewayInfrastructure
+    - GatewayPort8080
+    - GatewayRouteHostnameIntersectionPrecedence
+    - GatewayStaticAddresses
+    - ListenerSet
+    unsupportedFeatures:
+    - ClusterTrustBundle
+    - GatewayAddressRoutability
+    - GatewayAddressRoutabilityCluster
+    - GatewayListenerFilters
+  name: GATEWAY-GRPC
+  summary: Core tests failed with 6 test failures. Extended tests failed with 11 test
+    failures.

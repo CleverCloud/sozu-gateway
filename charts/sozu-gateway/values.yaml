@@ -124,12 +124,16 @@ metrics:
   port: 9100              # container port + ClusterIP Service port for /metrics
   # Also export per-cluster and per-backend Sōzu series (everything labelled
   # cluster_id: per-Service request counts, status codes of routed requests,
-  # backend response times). Off by default because it can take the gateway
-  # down: each Sōzu worker then answers a scrape with every cluster's metrics in
-  # one message, and a message larger than max_command_buffer_size (1 638 400
-  # bytes here) wedges that worker for good — no traffic, no commands, probes
-  # still green. Measured on Sōzu 2.2.1 and still so on 2.3.2 and 2.3.6, whose
-  # message is about 12% larger (docs/probes/metrics-no-clusters_sozu-2.3.6_2026-11-23.txt).
+  # backend response times). Off by default because on a large gateway the
+  # answer outgrows Sōzu's command buffer: each Sōzu worker then answers a
+  # scrape with every cluster's metrics in one message, and a message larger than
+  # max_command_buffer_size (1 638 400 bytes here) used to wedge that worker for
+  # good — no traffic, no commands, probes still green. Measured on Sōzu 2.2.1
+  # and still so on 2.3.2 and 2.3.6, whose message is about 12% larger
+  # (docs/probes/metrics-no-clusters_sozu-2.3.6_2026-11-23.txt). Sōzu 2.3.7, the
+  # image this chart ships, drops the oversized answer and keeps serving, so the
+  # scrape fails instead: a 503 once the workers' merged answer outgrows the
+  # buffer, then a 200 that silently lacks the oversized workers' series.
   # The size grows with the Services that have
   # received traffic: a local run on 2.2.1 with these buffers wedged somewhere
   # between 2 000 and 2 500, an order of magnitude rather than a limit to plan
@@ -399,10 +403,11 @@ sozu:
     # CNI's maps catch up — and on 2.3 every such timeout also backs the backend
     # off and re-pins its sticky clients.
     #
-    # Layer-4 is unchanged on 2.3 (see above): a TCPRoute connect that times out
-    # still closes the session, with no failover and no back-off. Raise this if a
-    # legitimately slow-to-accept backend — a cold runtime, a saturated accept
-    # queue — keeps being failed over.
+    # Layer-4 does not fail over (see above): a TCPRoute connect that times out
+    # still closes the session; through Sōzu 2.3.6 it did not back the backend
+    # off either, while 2.3.7 does. Raise this if a legitimately slow-to-accept
+    # backend — a cold runtime, a saturated accept queue — keeps being failed
+    # over.
     connect: 2
     # Inactivity on the client-facing socket (Sōzu default 60).
     front: null
@@ -426,14 +431,17 @@ sozu:
   #
   # Why it matters: a TCPRoute session whose backend never answers the connect
   # (a black-holed pod IP) is closed after the connect timeout with no
-  # failover, and that backend is never marked down, so while it is still
-  # listed about one connection in N fails. Measured on Sōzu 2.3.2 with one
-  # black-holed backend of two: 61 of 120 connections failed without a check,
-  # none once the check had taken it out; at the timing below, a backend that
-  # stopped answering was out of rotation 6.3 to 9.4 s later in the recorded
-  # runs. HTTP fails over instead, but each time the dead backend's retry
-  # back-off expires, the requests sent to it wait out the connect timeout
-  # again.
+  # failover. Through Sōzu 2.3.6 that backend was never marked down, so while
+  # it was still listed about one connection in N failed. Measured on Sōzu
+  # 2.3.2 with one black-holed backend of two: 61 of 120 connections failed
+  # without a check, none once the check had taken it out. Sōzu 2.3.7, the
+  # image this chart ships, backs such a backend off after each timeout, so
+  # fewer sessions fail, but each time the back-off ends the next session sent
+  # to it waits out the connect timeout and is closed. At the timing below, a
+  # backend that stopped answering was out of rotation 6.3 to 9.4 s later in
+  # the recorded runs. HTTP fails over instead, but each time the dead
+  # backend's retry back-off expires, the requests sent to it wait out the
+  # connect timeout again.
   #
   # Off by default. Probes cost about replicas × workerCount × backends /
   # interval connections per second, and a backend speaking another protocol
