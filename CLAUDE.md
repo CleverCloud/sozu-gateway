@@ -276,10 +276,12 @@ index (a cluster-wide Namespace watch, labels only); a selector this build *cann
 fails closed and is reported. Gateway listeners map to the static listeners by protocol and must
 declare the **advertised** ports (default `80`/`443`, `--exposure` — the Service's client-facing
 ports, rendered by the chart from `exposure`; a mismatch is rejected with `PortUnavailable`); cross-ns
-refs are gated on ReferenceGrant. Anything Sōzu can't represent (weighted multi-backend split,
-query matches, TLS passthrough) is reported as a `Problem` and skipped, never approximated. The
-one backend kept as it was is a `kubernetes.io/wss` port: reported, but still programmed (see
-Conventions), because skipping it would hand its requests to another rule.
+refs are gated on ReferenceGrant. Anything Sōzu can't represent (a weighted HTTPRoute split,
+query matches, TLS passthrough) is reported as a `Problem` and skipped, never approximated. A
+weighted `TCPRoute`/`UDPRoute` rule is programmed, as one route-owned cluster drawn by Sōzu's
+weighted `random` policy; a reference with a positive weight it cannot serve fails the whole rule
+closed. The one backend kept as it was is a `kubernetes.io/wss` port: reported, but still
+programmed (see Conventions), because skipping it would hand its requests to another rule.
 
 **HTTPRoute `retry` (v1.7.0) is read, never honoured.** Sōzu retries on every route the same
 way — at once, a failed backend connection only (and an idempotent request on a closed idle
@@ -492,10 +494,12 @@ changes.
   (`PortRef::HttpNumber`); a layer-4 route's port resolves only to the entry of its own protocol,
   TCP for a TCPRoute, UDP for a UDPRoute (`PortRef::L4Number`): a number exposed only over another
   protocol (a port without `protocol` is TCP) resolves nothing and is reported
-  (`ServicePortProtocolMismatch`), never forwarded to the other entry's pod port; unlike a missing
-  Service, it keeps the route's claim on its socket, which then forwards nothing
+  (`ServicePortProtocolMismatch`), never forwarded to the other entry's pod port (a weighted
+  rule's references too, both resolution passes); unlike a missing Service, it keeps a
+  single-reference route's claim on its socket, which then forwards nothing
   (`gateway::L4Backend::Refused`), so the refusal never hands an older route's port to a younger
-  one. Each entry is its own cluster — the first carrying a number keeps `namespace.service.port`,
+  one, while a weighted rule fails closed as for any invalid reference. Each entry is its own
+  cluster — the first carrying a number keeps `namespace.service.port`,
   a later twin gets its protocol appended (`….53.tcp`), whatever route resolves it — so twins never
   pool their pod ports, and a TCPRoute never shares a cluster with a UDPRoute.
   `kubernetes.io/h2c` turns `ir::Cluster::http2` on, and the translator emits it as `Some(true)` or

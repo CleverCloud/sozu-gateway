@@ -3800,11 +3800,11 @@ fn overlapping_l4_parent_refs_count_each_route_once_per_listener() {
     }
 }
 
-/// The rejections HTTPRoute already applies hold unchanged at layer 4. The
-/// weight-0 drain is the one that is easy to forget: there is no traffic
-/// shaping down here to remind you it exists.
+/// The weight-0 drain of a single backendRef is refused at layer 4 as on an
+/// HTTPRoute, and is the one rejection easy to forget down here. Several
+/// weighted backendRefs are split instead: see `tests/l4_weights.rs`.
 #[test]
-fn weighted_and_drained_backends_are_refused() {
+fn a_single_drained_backend_is_refused() {
     let zero = build(
         &l4_config(),
         &l4_inputs(
@@ -3825,28 +3825,6 @@ fn weighted_and_drained_backends_are_refused() {
         .problems
         .iter()
         .any(|p| matches!(p, Problem::ZeroWeightBackendUnsupported { .. })));
-
-    let split = build(
-        &l4_config(),
-        &l4_inputs(
-            vec![tcp_route(
-                "db",
-                None,
-                json!([
-                    { "name": "postgres", "port": 5432, "weight": 50 },
-                    { "name": "postgres-b", "port": 5432, "weight": 50 }
-                ]),
-            )],
-            vec![],
-        ),
-    );
-    assert!(
-        split.ir.l4_frontends.is_empty(),
-        "Sōzu cannot weight a split"
-    );
-    assert!(split.routes[0].parents[0]
-        .problems
-        .contains(&Problem::WeightedBackendsUnsupported));
 }
 
 /// A listener serves exactly one route kind. A TCPRoute pointed at an

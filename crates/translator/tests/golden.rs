@@ -2059,6 +2059,55 @@ fn ir_to_requests_with_l4_tcp() {
     insta::assert_json_snapshot!(tr::ir_to_requests(&model));
 }
 
+/// A weighted TCPRoute and a weighted UDPRoute as the builder compiles them:
+/// a cluster of the route's own each, balancing by weighted random draw, its
+/// backends carrying their weights, the UDP one with its UDP settings and
+/// neither cap nor check.
+#[test]
+fn ir_to_requests_with_weighted_l4() {
+    let weighted = |id: &str, port: u16| {
+        let addr_s = |ip: &str| format!("{ip}:{port}");
+        let backend = |ip: &str, weight: i32| ir::Backend {
+            cluster_id: id.to_string(),
+            backend_id: format!("{id}#{}", addr_s(ip)),
+            address: addr(&addr_s(ip)),
+            weight: Some(weight),
+            sticky_id: None,
+        };
+        (
+            cluster(id, ir::LbAlgorithm::Random, false),
+            [backend("10.0.0.1", 7), backend("10.0.0.2", 3)],
+        )
+    };
+    let (tcp, tcp_backends) = weighted("tcproute/demo/split", 3000);
+    let (udp, udp_backends) = weighted("udproute/demo/split", 8080);
+    let model = ir::Ir {
+        clusters: vec![tcp, udp],
+        backends: tcp_backends.into_iter().chain(udp_backends).collect(),
+        l4_frontends: vec![
+            ir::L4Frontend {
+                protocol: ir::L4Protocol::Tcp,
+                listener: addr("0.0.0.0:9300"),
+                cluster_id: "tcproute/demo/split".into(),
+            },
+            ir::L4Frontend {
+                protocol: ir::L4Protocol::Udp,
+                listener: addr("0.0.0.0:5300"),
+                cluster_id: "udproute/demo/split".into(),
+            },
+        ],
+        ..Default::default()
+    };
+    let requests = tr::ir_to_requests(&model);
+    let mut state = ConfigState::new();
+    for request in &requests {
+        state
+            .dispatch(request)
+            .unwrap_or_else(|e| panic!("{e}: {}", dump(std::slice::from_ref(request))));
+    }
+    insta::assert_json_snapshot!(requests);
+}
+
 #[test]
 fn reconcile_tolerates_exact_duplicate_l4_frontends() {
     // Two sources mapping the same port to the same cluster are a benign

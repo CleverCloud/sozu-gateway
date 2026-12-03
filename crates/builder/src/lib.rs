@@ -30,11 +30,11 @@ const SERVICE_NAME_LABEL: &str = "kubernetes.io/service-name";
 const LEGACY_CLASS_ANNOTATION: &str = "kubernetes.io/ingress.class";
 /// Service annotation selecting the cluster's load-balancing algorithm:
 /// `round-robin` (default) | `random` | `least-loaded` | `power-of-two`.
-const LB_ANNOTATION: &str = "sozu.io/load-balancing";
+pub(crate) const LB_ANNOTATION: &str = "sozu.io/load-balancing";
 /// Service annotation enabling sticky sessions when set to `"true"`.
 const STICKY_ANNOTATION: &str = "sozu.io/sticky-sessions";
 /// Service annotation capping simultaneous connections per source IP (u64).
-const MAX_CONN_PER_IP_ANNOTATION: &str = "sozu.io/max-connections-per-ip";
+pub(crate) const MAX_CONN_PER_IP_ANNOTATION: &str = "sozu.io/max-connections-per-ip";
 /// Service annotation setting the `Retry-After` seconds on the cap's `429` (u32).
 const RETRY_AFTER_ANNOTATION: &str = "sozu.io/retry-after";
 /// Service annotation turning the cluster's active health check on (`tcp`) or
@@ -452,8 +452,10 @@ pub enum Problem {
     /// names another port on the pods: its `targetPort` may differ, and its
     /// pods need not listen for this transport at all. So no such entry is
     /// taken in its place, and the route resolves nothing. Unlike a number the
-    /// Service does not expose, it keeps its claim on its socket, which then
-    /// forwards nothing.
+    /// Service does not expose, a single such reference keeps its claim on its
+    /// socket, which then forwards nothing. One of a weighted rule's
+    /// references is invalid like any other, which fails the rule closed
+    /// ([`Problem::WeightedRuleNotServed`]).
     ServicePortProtocolMismatch {
         service: String,
         port: i32,
@@ -493,6 +495,9 @@ pub enum Problem {
     /// TCPRoute, Ingress and HTTPRoute that loses its check to a UDPRoute on
     /// the same Service port, and on the UDPRoute when the cluster also
     /// carries TCP or HTTP traffic or the Service asks for the check itself.
+    /// Also reported on a weighted TCPRoute rule whose Services do not all
+    /// resolve to the same check, for each Service that has one: the rule's
+    /// one cluster can run a single check, and runs none.
     HealthCheckNotApplied {
         service: String,
         reason: String,
@@ -632,12 +637,56 @@ pub enum Problem {
         protocol: &'static str,
         winner: String,
     },
+    /// An HTTPRoute rule with several `backendRefs`. Sōzu selects a backend
+    /// per backend connection, not per request, and has no native answer for
+    /// an invalid backend's share, so the rule is skipped. A TCPRoute or
+    /// UDPRoute rule is split instead: per connection (per flow) is what a
+    /// weight means down there.
     WeightedBackendsUnsupported,
-    /// A single `backendRef` with `weight: 0` (the standard drain pattern)
-    /// must receive no traffic; with every weight zero the spec even calls
-    /// for a 500 on matching requests. Sōzu can neither weight backends nor
-    /// synthesize that 500, so the rule is reported and skipped (fail
-    /// closed) instead of serving the drained backend 100% of the traffic.
+    /// A weighted TCPRoute or UDPRoute rule is not served because one of its
+    /// `backendRefs` with a positive weight cannot take its share of the
+    /// traffic. The Gateway API asks for that share, and only that share, of
+    /// the connections (datagrams) to be rejected. Sōzu cannot reject part of
+    /// a cluster's traffic — it has no backend that rejects, and a TCP connect
+    /// a backend refuses is retried on another backend of the cluster — and
+    /// handing the share to the rule's other `backendRefs` would serve them
+    /// more than declared, so the whole rule fails closed. `cause` says which
+    /// way: a reference that does not resolve (its own problem and
+    /// `ResolvedRefs: False` say why) leaves the rule unprogrammed, claiming
+    /// no port, as a single invalid reference does (a single reference to a
+    /// port only another protocol exposes keeps its socket; a weighted rule
+    /// with one does not); a reference whose Service has no ready endpoint
+    /// leaves the rule on its port with no backend, so Sōzu turns away every
+    /// new connection and new flow until one is ready.
+    /// Not reported when no reference with a positive weight has a ready
+    /// endpoint and none is invalid: turning everything away is then exactly
+    /// what the weights ask.
+    WeightedRuleNotServed {
+        reference: String,
+        weight: i32,
+        cause: &'static str,
+    },
+    /// A Service a weighted TCPRoute or UDPRoute rule splits traffic to sets a
+    /// cluster annotation the rule's cluster does not apply. That cluster is
+    /// the route's own and serves all of the rule's Services, and a setting of
+    /// one Service has no faithful spelling on it: a per-IP cap would bound a
+    /// client's connections to every Service of the rule together, and a
+    /// load-balancing policy other than a weighted random draw would not keep
+    /// the declared proportions.
+    WeightedClusterIgnoresAnnotation {
+        service: String,
+        annotation: &'static str,
+        reason: &'static str,
+    },
+    /// A rule's only `backendRef` has `weight: 0` (the standard drain
+    /// pattern), so the rule must forward nothing. On an HTTPRoute the spec
+    /// calls for a 500 on matching requests, which Sōzu cannot synthesize. On
+    /// a TCPRoute or UDPRoute a lone reference routes to its Service port's
+    /// cluster, which every other route to that port shares and which cannot
+    /// be emptied for this one; only a rule with several `backendRefs` gets a
+    /// cluster of its own that can be left empty (`gateway::weighted`). Either
+    /// way the rule is reported and skipped (fail closed) instead of serving
+    /// the drained backend 100% of the traffic.
     ZeroWeightBackendUnsupported {
         service: String,
     },
@@ -790,6 +839,8 @@ impl Problem {
             Problem::ListenerPortNotOwned { .. } => "ListenerPortNotOwned",
             Problem::L4RouteConflict { .. } => "L4RouteConflict",
             Problem::WeightedBackendsUnsupported => "WeightedBackendsUnsupported",
+            Problem::WeightedRuleNotServed { .. } => "WeightedRuleNotServed",
+            Problem::WeightedClusterIgnoresAnnotation { .. } => "WeightedClusterIgnoresAnnotation",
             Problem::ZeroWeightBackendUnsupported { .. } => "ZeroWeightBackendUnsupported",
             Problem::TimeoutsUnsupported => "TimeoutsUnsupported",
             Problem::RetryUnsupported { .. } => "RetryUnsupported",
@@ -1127,9 +1178,25 @@ impl std::fmt::Display for Problem {
                 f,
                 "multiple backendRefs (weighted split) are not supported"
             ),
+            Problem::WeightedRuleNotServed {
+                reference,
+                weight,
+                cause,
+            } => write!(f, "backendRef {reference} with weight {weight} {cause}"),
+            Problem::WeightedClusterIgnoresAnnotation {
+                service,
+                annotation,
+                reason,
+            } => write!(
+                f,
+                "{annotation} on Service {service} is not applied to this weighted rule: {reason}"
+            ),
             Problem::ZeroWeightBackendUnsupported { service } => write!(
                 f,
-                "backendRef {service:?} with weight 0 cannot be honoured (Sōzu cannot drain by weight); the rule was skipped"
+                "backendRef {service:?} with weight 0 is its rule's only backendRef, so the rule \
+                 must forward nothing, which it cannot be programmed to do (an HTTPRoute would \
+                 need a 500 Sōzu cannot answer; a TCPRoute or UDPRoute drains only with several \
+                 backendRefs); the rule was skipped"
             ),
             Problem::TimeoutsUnsupported => {
                 write!(f, "rule.timeouts has no Sōzu equivalent; the rule routes without it")
@@ -2035,7 +2102,8 @@ fn slice_port<'s>(ports: &'s [EndpointPort], svc_port: &ServicePort) -> Option<&
 /// Resolve an Ingress backend (service + port) to (cluster_id, pod addresses).
 /// Non-fatal findings (an ignored FQDN slice) are appended to `problems`;
 /// the `Err` variant is reserved for failures that leave nothing to program.
-fn resolve_backends(
+/// The addresses are sorted and free of duplicates.
+pub(crate) fn resolve_backends(
     index: &Index,
     namespace: &str,
     service: &str,
@@ -2119,18 +2187,21 @@ fn parse_lb_algorithm(value: &str) -> ir::LbAlgorithm {
 /// Cluster-level settings read from the backing Service's annotations. The
 /// cluster is 1:1 with a Service, so these live on the Service (not the route) —
 /// both Ingress and Gateway refs to one Service then agree on one cluster
-/// config, with no cross-route conflict.
-struct ClusterSettings {
-    load_balancing: ir::LbAlgorithm,
-    sticky_session: bool,
-    max_connections_per_ip: Option<u64>,
-    retry_after: Option<u32>,
+/// config, with no cross-route conflict. The exception is a weighted layer-4
+/// rule's cluster, which is the route's own and serves several Services
+/// (`gateway::weighted`): it reads these for the one health check its
+/// Services may agree on, and to report what it does not apply.
+pub(crate) struct ClusterSettings {
+    pub(crate) load_balancing: ir::LbAlgorithm,
+    pub(crate) sticky_session: bool,
+    pub(crate) max_connections_per_ip: Option<u64>,
+    pub(crate) retry_after: Option<u32>,
     /// `Err` when the Service's health-check annotations are unusable: the
     /// cluster then runs no check and the problem is reported.
-    health_check: Result<Option<ir::HealthCheck>, Problem>,
+    pub(crate) health_check: Result<Option<ir::HealthCheck>, Problem>,
 }
 
-fn cluster_settings(
+pub(crate) fn cluster_settings(
     namespace: &str,
     service: &str,
     svc: Option<&Service>,
