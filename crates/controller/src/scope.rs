@@ -11,13 +11,28 @@ pub struct GatewayId {
     pub name: String,
 }
 
-fn dns_label(s: &str) -> bool {
+/// One label of RFC 1123's grammar, `[a-z0-9]([-a-z0-9]*[a-z0-9])?`, whatever
+/// its length: the bound depends on what the label names.
+fn rfc1123_label(s: &str) -> bool {
     !s.is_empty()
-        && s.len() <= 63
         && s.bytes()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-        && s.as_bytes()[0] != b'-'
+        && !s.starts_with('-')
         && !s.ends_with('-')
+}
+
+/// A namespace name as the apiserver admits it (`IsDNS1123Label`).
+fn namespace_name(s: &str) -> bool {
+    s.len() <= 63 && rfc1123_label(s)
+}
+
+/// A Gateway name as the apiserver admits a custom resource's name
+/// (`IsDNS1123Subdomain`): at most 253 characters of dot-separated labels,
+/// none of them bounded to 63. A provisioned worker reads its scope at
+/// startup, so a check stricter than the apiserver's makes the worker of a
+/// Gateway that exists exit before it can give that Gateway any status.
+fn gateway_name(s: &str) -> bool {
+    s.len() <= 253 && s.split('.').all(rfc1123_label)
 }
 
 impl FromStr for GatewayId {
@@ -27,9 +42,10 @@ impl FromStr for GatewayId {
         let (namespace, name) = value
             .split_once('/')
             .ok_or_else(|| format!("Gateway scope {value:?} must be namespace/name"))?;
-        if !dns_label(namespace) || name.len() > 253 || !name.split('.').all(dns_label) {
+        if !namespace_name(namespace) || !gateway_name(name) {
             return Err(format!(
-                "Gateway scope {value:?} needs a DNS namespace and Gateway name"
+                "Gateway scope {value:?} needs a DNS-1123 label namespace and a DNS-1123 \
+                 subdomain Gateway name"
             ));
         }
         Ok(Self {
@@ -169,6 +185,56 @@ mod tests {
             ..Default::default()
         };
         assert!(scope.validate().is_err());
+    }
+
+    /// Exactly what the apiserver admits: a namespace is a DNS-1123 label (63),
+    /// a Gateway name a DNS-1123 subdomain (253), whose labels have no bound of
+    /// their own. The conformance suite's `GatewayNameMaximumLength` names its
+    /// Gateway with a single 253-character label.
+    #[test]
+    fn gateway_ids_admit_every_name_the_apiserver_admits() {
+        let prefix = "gateway-name-maximum-length-";
+        let longest = format!("{prefix}{}", "a".repeat(253 - prefix.len()));
+        assert_eq!(longest.len(), 253);
+        for (namespace, name) in [
+            ("ns".to_owned(), longest.clone()),
+            ("n".repeat(63), longest.clone()),
+            (
+                "ns".into(),
+                format!("{}.{}", "a".repeat(64), "b".repeat(188)),
+            ),
+            ("ns".into(), format!("{}.b", "a".repeat(200))),
+            ("ns".into(), "0-a.1".into()),
+        ] {
+            let id: GatewayId = format!("{namespace}/{name}")
+                .parse()
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(
+                id,
+                GatewayId {
+                    namespace: namespace.clone(),
+                    name: name.clone()
+                }
+            );
+            let scope = GatewayScope {
+                gateway_scope: Some(id),
+                ..Default::default()
+            };
+            assert!(scope.owns_gateway(&namespace, &name));
+            assert!(scope.owns_parent("other", None, None, Some(&namespace), &name));
+        }
+        for value in [
+            format!("ns/{longest}a"),
+            format!("{}/gw", "n".repeat(64)),
+            format!("ns/{}-", "a".repeat(100)),
+            format!("ns/-{}", "a".repeat(100)),
+            format!("ns/{}.", "a".repeat(100)),
+            format!("ns/.{}", "a".repeat(100)),
+            format!("ns/{}A", "a".repeat(100)),
+            "a.b/gw".into(),
+        ] {
+            assert!(value.parse::<GatewayId>().is_err(), "{value}");
+        }
     }
 
     #[test]
