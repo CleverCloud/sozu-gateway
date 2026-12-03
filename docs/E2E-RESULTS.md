@@ -432,7 +432,8 @@ go test . -run TestConformance -timeout 150m -args \
   --version=<version under test> --report-output=report.yaml
 ```
 
-For the current v1.6.2 wrapper and combined profiles, use the
+For the current wrapper, on the v1.7.0 suite with combined profiles, use the
+[runner README](../tests/conformance/README.md); the v1.6.2 campaigns follow the
 [2026-09-10 reproduction](conformance/gateway-http-tcp-udp_crd-v1.6.2_2026-09-10.md#reproduction-and-retained-evidence).
 The 2026-12-01 v1.7.0 row and its focused runs used a modified copy of that wrapper; their
 [record](conformance/gateway-http-tls-grpc-tcp-udp_crd-v1.7.0_2026-12-01.md#configuration-and-harness)

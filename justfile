@@ -97,6 +97,8 @@ chart-lint:
     helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml --set sozu.h2cPriorKnowledge=true | python3 scripts/check-listener-config.py --h2c on
     # The value is a boolean or nothing. The Sōzu release it needs is the
     # chart's floor, checked below whatever this value is.
+    # The conformance overlay renders, with h2c on each of its HTTP listeners.
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml --values tests/conformance/values.yaml | python3 scripts/check-listener-config.py --h2c on
     helm template {{HELM_RELEASE}} {{CHART}} --set sozu.h2cPriorKnowledge=yes 2>&1 | grep -q 'sozu.h2cPriorKnowledge must be true or false'
     helm template {{HELM_RELEASE}} {{CHART}} --set-string sozu.h2cPriorKnowledge=true 2>&1 | grep -q 'sozu.h2cPriorKnowledge must be true or false'
     helm template {{HELM_RELEASE}} {{CHART}} --set sozu.h2cPriorKnowledge=1 2>&1 | grep -q 'sozu.h2cPriorKnowledge must be true or false'

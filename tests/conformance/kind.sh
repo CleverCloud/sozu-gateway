@@ -18,7 +18,7 @@ if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
   echo 'created=true' >> "$GITHUB_OUTPUT"
 fi
 kind create cluster --name "$kind_name" --image "$node_image" --wait 180s
-kubectl --context "$context" apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.2/standard-install.yaml
+kubectl --context "$context" apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml
 kubectl --context "$context" apply -f https://raw.githubusercontent.com/metallb/metallb/v0.16.0/config/manifests/metallb-native.yaml
 kubectl --context "$context" -n metallb-system wait --for=condition=Available deployment/controller --timeout=180s
 kubectl --context "$context" -n metallb-system rollout status daemonset/speaker --timeout=180s
