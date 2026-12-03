@@ -446,6 +446,22 @@ pub enum Problem {
         service: String,
         port: String,
     },
+    /// A TCPRoute or UDPRoute names a port number its Service exposes, but
+    /// only over other protocols. The route forwards its own transport to the
+    /// pod port of the entry it resolves, and an entry of another protocol
+    /// names another port on the pods: its `targetPort` may differ, and its
+    /// pods need not listen for this transport at all. So no such entry is
+    /// taken in its place, and the route resolves nothing. Unlike a number the
+    /// Service does not expose, it keeps its claim on its socket, which then
+    /// forwards nothing.
+    ServicePortProtocolMismatch {
+        service: String,
+        port: i32,
+        /// What the route forwards: `TCP` or `UDP`.
+        protocol: &'static str,
+        /// The protocols the Service exposes `port` over, in its listing order.
+        exposed: Vec<String>,
+    },
     NoReadyEndpoints {
         service: String,
     },
@@ -758,6 +774,7 @@ impl Problem {
             Problem::DefaultBackendUnsupported => "DefaultBackendUnsupported",
             Problem::ServiceNotFound { .. } => "ServiceNotFound",
             Problem::ServicePortNotFound { .. } => "ServicePortNotFound",
+            Problem::ServicePortProtocolMismatch { .. } => "ServicePortProtocolMismatch",
             Problem::NoReadyEndpoints { .. } => "NoReadyEndpoints",
             Problem::FqdnEndpointsUnsupported { .. } => "FqdnEndpointsUnsupported",
             Problem::InvalidHealthCheck { .. } => "InvalidHealthCheck",
@@ -969,6 +986,17 @@ impl std::fmt::Display for Problem {
             Problem::ServicePortNotFound { service, port } => {
                 write!(f, "port {port:?} not found on Service {service:?}")
             }
+            Problem::ServicePortProtocolMismatch {
+                service,
+                port,
+                protocol,
+                exposed,
+            } => write!(
+                f,
+                "Service {service:?} exposes port {port} over {} but not over {protocol}, which \
+                 this route forwards",
+                exposed.join(" and ")
+            ),
             Problem::NoReadyEndpoints { service } => {
                 write!(f, "Service {service:?} has no ready endpoints")
             }
@@ -1271,14 +1299,16 @@ pub struct BuildOutput {
 
 /// A reference to a Service port from a route's backend: by number or by name.
 pub(crate) enum PortRef {
-    /// A number, as a TCPRoute or UDPRoute names it: the first Service port
-    /// carrying it, whatever its protocol.
-    Number(i32),
+    /// A number, as a TCPRoute or UDPRoute names it: the Service port carrying
+    /// it over the route's own protocol, wherever it is listed, and no other.
+    /// Without one the reference does not resolve
+    /// ([`Problem::ServicePortProtocolMismatch`] when the number is exposed
+    /// over another protocol).
+    L4Number(i32, ir::L4Protocol),
     /// A number, as an HTTP route (Ingress, HTTPRoute) names it. Sōzu reaches
     /// an HTTP backend over TCP, so when the Service exposes the number over
     /// TCP and over another protocol, the TCP entry is the one meant, wherever
-    /// it is listed. Without a TCP entry, the first one carrying the number,
-    /// as [`PortRef::Number`].
+    /// it is listed. Without a TCP entry, the first one carrying the number.
     HttpNumber(i32),
     /// A name, unique within a Service.
     Name(String),
@@ -1785,6 +1815,14 @@ fn port_protocol(port: &ServicePort) -> &str {
     port.protocol.as_deref().unwrap_or("TCP")
 }
 
+/// How a Service port spells the transport a layer-4 route forwards.
+pub(crate) fn l4_protocol_name(protocol: ir::L4Protocol) -> &'static str {
+    match protocol {
+        ir::L4Protocol::Tcp => "TCP",
+        ir::L4Protocol::Udp => "UDP",
+    }
+}
+
 /// The Service port a backend reference names, and the id of the cluster it
 /// maps to.
 ///
@@ -1792,11 +1830,13 @@ fn port_protocol(port: &ServicePort) -> &str {
 /// number twice, over two protocols (`53/UDP` and `53/TCP`), each entry with
 /// its own `targetPort` and `appProtocol`. One cluster for both would pool
 /// the two target ports' pod addresses into the backends of every route to
-/// either, and an HTTP route (which takes the TCP entry) and a UDPRoute (which
-/// takes the first) to one such number would each send part of their traffic
-/// to the other's port. So the first entry carrying a number keeps the bare id,
-/// which every reference by number resolved to before HTTP routes preferred
-/// TCP, and a later entry gets its protocol appended: `namespace.service.53.tcp`.
+/// either, and an HTTP route or a TCPRoute (which take the TCP entry) and a
+/// UDPRoute (which takes the UDP one) to one such number would each send part
+/// of their traffic to the other's port. So the first entry carrying a number
+/// keeps the bare id, which every reference by number resolved to before
+/// routes chose an entry by protocol, and a later entry gets its protocol
+/// appended: `namespace.service.53.tcp`. The id belongs to the entry, never
+/// to the route, so every route resolving one entry shares its cluster.
 fn service_port<'a>(
     index: &Index<'a>,
     namespace: &str,
@@ -1816,21 +1856,38 @@ fn service_port<'a>(
         .and_then(|s| s.ports.as_deref())
         .unwrap_or_default();
     let first_with = |n: i32| ports.iter().find(|p| p.port == n);
-    let port = match port_ref {
-        PortRef::Number(n) => first_with(*n),
-        PortRef::HttpNumber(n) => ports
+    let over = |n: i32, protocol: &str| {
+        ports
             .iter()
-            .find(|p| p.port == *n && port_protocol(p) == "TCP")
-            .or_else(|| first_with(*n)),
+            .find(|p| p.port == n && port_protocol(p) == protocol)
+    };
+    let port = match port_ref {
+        PortRef::L4Number(n, protocol) => over(*n, l4_protocol_name(*protocol)),
+        PortRef::HttpNumber(n) => over(*n, "TCP").or_else(|| first_with(*n)),
         PortRef::Name(name) => ports
             .iter()
             .find(|p| p.name.as_deref() == Some(name.as_str())),
     };
-    let port = port.ok_or_else(|| Problem::ServicePortNotFound {
-        service: service.to_string(),
-        port: match port_ref {
-            PortRef::Number(n) | PortRef::HttpNumber(n) => n.to_string(),
-            PortRef::Name(n) => n.clone(),
+    let port = port.ok_or_else(|| match port_ref {
+        PortRef::L4Number(n, protocol) if first_with(*n).is_some() => {
+            Problem::ServicePortProtocolMismatch {
+                service: service.to_string(),
+                port: *n,
+                protocol: l4_protocol_name(*protocol),
+                exposed: ports
+                    .iter()
+                    .filter(|p| p.port == *n)
+                    .map(|p| port_protocol(p).to_string())
+                    .collect(),
+            }
+        }
+        PortRef::L4Number(n, _) | PortRef::HttpNumber(n) => Problem::ServicePortNotFound {
+            service: service.to_string(),
+            port: n.to_string(),
+        },
+        PortRef::Name(n) => Problem::ServicePortNotFound {
+            service: service.to_string(),
+            port: n.clone(),
         },
     })?;
     // `(port, protocol)` is unique within a Service, so comparing protocols
@@ -2570,14 +2627,17 @@ fn resolve_frontend_collisions(
 ///
 /// UDP: the translator marks a cluster UDP as soon as one UDP frontend names
 /// it and then leaves the check out (Sōzu does not refuse one there, and has
-/// a separate UDP health config for datagrams). One Service port is one
-/// cluster whatever the route kind, so a TCPRoute, an Ingress or an HTTPRoute
-/// to a Service port a UDPRoute also routes to — DNS on 53/TCP and 53/UDP —
-/// loses its check. Dropped here rather than left to the translator so the
-/// IR, and the shadow written from it, say what Sōzu runs.
+/// a separate UDP health config for datagrams). One Service port entry is one
+/// cluster whatever the route kind, so an Ingress or an HTTPRoute resolving
+/// the entry a UDPRoute routes to loses its check: an Ingress naming it by
+/// name, or either by a number the Service exposes over no TCP. A TCPRoute
+/// never does: it resolves the TCP entry and a UDPRoute the UDP one, so DNS
+/// on 53/TCP and 53/UDP is two clusters, and only the UDP one goes unchecked.
+/// Dropped here rather than left to the translator so the IR, and the shadow
+/// written from it, say what Sōzu runs.
 ///
 /// A check lost to UDP is reported (`HealthCheckNotApplied`) on every
-/// TCPRoute parent, Ingress and HTTPRoute parent routing to the shared
+/// Ingress and route parent carrying TCP or HTTP traffic through the shared
 /// cluster, once each; and on the UDPRoute when the cluster also carries TCP
 /// or HTTP traffic, or when its Service turns the check on itself. "Every"
 /// includes the owners of benign duplicates: route-key arbitration keeps one
@@ -2613,6 +2673,13 @@ fn settle_health_checks(
             }
         }
     }
+    // A TCPRoute resolves its Service's TCP entry and a UDPRoute the UDP one,
+    // each entry its own cluster: the TCP arms below only run if that breaks,
+    // and are kept so a release build still reports it.
+    debug_assert!(
+        tcp.iter().all(|cluster_id| !udp.contains_key(cluster_id)),
+        "a TCPRoute and a UDPRoute share a cluster: {tcp:?} / {udp:?}"
+    );
     // Every owner an HTTP(S) frontend proxies for: the kept frontends, and
     // the identical ones arbitration folded into them, whose owners Sōzu
     // serves through the same route.

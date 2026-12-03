@@ -70,9 +70,9 @@ use sozu_gw_ir as ir;
 
 use crate::selector::NamespaceSelector;
 use crate::{
-    add_service_route, admit_path, extract_cert, meta_nn, BuildConfig, CertificateSource,
-    ClaimedCert, ExposedProtocol, FrontendSource, HttpBackendProtocol, Index, Inputs, PortRef,
-    Problem, RetryGap, SourcedFrontend, SozuRequestHeaders,
+    add_service_route, admit_path, extract_cert, l4_protocol_name, meta_nn, BuildConfig,
+    CertificateSource, ClaimedCert, ExposedProtocol, FrontendSource, HttpBackendProtocol, Index,
+    Inputs, PortRef, Problem, RetryGap, SourcedFrontend, SozuRequestHeaders,
 };
 
 const GW_GROUP: &str = "gateway.networking.k8s.io";
@@ -1180,8 +1180,7 @@ fn attach_rule(
             return;
         };
         // The TCP entry when the Service also exposes this number over UDP:
-        // an HTTP route reaches its backend over TCP. TCPRoute/UDPRoute keep
-        // `PortRef::Number`, the first entry carrying it.
+        // an HTTP route reaches its backend over TCP.
         let port_ref = PortRef::HttpNumber(port);
         // Read here and not in `add_service_route`, which TCPRoute/UDPRoute
         // share: a layer-4 route to a TLS port is passthrough.
@@ -2522,7 +2521,9 @@ struct L4Claim {
     /// separately from `listener`, which holds the in-pod bind: a conflict
     /// message naming the bind would name a number nobody wrote down.
     advertised: u16,
-    cluster_id: String,
+    /// The cluster the socket forwards to; `None` for a route that holds the
+    /// socket and forwards nothing ([`L4Backend::Refused`]).
+    cluster_id: Option<String>,
     /// `namespace/name` of the backend Service, and whether it turns a health
     /// check on itself: what a dropped health check is reported against.
     service: String,
@@ -2555,12 +2556,29 @@ pub(crate) struct L4Carrier {
     pub(crate) route_name: String,
 }
 
+/// What a layer-4 route parent claims its sockets with, when it claims them.
+enum L4Backend {
+    /// The cluster the socket forwards to.
+    Cluster(String),
+    /// The backendRef names a port its Service exposes only over another
+    /// protocol ([`Problem::ServicePortProtocolMismatch`]). The route keeps its
+    /// claim, so the refusal never hands an older route's socket to a younger
+    /// one, and forwards nothing: no frontend, so Sōzu binds no listener there
+    /// and a connection is refused, a datagram dropped, as for an unclaimed
+    /// port. Such a route resolved its port before layer-4 routes chose it by
+    /// protocol; releasing its socket would move the port to another route on
+    /// the upgrade.
+    Refused,
+}
+
 /// Resolve one layer-4 route's backendRef down to a cluster id.
 ///
-/// Every rejection here is one HTTPRoute already knows: Sōzu cannot weight a
-/// split, cannot drain by weight, and dials Services only. They apply
-/// unchanged at layer 4 — `weight: 0` especially, which is easy to forget
-/// because there is no traffic-shaping story down here to remind you of it.
+/// `None` claims no socket: the reference names nothing that exists, is not
+/// permitted, or names something Sōzu cannot forward to. Every rejection of
+/// the last kind is one HTTPRoute already knows: Sōzu cannot weight a split,
+/// cannot drain by weight, and dials Services only. They apply unchanged at
+/// layer 4 — `weight: 0` especially, which is easy to forget because there is
+/// no traffic-shaping story down here to remind you of it.
 #[allow(clippy::too_many_arguments)]
 fn resolve_l4_backend(
     inputs: &Inputs,
@@ -2572,7 +2590,7 @@ fn resolve_l4_backend(
     problems: &mut Vec<Problem>,
     resolved_refs: &mut bool,
     resolved_refs_reason: &mut &'static str,
-) -> Option<String> {
+) -> Option<L4Backend> {
     if view.backend_refs.len() > 1 {
         problems.push(Problem::WeightedBackendsUnsupported);
         fail_ref(resolved_refs, resolved_refs_reason, "BackendNotFound");
@@ -2639,13 +2657,17 @@ fn resolve_l4_backend(
         referenced,
         &backend_ns,
         &br.name,
-        &PortRef::Number(port),
+        // The entry of the route's own protocol, and no other: a UDPRoute
+        // forwarded to a TCP entry's pod port would reach a port the Service
+        // never declared for datagrams.
+        &PortRef::L4Number(port, view.protocol),
         problems,
     ) {
         Err(problem) => {
+            let refused = matches!(problem, Problem::ServicePortProtocolMismatch { .. });
             problems.push(problem);
             fail_ref(resolved_refs, resolved_refs_reason, "BackendNotFound");
-            None
+            refused.then_some(L4Backend::Refused)
         }
         Ok((cid, has_endpoints)) => {
             if !has_endpoints {
@@ -2653,7 +2675,7 @@ fn resolve_l4_backend(
                     service: br.name.clone(),
                 });
             }
-            Some(cid)
+            Some(L4Backend::Cluster(cid))
         }
     }
 }
@@ -2668,7 +2690,10 @@ fn resolve_l4_backend(
 /// everyone else, so only the winning frontend is emitted, with a Problem on
 /// the losing route. Both routes remain accepted and count as attached: route
 /// attachment describes the parent relationship, not which backend gets traffic.
-/// The translator's guard is left as a net that should never fire.
+/// The translator's guard is left as a net that should never fire. A route
+/// whose backendRef resolves contends, and so does one naming a port of
+/// another protocol, which wins its socket to forward nothing
+/// ([`L4Backend::Refused`]); any other unresolved route does not.
 ///
 /// The tie-break is oldest `creationTimestamp`, then `namespace/name`. The
 /// second key is not decoration: `creationTimestamp` has one-second
@@ -2738,7 +2763,7 @@ fn attach_l4_routes(
                         .iter()
                         .map(|l| (gw_ns.clone(), pref.name.clone(), l.name.clone())),
                 );
-                let cluster_id = resolve_l4_backend(
+                let claimed = resolve_l4_backend(
                     inputs,
                     index,
                     clusters,
@@ -2748,8 +2773,12 @@ fn attach_l4_routes(
                     &mut problems,
                     &mut resolved_refs,
                     &mut resolved_refs_reason,
-                );
-                if let Some(cluster_id) = cluster_id {
+                )
+                .map(|backend| match backend {
+                    L4Backend::Cluster(cluster_id) => Some(cluster_id),
+                    L4Backend::Refused => None,
+                });
+                if let Some(cluster_id) = claimed {
                     let (service_ns, service_name) = view.backend_service().unwrap_or_default();
                     let asks_for_health_check = crate::service_asks_for_health_check(
                         index
@@ -2818,9 +2847,10 @@ fn attach_l4_routes(
     settled.sort_by(|a, b| (&claims[*a].order, *a).cmp(&(&claims[*b].order, *b)));
 
     let mut l4_frontends = Vec::new();
-    let mut winners: BTreeMap<(ir::L4Protocol, SocketAddr), (String, String)> = BTreeMap::new();
-    // Every claim that ends up routing: the socket's winner and its benign
-    // duplicates.
+    let mut winners: BTreeMap<(ir::L4Protocol, SocketAddr), (Option<String>, String)> =
+        BTreeMap::new();
+    // Every claim that ends up holding its socket: the socket's winner and its
+    // benign duplicates. Those with a cluster route.
     let mut routing: Vec<usize> = Vec::new();
     for i in settled {
         let claim = &claims[i];
@@ -2828,24 +2858,25 @@ fn attach_l4_routes(
         match winners.get(&socket) {
             None => {
                 winners.insert(socket, (claim.cluster_id.clone(), claim.order.2.clone()));
-                l4_frontends.push(ir::L4Frontend {
-                    protocol: claim.protocol,
-                    listener: claim.listener,
-                    cluster_id: claim.cluster_id.clone(),
-                });
+                // A refused winner holds the socket with no frontend.
+                if let Some(cluster_id) = &claim.cluster_id {
+                    l4_frontends.push(ir::L4Frontend {
+                        protocol: claim.protocol,
+                        listener: claim.listener,
+                        cluster_id: cluster_id.clone(),
+                    });
+                }
                 routing.push(i);
             }
             // Same socket, same cluster: two routes (or two parentRefs of one
             // route) asking for the identical thing. Sōzu would apply either
             // with the same effect, so this is a benign overlap, not a clash.
+            // So are two refused claims: neither forwards anything.
             Some((cluster, _)) if *cluster == claim.cluster_id => routing.push(i),
             Some((_, winner)) => {
                 let problem = Problem::L4RouteConflict {
                     port: claim.advertised,
-                    protocol: match claim.protocol {
-                        ir::L4Protocol::Tcp => "TCP",
-                        ir::L4Protocol::Udp => "UDP",
-                    },
+                    protocol: l4_protocol_name(claim.protocol),
                     winner: winner.clone(),
                 };
                 let parent = &mut routes[claim.route].parents[claim.parent];
@@ -2858,17 +2889,17 @@ fn attach_l4_routes(
     l4_frontends.sort_by_key(|f| (f.protocol, f.listener));
     let carriers = routing
         .into_iter()
-        .map(|i| {
+        .filter_map(|i| {
             let claim = &claims[i];
-            L4Carrier {
+            Some(L4Carrier {
                 protocol: claim.protocol,
-                cluster_id: claim.cluster_id.clone(),
+                cluster_id: claim.cluster_id.clone()?,
                 service: claim.service.clone(),
                 asks_for_health_check: claim.asks_for_health_check,
                 route: claim.route,
                 parent: claim.parent,
                 route_name: claim.order.2.clone(),
-            }
+            })
         })
         .collect();
     (l4_frontends, carriers)

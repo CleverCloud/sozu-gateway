@@ -350,6 +350,87 @@ programs such a rule again, without its edits.
 
 ---
 
+## A layer-4 route resolves its Service port by protocol
+
+A `TCPRoute` or `UDPRoute` `backendRef` port now resolves to the Service port
+carrying that number over the route's own protocol, TCP for a `TCPRoute` and
+UDP for a `UDPRoute`, wherever the Service lists it. It used to take the first
+entry carrying the number, whatever its protocol: with `53/TCP` listed before
+`53/UDP`, a `UDPRoute` sent its datagrams to the TCP entry's pod port, and
+shared that entry's cluster with every TCP route to it. What changes on the
+first reconcile after the upgrade:
+
+- **A route to a number its Service exposes only over another protocol stops
+  forwarding.** It reads `ResolvedRefs: False` / `BackendNotFound` and gets a
+  `ServicePortProtocolMismatch` Warning Event. It keeps its socket, so a
+  younger route claiming the same port does not take it over, and the socket
+  refuses TCP connections and drops datagrams until the Service gives the
+  number an entry of the route's protocol. The usual case is a
+  `UDPRoute` to a Service port that leaves `protocol` out, which Kubernetes
+  defaults to TCP. Give that Service a `protocol: UDP` entry for the number
+  before upgrading, one of two ways, both of which the previous version
+  routes as before:
+  - **When anything reaches the port over TCP, add an entry, do not switch
+    the existing one.** Keep the TCP entry and list a second one after it for
+    the same number with `protocol: UDP`, naming both, as Kubernetes requires
+    of a Service with several ports. A DNS Service written as a single `53`
+    over pods serving both is the typical case: switching its protocol would
+    stop kube-proxy forwarding TCP on the ClusterIP, and here a `TCPRoute` to
+    the number would resolve nothing while an Ingress or HTTPRoute to it would
+    share the `UDPRoute`'s cluster. The previous version keeps the `UDPRoute`
+    on the first entry; after the upgrade it moves to the new one,
+    `namespace.service.53.udp` (next point).
+  - **When nothing does, switch the port to `protocol: UDP`.** It stays the
+    first entry carrying the number, so its cluster id does not change.
+- **A route to a number exposed over both protocols, the other one listed
+  first, moves to its own entry**: a `UDPRoute` to `namespace.service.53.udp`,
+  a `TCPRoute` to `namespace.service.53.tcp`, the cluster HTTP routes to that
+  number already use. Its traffic then reaches its own entry's `targetPort`,
+  which only differs from before when the two entries' ports differ. Its
+  frontend moves to the new cluster as when a route is re-pointed at another
+  Service, and with `metrics.perCluster` its series come back under new
+  `cluster_id` and `backend_id` labels. A chart upgrade replaces the gateway
+  Pods, whose Sōzu starts afresh, so every flow they receive takes the new
+  port. On a Sōzu that keeps running across the move (its controller
+  container restarted alone onto the new image), a `UDPRoute` flow already
+  open keeps the backend it had until it stays idle for 30 s, the flow
+  timeout of these listeners: a client sending from one source port with no
+  such pause keeps reaching the old pod port (read in Sōzu 2.3.7's source,
+  not measured).
+- **The TCP routes such a `UDPRoute` shared a cluster with get their health
+  check and connection cap back.** Sōzu treats a cluster any UDP frontend
+  names as a UDP one, so a `TCPRoute`, Ingress or HTTPRoute to the TCP entry
+  listed first ran no health check (`HealthCheckNotApplied`) and no
+  `sozu.io/max-connections-per-ip` cap while a `UDPRoute` to the same number
+  took that entry too. The `UDPRoute` now has a cluster of its own, and the
+  TCP one runs the check and enforces the cap its Service asks for.
+
+To list the routes the first two points touch, before or after upgrading (each
+kind on its own, so a cluster with only one of the two CRDs installed prints
+an error for the other and lists the rest):
+
+```sh
+kubectl get services -A -o json > services.json
+for kind in tcproutes udproutes; do kubectl get "$kind" -A -o json; done |
+  jq -r --slurpfile svc services.json '
+  ($svc[0].items | map({key: "\(.metadata.namespace)/\(.metadata.name)",
+      value: [.spec.ports[]? | "\(.port)/\(.protocol // "TCP")"]}) | from_entries) as $ports
+  | .items[] | .metadata.namespace as $ns
+  | (if .kind == "UDPRoute" then "UDP" else "TCP" end) as $want
+  | "\(.kind) \($ns)/\(.metadata.name)" as $route
+  | .spec.rules[]?.backendRefs[]?
+  | "\(.namespace // $ns)/\(.name)" as $service | "\(.port)/" as $n | ($n + $want) as $own
+  | [($ports[$service] // [])[] | select(startswith($n))]
+  | select(length > 0 and .[0] != $own)
+  | "\($route) -> \($service) \(join(" ")): "
+    + (if any(.[]; . == $own) then "moves to its \($want) entry" else "resolves nothing" end)'
+```
+
+The IR is unchanged: downgrading needs no Sōzu restart, and puts these routes
+back on the first entry.
+
+---
+
 ## Sōzu 2.3.7
 
 The chart deploys Sōzu 2.3.7 and the controller links the matching command library.
@@ -897,7 +978,8 @@ annotated `sozu.io/sticky-sessions`, the sticky id is a hash of the backend id,
 so its clients are re-pinned once, and with `metrics.perCluster` its series
 come back under new `cluster_id` and `backend_id` labels. Reordering the two
 entries in the Service later moves the bare id to the other one, with the same
-effects on both. TCPRoute and UDPRoute still take the first entry listed.
+effects on both. TCPRoute and UDPRoute still took the first entry listed, until
+[they chose by protocol too](#a-layer-4-route-resolves-its-service-port-by-protocol).
 
 **A single-port EndpointSlice feeds only the Service port it can belong to.**
 The EndpointSlice controller gives pods that resolve only one port's named
@@ -1184,7 +1266,10 @@ therefore never sends the cap on a UDP cluster: `sozu.io/max-connections-per-ip`
 keeps capping HTTP requests and TCPRoute sessions and does nothing on a
 UDPRoute, as on 2.2.1. The edge case: the cap is per cluster, one per Service
 port, so a Service port that a UDPRoute also uses loses the cap for its TCPRoute,
-HTTPRoute and Ingress traffic too (read from the code, not measured).
+HTTPRoute and Ingress traffic too (read from the code, not measured), until
+[layer-4 routes chose their Service port by protocol](#a-layer-4-route-resolves-its-service-port-by-protocol):
+since then only an Ingress or HTTPRoute resolving the UDP entry itself shares
+its cluster.
 
 ### What changes on its own
 

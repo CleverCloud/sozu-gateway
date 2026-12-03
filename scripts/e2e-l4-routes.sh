@@ -99,49 +99,9 @@ echo "==> raw UDP echo through the gateway (UDPRoute)"
 assert_eq "$(l4_probe udp "$UDP_PORT" hello-udproute)" "hello-udproute" \
   "UDPRoute echo round-trip"
 
-echo "==> a second route claiming the same port loses, and the first keeps serving"
-kubectl apply -f - >/dev/null <<EOF
-apiVersion: gateway.networking.k8s.io/v1
-kind: TCPRoute
-metadata:
-  name: echo-tcp-intruder
-  namespace: $DEMO_NS
-spec:
-  parentRefs:
-    - name: l4
-      sectionName: echo-tcp
-  rules:
-    - backendRefs:
-        - name: echo-udp
-          port: $UDP_PORT
-EOF
-sleep 8
-
-for route in echo-tcp echo-tcp-intruder; do
-  accepted="$(kubectl -n "$DEMO_NS" get tcproute/"$route" \
-    -o jsonpath='{.status.parents[0].conditions[?(@.type=="Accepted")].status}')"
-  assert_eq "$accepted" "True" "$route attaches to the listener"
-  reason="$(kubectl -n "$DEMO_NS" get tcproute/"$route" \
-    -o jsonpath='{.status.parents[0].conditions[?(@.type=="Accepted")].reason}')"
-  assert_eq "$reason" "Accepted" "$route acceptance reason"
-done
-attached="$(kubectl -n "$DEMO_NS" get gateway/l4 \
-  -o jsonpath="{.status.listeners[?(@.name=='echo-tcp')].attachedRoutes}")"
-assert_eq "$attached" "2" "both routes count as attached"
-
-# The point of settling this in the builder: the losing route must not take the
-# reconcile down with it, so unrelated traffic keeps flowing.
-assert_eq "$(l4_probe tcp "$TCP_PORT" still-serving)" "still-serving" \
-  "traffic survives a conflicting route"
-
-echo "==> re-pointing each route at another Service retires the old cluster cleanly"
-# e2e.sh's Ingress switch, at layer 4. Since Sōzu 2.3.0 a RemoveCluster also
-# drops the cluster's frontends, and the diff leaves their removal out: without
-# the translator spelling it out again, the moved frontend is added while the
-# old cluster still holds the address, and every reconcile fails with the old
-# Service still serving (measured on Sōzu 2.3.2, TCP and UDP alike). The
-# replacement backends prefix each echoed line with `b`, so a reply says which
-# Service sent it.
+echo "==> backends that prefix each echoed line with b"
+# The conflict check below points its intruder at them, and the re-pointing
+# check moves each route onto them: a reply says which Service sent it.
 kubectl apply -f - >/dev/null <<EOF
 apiVersion: apps/v1
 kind: Deployment
@@ -216,8 +176,68 @@ spec:
 EOF
 kubectl rollout status deploy/echo-tcp-b -n "$DEMO_NS" --timeout 120s
 kubectl rollout status deploy/echo-udp-b -n "$DEMO_NS" --timeout 120s
-# The intruder resolves echo-udp too, which would keep that Service's cluster
-# in the desired state through the swap: release it first.
+
+echo "==> a second route claiming the same port loses, and the first keeps serving"
+# An intruder to echo-tcp itself would be a benign duplicate, not a contender,
+# and one whose backend does not resolve would forward nothing even if it won:
+# a resolved backend that answers differently shows which route holds the port.
+kubectl apply -f - >/dev/null <<EOF
+apiVersion: gateway.networking.k8s.io/v1
+kind: TCPRoute
+metadata:
+  name: echo-tcp-intruder
+  namespace: $DEMO_NS
+spec:
+  parentRefs:
+    - name: l4
+      sectionName: echo-tcp
+  rules:
+    - backendRefs:
+        - name: echo-tcp-b
+          port: $TCP_PORT
+EOF
+sleep 8
+
+for route in echo-tcp echo-tcp-intruder; do
+  accepted="$(kubectl -n "$DEMO_NS" get tcproute/"$route" \
+    -o jsonpath='{.status.parents[0].conditions[?(@.type=="Accepted")].status}')"
+  assert_eq "$accepted" "True" "$route attaches to the listener"
+  reason="$(kubectl -n "$DEMO_NS" get tcproute/"$route" \
+    -o jsonpath='{.status.parents[0].conditions[?(@.type=="Accepted")].reason}')"
+  assert_eq "$reason" "Accepted" "$route acceptance reason"
+done
+attached="$(kubectl -n "$DEMO_NS" get gateway/l4 \
+  -o jsonpath="{.status.listeners[?(@.name=='echo-tcp')].attachedRoutes}")"
+assert_eq "$attached" "2" "both routes count as attached"
+# An intruder whose backend does not resolve forwards nothing and passes every
+# check above, so make sure it does contend: its backend resolves, and it is
+# told which route holds the port.
+refs="$(kubectl -n "$DEMO_NS" get tcproute/echo-tcp-intruder \
+  -o jsonpath='{.status.parents[0].conditions[?(@.type=="ResolvedRefs")].status}')"
+assert_eq "$refs" "True" "echo-tcp-intruder ResolvedRefs"
+message="$(kubectl -n "$DEMO_NS" get tcproute/echo-tcp-intruder \
+  -o jsonpath='{.status.parents[0].conditions[?(@.type=="Accepted")].message}')"
+holder="$(grep -oE 'claimed by route [^ ]+' <<<"$message" || true)"
+[ -n "$holder" ] || echo "       echo-tcp-intruder Accepted message: '$message'"
+assert_eq "$holder" "claimed by route $DEMO_NS/echo-tcp" \
+  "echo-tcp-intruder loses the port to echo-tcp"
+
+# The point of settling this in the builder: the losing route must not take the
+# reconcile down with it, so unrelated traffic keeps flowing. An unprefixed
+# reply also says it is still echo-tcp, not the intruder's echo-tcp-b, that
+# answers on the port.
+assert_eq "$(l4_probe tcp "$TCP_PORT" still-serving)" "still-serving" \
+  "traffic survives a conflicting route, still served by the older one"
+
+echo "==> re-pointing each route at another Service retires the old cluster cleanly"
+# e2e.sh's Ingress switch, at layer 4. Since Sōzu 2.3.0 a RemoveCluster also
+# drops the cluster's frontends, and the diff leaves their removal out: without
+# the translator spelling it out again, the moved frontend is added while the
+# old cluster still holds the address, and every reconcile fails with the old
+# Service still serving (measured on Sōzu 2.3.2, TCP and UDP alike). The
+# `b` backends prefix each echoed line, so a reply says which Service sent it.
+
+# The intruder has served its purpose: release it before the swap.
 kubectl -n "$DEMO_NS" delete tcproute/echo-tcp-intruder >/dev/null
 for route in tcproute/echo-tcp udproute/echo-udp; do
   kubectl -n "$DEMO_NS" patch "$route" --type=json --field-manager=e2e-swap \

@@ -8,8 +8,9 @@
 //!
 //! An HTTP route names a port by number only, and a Service may expose one
 //! number over UDP and TCP: the route takes the TCP entry, wherever it is
-//! listed, and each entry is its own cluster, fed only by the EndpointSlice
-//! ports that can be that entry's.
+//! listed, as a TCPRoute does, a UDPRoute taking the UDP one; and each entry
+//! is its own cluster, fed only by the EndpointSlice ports that can be that
+//! entry's.
 
 use std::sync::Arc;
 
@@ -522,47 +523,58 @@ fn a_wss_tcp_entry_behind_a_udp_twin_is_reported() {
     );
 }
 
-/// Layer-4 resolution is unchanged: a TCPRoute or UDPRoute still takes the
-/// first entry carrying the number, whatever its protocol, under the bare
-/// cluster id, and never sets `http2`. Built next to an HTTP route to the
-/// TCP twin, neither cluster picks up the other's pod port.
-///
-/// A TCPRoute therefore still lands on the UDP entry's pod port here, as it
-/// did before; which entry a layer-4 route should take is not GEP-1911's
-/// question and is left alone.
+/// A layer-4 route takes the entry of its own protocol, wherever the Service
+/// lists it — a TCPRoute the TCP entry, a UDPRoute the UDP one — under the
+/// cluster id the listing order gives that entry. Built next to an HTTP route
+/// to the TCP entry, the UDPRoute never picks up its pod port, and the
+/// TCPRoute shares its cluster, whose `http2` Sōzu's TCP proxy never reads.
 #[test]
-fn layer4_routes_to_a_udp_twin_are_unaffected() {
-    for (tcp_routes, udp_routes) in [(vec![tcp_route(53)], vec![]), (vec![], vec![udp_route(53)])] {
-        let out = build(
-            &config(),
-            &twin_inputs(
-                &[DNS_UDP, DOH_H2C],
-                vec![],
-                vec![http_route("route.example.com", &[("/", 53)])],
-                tcp_routes,
-                udp_routes,
-            ),
-        );
-        assert_eq!(out.ir.l4_frontends.len(), 1);
-        let kind = out.ir.l4_frontends[0].protocol;
-        assert_eq!(out.ir.l4_frontends[0].cluster_id, "demo.app.53", "{kind:?}");
-        assert!(!cluster(&out.ir, "demo.app.53").http2, "{kind:?}");
-        assert_eq!(
-            backend_addrs(&out.ir, "demo.app.53"),
-            ["10.244.0.5:5353"],
-            "{kind:?}"
-        );
-        assert!(cluster(&out.ir, "demo.app.53.tcp").http2, "{kind:?}");
-        assert_eq!(
-            backend_addrs(&out.ir, "demo.app.53.tcp"),
-            ["10.244.0.5:8053"],
-            "{kind:?}"
-        );
-        assert_eq!(out.routes.len(), 2);
-        for route in &out.routes {
-            let parent = &route.parents[0];
-            assert!(parent.accepted && parent.resolved_refs, "{parent:?}");
-            assert!(parent.problems.is_empty(), "{parent:?}");
+fn layer4_routes_take_the_twin_entry_of_their_own_protocol() {
+    for (ports, udp_id, tcp_id) in [
+        ([DNS_UDP, DOH_H2C], "demo.app.53", "demo.app.53.tcp"),
+        ([DOH_H2C, DNS_UDP], "demo.app.53.udp", "demo.app.53"),
+    ] {
+        for (tcp_routes, udp_routes) in
+            [(vec![tcp_route(53)], vec![]), (vec![], vec![udp_route(53)])]
+        {
+            let out = build(
+                &config(),
+                &twin_inputs(
+                    &ports,
+                    vec![],
+                    vec![http_route("route.example.com", &[("/", 53)])],
+                    tcp_routes,
+                    udp_routes,
+                ),
+            );
+            assert_eq!(out.ir.l4_frontends.len(), 1);
+            let kind = out.ir.l4_frontends[0].protocol;
+            let case = format!("{kind:?} with {tcp_id} the TCP entry");
+            // The HTTP route's cluster: the TCP entry and its pod port.
+            assert!(cluster(&out.ir, tcp_id).http2, "{case}");
+            assert_eq!(
+                backend_addrs(&out.ir, tcp_id),
+                ["10.244.0.5:8053"],
+                "{case}"
+            );
+            match kind {
+                ir::L4Protocol::Tcp => {
+                    assert_eq!(out.ir.l4_frontends[0].cluster_id, tcp_id, "{case}");
+                    assert_eq!(out.ir.clusters.len(), 1, "{case}: {:?}", out.ir.clusters);
+                }
+                ir::L4Protocol::Udp => {
+                    assert_eq!(out.ir.l4_frontends[0].cluster_id, udp_id, "{case}");
+                    assert!(!cluster(&out.ir, udp_id).http2, "{case}");
+                    assert_eq!(
+                        backend_addrs(&out.ir, udp_id),
+                        ["10.244.0.5:5353"],
+                        "{case}"
+                    );
+                    assert_eq!(out.ir.clusters.len(), 2, "{case}: {:?}", out.ir.clusters);
+                }
+            }
+            assert_eq!(out.routes.len(), 2);
+            assert_routes_resolved(&out, &case);
         }
     }
 }

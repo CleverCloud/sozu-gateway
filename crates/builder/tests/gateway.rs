@@ -1558,8 +1558,8 @@ fn build_on_listener(
         gateway_classes: arcs(vec![gateway_class("sozu.io/gateway-controller")]),
         gateways: arcs(vec![gw]),
         http_routes: arcs(routes),
-        services: arcs(vec![web_service(), l4_service("api", 80)]),
-        endpointslices: arcs(vec![web_slice(), l4_slice("api", 80, "10.244.0.9")]),
+        services: arcs(vec![web_service(), l4_service("api", 80, "TCP")]),
+        endpointslices: arcs(vec![web_slice(), l4_slice("api", 80, "TCP", "10.244.0.9")]),
         ..Default::default()
     };
     build(&BuildConfig::default(), &inputs)
@@ -1728,8 +1728,8 @@ fn a_route_on_a_broader_listener_takes_a_name_a_sibling_listener_declares() {
             gateway_classes: arcs(vec![gateway_class("sozu.io/gateway-controller")]),
             gateways: arcs(vec![gw]),
             http_routes: arcs(vec![owner, tenant]),
-            services: arcs(vec![web_service(), l4_service("api", 80)]),
-            endpointslices: arcs(vec![web_slice(), l4_slice("api", 80, "10.244.0.9")]),
+            services: arcs(vec![web_service(), l4_service("api", 80, "TCP")]),
+            endpointslices: arcs(vec![web_slice(), l4_slice("api", 80, "TCP", "10.244.0.9")]),
             ..Default::default()
         };
         let out = build(&BuildConfig::default(), &inputs);
@@ -3103,20 +3103,24 @@ fn l4_gateway() -> Gateway {
     }))
 }
 
-/// A Service with one ready pod IP, so an L4 route resolves to a real backend.
-fn l4_service(name: &str, port: i32) -> Service {
+/// A Service exposing `port` over `protocol` (`TCP`, `UDP`), with one ready pod
+/// IP ([`l4_slice`]), so an L4 route of that protocol resolves to a real
+/// backend.
+fn l4_service(name: &str, port: i32, protocol: &str) -> Service {
     from_json(json!({
         "metadata": { "name": name, "namespace": "demo" },
-        "spec": { "ports": [{ "name": "svc", "port": port, "targetPort": port }] }
+        "spec": { "ports": [
+            { "name": "svc", "port": port, "protocol": protocol, "targetPort": port }
+        ] }
     }))
 }
 
-fn l4_slice(name: &str, port: i32, ip: &str) -> EndpointSlice {
+fn l4_slice(name: &str, port: i32, protocol: &str, ip: &str) -> EndpointSlice {
     from_json(json!({
         "metadata": { "name": format!("{name}-1"), "namespace": "demo",
             "labels": { "kubernetes.io/service-name": name } },
         "addressType": "IPv4",
-        "ports": [{ "name": "svc", "port": port }],
+        "ports": [{ "name": "svc", "port": port, "protocol": protocol }],
         "endpoints": [{ "addresses": [ip], "conditions": { "ready": true } }]
     }))
 }
@@ -3153,14 +3157,14 @@ fn l4_inputs(tcp: Vec<TcpRoute>, udp: Vec<UdpRoute>) -> Inputs {
         tcp_routes: arcs(tcp),
         udp_routes: arcs(udp),
         services: arcs(vec![
-            l4_service("postgres", 5432),
-            l4_service("postgres-b", 5432),
-            l4_service("coredns", 53),
+            l4_service("postgres", 5432, "TCP"),
+            l4_service("postgres-b", 5432, "TCP"),
+            l4_service("coredns", 53, "UDP"),
         ]),
         endpointslices: arcs(vec![
-            l4_slice("postgres", 5432, "10.244.0.10"),
-            l4_slice("postgres-b", 5432, "10.244.0.11"),
-            l4_slice("coredns", 53, "10.244.0.12"),
+            l4_slice("postgres", 5432, "TCP", "10.244.0.10"),
+            l4_slice("postgres-b", 5432, "TCP", "10.244.0.11"),
+            l4_slice("coredns", 53, "UDP", "10.244.0.12"),
         ]),
         ..Default::default()
     }
@@ -3272,7 +3276,17 @@ fn the_older_route_keeps_a_contested_socket() {
                     l4_inputs(routes.into_iter().map(from_json).collect(), vec![])
                 }
                 ir::L4Protocol::Udp => {
-                    l4_inputs(vec![], routes.into_iter().map(from_json).collect())
+                    let mut inputs = l4_inputs(vec![], routes.into_iter().map(from_json).collect());
+                    // The same two Services, serving the port over UDP.
+                    inputs.services = arcs(vec![
+                        l4_service("postgres", 5432, "UDP"),
+                        l4_service("postgres-b", 5432, "UDP"),
+                    ]);
+                    inputs.endpointslices = arcs(vec![
+                        l4_slice("postgres", 5432, "UDP", "10.244.0.10"),
+                        l4_slice("postgres-b", 5432, "UDP", "10.244.0.11"),
+                    ]);
+                    inputs
                 }
             };
             let out = build(&l4_config(), &inputs);
@@ -3438,6 +3452,323 @@ fn a_missing_l4_service_releases_the_socket_but_empty_endpoints_do_not() {
         .unwrap();
     assert!(!older.parents[0].resolved_refs);
     assert_eq!(older.parents[0].resolved_refs_reason, "BackendNotFound");
+}
+
+/// The addresses of a cluster's backends.
+fn l4_backend_addrs(out: &sozu_gw_builder::BuildOutput, cluster_id: &str) -> Vec<String> {
+    out.ir
+        .backends
+        .iter()
+        .filter(|b| b.cluster_id == cluster_id)
+        .map(|b| b.address.to_string())
+        .collect()
+}
+
+/// A Service exposing 53 over TCP and over UDP, each entry with its own pod
+/// port: a TCPRoute reaches the TCP entry's, a UDPRoute the UDP entry's,
+/// wherever the Service lists them. A UDPRoute used to take the first entry
+/// carrying the number, and with the TCP one listed first its datagrams went
+/// to the TCP entry's pod port. Each entry keeps its own cluster, the first
+/// listed under the bare id.
+#[test]
+fn tcp_and_udp_routes_to_one_number_reach_their_own_pod_ports() {
+    for tcp_first in [true, false] {
+        let mut service_ports = vec![
+            json!({ "name": "dns-tcp", "port": 53, "protocol": "TCP", "targetPort": 5300 }),
+            json!({ "name": "dns-udp", "port": 53, "protocol": "UDP", "targetPort": 5301 }),
+        ];
+        if !tcp_first {
+            service_ports.reverse();
+        }
+        let mut inputs = l4_inputs(
+            vec![tcp_route(
+                "dns-tcp",
+                None,
+                json!([{ "name": "coredns", "port": 53 }]),
+            )],
+            vec![udp_route("dns")],
+        );
+        inputs.services = arcs(vec![from_json(json!({
+            "metadata": { "name": "coredns", "namespace": "demo" },
+            "spec": { "ports": service_ports }
+        }))]);
+        inputs.endpointslices = arcs(vec![from_json(json!({
+            "metadata": { "name": "coredns-1", "namespace": "demo",
+                "labels": { "kubernetes.io/service-name": "coredns" } },
+            "addressType": "IPv4",
+            "ports": [
+                { "name": "dns-tcp", "port": 5300, "protocol": "TCP" },
+                { "name": "dns-udp", "port": 5301, "protocol": "UDP" }
+            ],
+            "endpoints": [{ "addresses": ["10.244.0.12"], "conditions": { "ready": true } }]
+        }))]);
+        let out = build(&l4_config(), &inputs);
+
+        let (tcp_id, udp_id) = if tcp_first {
+            ("demo.coredns.53", "demo.coredns.53.udp")
+        } else {
+            ("demo.coredns.53.tcp", "demo.coredns.53")
+        };
+        let frontends: BTreeMap<ir::L4Protocol, &str> = out
+            .ir
+            .l4_frontends
+            .iter()
+            .map(|f| (f.protocol, f.cluster_id.as_str()))
+            .collect();
+        assert_eq!(
+            frontends,
+            BTreeMap::from([(ir::L4Protocol::Tcp, tcp_id), (ir::L4Protocol::Udp, udp_id)]),
+            "TCP entry first: {tcp_first}"
+        );
+        assert_eq!(l4_backend_addrs(&out, tcp_id), ["10.244.0.12:5300"]);
+        assert_eq!(l4_backend_addrs(&out, udp_id), ["10.244.0.12:5301"]);
+        assert_eq!(out.ir.clusters.len(), 2);
+        for route in &out.routes {
+            let parent = &route.parents[0];
+            assert!(parent.accepted && parent.resolved_refs, "{parent:?}");
+            assert!(parent.problems.is_empty(), "{parent:?}");
+        }
+    }
+}
+
+/// A layer-4 route resolves the Service port of its own protocol and no
+/// other: a UDPRoute to a port the Service exposes over TCP only — the
+/// default when a port leaves `protocol` out — or a TCPRoute to a UDP-only
+/// one resolves nothing, and says which protocols the number is exposed over.
+#[test]
+fn an_l4_route_to_a_port_of_another_protocol_resolves_nothing() {
+    let tcp_to_53 = || tcp_route("db", None, json!([{ "name": "app", "port": 53 }]));
+    let udp_to_53 = || {
+        let mut udp = udp_route("dns");
+        udp.spec.rules[0].backend_refs[0].name = "app".into();
+        udp
+    };
+    let mismatch =
+        |protocol: &'static str, exposed: &[&str]| Problem::ServicePortProtocolMismatch {
+            service: "app".into(),
+            port: 53,
+            protocol,
+            exposed: exposed.iter().map(|p| p.to_string()).collect(),
+        };
+    for (ports, tcp, udp, expected) in [
+        (
+            json!([{ "name": "dns", "port": 53 }]),
+            vec![],
+            vec![udp_to_53()],
+            mismatch("UDP", &["TCP"]),
+        ),
+        (
+            json!([{ "name": "dns", "port": 53, "protocol": "UDP" }]),
+            vec![tcp_to_53()],
+            vec![],
+            mismatch("TCP", &["UDP"]),
+        ),
+        (
+            json!([
+                { "name": "dns", "port": 53, "protocol": "TCP" },
+                { "name": "dns-sctp", "port": 53, "protocol": "SCTP" }
+            ]),
+            vec![],
+            vec![udp_to_53()],
+            mismatch("UDP", &["TCP", "SCTP"]),
+        ),
+        // A number the Service does not expose at all, as before.
+        (
+            json!([{ "name": "dns", "port": 5353, "protocol": "UDP" }]),
+            vec![],
+            vec![udp_to_53()],
+            Problem::ServicePortNotFound {
+                service: "app".into(),
+                port: "53".into(),
+            },
+        ),
+    ] {
+        let mut inputs = l4_inputs(tcp, udp);
+        inputs.services = arcs(vec![from_json(json!({
+            "metadata": { "name": "app", "namespace": "demo" },
+            "spec": { "ports": ports }
+        }))]);
+        inputs.endpointslices = arcs(vec![l4_slice("app", 53, "TCP", "10.244.0.12")]);
+        let out = build(&l4_config(), &inputs);
+
+        assert!(out.ir.l4_frontends.is_empty(), "{expected:?}");
+        assert!(out.ir.clusters.is_empty(), "{expected:?}");
+        assert!(out.ir.backends.is_empty(), "{expected:?}");
+        assert!(out.referenced_services.contains("demo/app"));
+        assert_eq!(out.routes.len(), 1);
+        let parent = &out.routes[0].parents[0];
+        assert!(parent.accepted, "{parent:?}");
+        assert!(!parent.resolved_refs, "{parent:?}");
+        assert_eq!(parent.resolved_refs_reason, "BackendNotFound");
+        assert_eq!(parent.problems, [expected]);
+        let attached: i32 = out.gateways[0]
+            .listeners
+            .iter()
+            .map(|l| l.attached_routes)
+            .sum();
+        assert_eq!(attached, 1, "still attached to its listener");
+    }
+
+    let problem = mismatch("UDP", &["TCP", "SCTP"]);
+    assert_eq!(problem.reason(), "ServicePortProtocolMismatch");
+    assert_eq!(
+        problem.to_string(),
+        "Service \"app\" exposes port 53 over TCP and SCTP but not over UDP, which this route \
+         forwards"
+    );
+}
+
+/// An older route whose port its Service exposes only over another protocol
+/// keeps its claim on the socket, and the socket forwards nothing: a younger
+/// route with a resolved backend does not take it over, and is told which
+/// route holds it. Such a route resolved the other protocol's entry before
+/// layer-4 routes chose it by protocol, and held the socket; refusing it must
+/// not hand its port to another tenant's route. Two such claims on one socket
+/// are benign, and once the Service gives the number an entry of the route's
+/// own protocol, the route forwards from the socket it kept.
+#[test]
+fn an_l4_route_to_a_port_of_another_protocol_keeps_its_socket() {
+    for protocol in [ir::L4Protocol::Tcp, ir::L4Protocol::Udp] {
+        // The older route's Service port and the younger one's, the listener's
+        // advertised port, and the route's protocol and the other one.
+        let (mismatched, resolved, advertised, own, other) = match protocol {
+            ir::L4Protocol::Tcp => (("coredns", 53), ("postgres", 5432), 5432, "TCP", "UDP"),
+            ir::L4Protocol::Udp => (("postgres", 5432), ("coredns", 53), 5353, "UDP", "TCP"),
+        };
+        let route = |name: &str, created: &str, (service, port): (&str, i32)| {
+            json!({
+                "metadata": { "name": name, "namespace": "demo", "creationTimestamp": created },
+                "spec": {
+                    "parentRefs": [{ "name": "gw" }],
+                    "rules": [{ "backendRefs": [{ "name": service, "port": port }] }]
+                }
+            })
+        };
+        let inputs_of = |routes: Vec<serde_json::Value>| match protocol {
+            ir::L4Protocol::Tcp => l4_inputs(routes.into_iter().map(from_json).collect(), vec![]),
+            ir::L4Protocol::Udp => l4_inputs(vec![], routes.into_iter().map(from_json).collect()),
+        };
+        let mismatch = Problem::ServicePortProtocolMismatch {
+            service: mismatched.0.into(),
+            port: mismatched.1,
+            protocol: own,
+            exposed: vec![other.into()],
+        };
+
+        for reverse in [false, true] {
+            let mut routes = vec![
+                route("older", "2026-01-01T00:00:00Z", mismatched),
+                route("younger", "2026-02-01T00:00:00Z", resolved),
+            ];
+            if reverse {
+                routes.reverse();
+            }
+            let out = build(&l4_config(), &inputs_of(routes));
+
+            assert!(
+                out.ir.l4_frontends.is_empty(),
+                "{protocol:?}: forwards nothing"
+            );
+            let parent =
+                |name: &str| &out.routes.iter().find(|r| r.name == name).unwrap().parents[0];
+            assert!(parent("older").accepted);
+            assert!(!parent("older").resolved_refs);
+            assert_eq!(parent("older").resolved_refs_reason, "BackendNotFound");
+            assert_eq!(parent("older").problems, std::slice::from_ref(&mismatch));
+            assert!(parent("younger").accepted && parent("younger").resolved_refs);
+            assert_eq!(
+                parent("younger").problems,
+                [Problem::L4RouteConflict {
+                    port: advertised,
+                    protocol: own,
+                    winner: "demo/older".into(),
+                }],
+                "{protocol:?}, reversed: {reverse}"
+            );
+            let attached: i32 = out.gateways[0]
+                .listeners
+                .iter()
+                .map(|l| l.attached_routes)
+                .sum();
+            assert_eq!(attached, 2);
+        }
+
+        // Two refused claims on one socket: neither forwards, no conflict.
+        let out = build(
+            &l4_config(),
+            &inputs_of(vec![
+                route("older", "2026-01-01T00:00:00Z", mismatched),
+                route("younger", "2026-02-01T00:00:00Z", mismatched),
+            ]),
+        );
+        assert!(out.ir.l4_frontends.is_empty());
+        for route in &out.routes {
+            assert_eq!(
+                route.parents[0].problems,
+                std::slice::from_ref(&mismatch),
+                "{}",
+                route.name
+            );
+        }
+
+        // The older route's Service gains an entry of the route's protocol,
+        // listed second: the older route forwards to it, the younger still
+        // loses.
+        let mut inputs = inputs_of(vec![
+            route("older", "2026-01-01T00:00:00Z", mismatched),
+            route("younger", "2026-02-01T00:00:00Z", resolved),
+        ]);
+        let (service, port) = mismatched;
+        let mut services: Vec<Service> = inputs
+            .services
+            .iter()
+            .filter(|s| s.metadata.name.as_deref() != Some(service))
+            .map(|s| (**s).clone())
+            .collect();
+        services.push(from_json(json!({
+            "metadata": { "name": service, "namespace": "demo" },
+            "spec": { "ports": [
+                { "name": "svc", "port": port, "protocol": other, "targetPort": port },
+                { "name": "own", "port": port, "protocol": own, "targetPort": port + 1 }
+            ] }
+        })));
+        inputs.services = arcs(services);
+        let mut slices: Vec<EndpointSlice> = inputs
+            .endpointslices
+            .iter()
+            .filter(|s| s.metadata.name.as_deref() != Some(&format!("{service}-1")))
+            .map(|s| (**s).clone())
+            .collect();
+        slices.push(from_json(json!({
+            "metadata": { "name": format!("{service}-1"), "namespace": "demo",
+                "labels": { "kubernetes.io/service-name": service } },
+            "addressType": "IPv4",
+            "ports": [
+                { "name": "svc", "port": port, "protocol": other },
+                { "name": "own", "port": port + 1, "protocol": own }
+            ],
+            "endpoints": [{ "addresses": ["10.244.0.20"], "conditions": { "ready": true } }]
+        })));
+        inputs.endpointslices = arcs(slices);
+        let out = build(&l4_config(), &inputs);
+        let cluster_id = format!("demo.{service}.{port}.{}", own.to_lowercase());
+        assert_eq!(out.ir.l4_frontends.len(), 1);
+        assert_eq!(out.ir.l4_frontends[0].cluster_id, cluster_id);
+        assert_eq!(
+            l4_backend_addrs(&out, &cluster_id),
+            [format!("10.244.0.20:{}", port + 1)]
+        );
+        let parent = |name: &str| &out.routes.iter().find(|r| r.name == name).unwrap().parents[0];
+        assert!(parent("older").resolved_refs && parent("older").problems.is_empty());
+        assert_eq!(
+            parent("younger").problems,
+            [Problem::L4RouteConflict {
+                port: advertised,
+                protocol: own,
+                winner: "demo/older".into(),
+            }]
+        );
+    }
 }
 
 #[test]
