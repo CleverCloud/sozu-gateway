@@ -796,11 +796,54 @@ pub enum Problem {
         reference: String,
     },
     /// A `Gateway` spec field this controller does not honour. Reported rather
-    /// than ignored: several of these carry security intent (client-certificate
-    /// validation, which namespaces may contribute listeners), and a field that
-    /// is silently dropped reads to its author as a field that was applied.
+    /// than ignored: several of these carry security intent (which namespaces
+    /// may contribute listeners), and a field that is silently dropped reads to
+    /// its author as a field that was applied.
     GatewaySpecUnsupported {
         field: &'static str,
+    },
+    /// An HTTPS listener the Gateway's `spec.tls.frontend` covers with
+    /// client-certificate validation (mTLS), which this controller does not
+    /// enforce: Sōzu checks client certificates per HTTPS listener, and the
+    /// listeners Gateways attach to are static and shared. The listener fails
+    /// CLOSED in either mode — it is not served, rather than served without
+    /// the handshake asked for. Under `AllowValidOnly` (the default, and how a
+    /// mode this build does not know is read) that would admit the clients
+    /// its owner shut out; `AllowInsecureFallback` requests a certificate and
+    /// admits a client whatever it presents, which Sōzu cannot do (its
+    /// optional client authentication refuses a certificate it cannot verify).
+    ClientCertificateValidationUnsupported {
+        listener: String,
+        port: i32,
+        insecure_fallback: bool,
+    },
+    /// A `spec.tls.frontend` `caCertificateRefs` entry invalid on its face,
+    /// for the HTTPS `listener` it covers: a kind other than a core
+    /// `ConfigMap`, or another namespace no ReferenceGrant opens. `reason` is
+    /// the listener `ResolvedRefs` reason the Gateway API names for it.
+    CACertificateRefInvalid {
+        listener: String,
+        reference: String,
+        reason: &'static str,
+    },
+    /// A `spec.tls.frontend` `caCertificateRefs` entry naming a ConfigMap this
+    /// controller may read, for the HTTPS `listener` it covers: ConfigMaps
+    /// are not watched, so whether it exists and holds `ca.crt` is unknown.
+    /// It is never taken for a valid reference: the listener's `ResolvedRefs`
+    /// is `False` / `CACertificateRefNotResolved` (a reason of this
+    /// controller's, the Gateway API's own ones each saying the reference is
+    /// invalid).
+    CACertificateRefNotResolved {
+        listener: String,
+        reference: String,
+    },
+    /// Every `caCertificateRefs` entry the HTTPS `listener` would validate
+    /// client certificates against is invalid on its face
+    /// ([`Problem::CACertificateRefInvalid`]): `Accepted: False` /
+    /// `NoValidCACertificate`, as the Gateway API requires, rather than
+    /// `UnsupportedValue`.
+    NoValidCACertificate {
+        listener: String,
     },
     /// No infrastructure parameter kinds are supported. Reject the Gateway
     /// instead of claiming to apply configuration that was never interpreted.
@@ -855,6 +898,12 @@ impl Problem {
             Problem::FilterUnsupported { .. } => "FilterUnsupported",
             Problem::BackendRefNotPermitted { .. } => "BackendRefNotPermitted",
             Problem::GatewaySpecUnsupported { .. } => "GatewaySpecUnsupported",
+            Problem::ClientCertificateValidationUnsupported { .. } => {
+                "ClientCertificateValidationUnsupported"
+            }
+            Problem::CACertificateRefInvalid { .. } => "CACertificateRefInvalid",
+            Problem::CACertificateRefNotResolved { .. } => "CACertificateRefNotResolved",
+            Problem::NoValidCACertificate { .. } => "NoValidCACertificate",
             Problem::GatewayParametersUnsupported { .. } => "GatewayParametersUnsupported",
         }
     }
@@ -865,7 +914,11 @@ impl Problem {
         match self {
             Problem::PortNotExposed { listener, .. }
             | Problem::ListenerPortNotOwned { listener, .. }
-            | Problem::NamespaceSelectorInvalid { listener, .. } => Some(listener),
+            | Problem::NamespaceSelectorInvalid { listener, .. }
+            | Problem::ClientCertificateValidationUnsupported { listener, .. }
+            | Problem::CACertificateRefInvalid { listener, .. }
+            | Problem::CACertificateRefNotResolved { listener, .. }
+            | Problem::NoValidCACertificate { listener } => Some(listener),
             Problem::InvalidHostname { listener, .. }
             | Problem::CertificateNameClaimed { listener, .. } => listener.as_deref(),
             _ => None,
@@ -1324,6 +1377,72 @@ impl std::fmt::Display for Problem {
             Problem::GatewaySpecUnsupported { field } => write!(
                 f,
                 "Gateway field {field} is not honoured by this controller and is ignored"
+            ),
+            // The listener name and the reference are tenant-chosen (up to
+            // 253 bytes each, a reference four such pieces), and the message
+            // is an Event note, refused past 1 kB and never retried (see
+            // `CLAIMED_NAMES_MESSAGE_BUDGET`): both are clipped, so every
+            // message below stays under 900 bytes.
+            Problem::ClientCertificateValidationUnsupported {
+                listener,
+                port,
+                insecure_fallback: false,
+            } => write!(
+                f,
+                "HTTPS listener {:?} (port {port}) is covered by spec.tls.frontend \
+                 client-certificate validation, which this controller cannot enforce on Sōzu \
+                 yet; the listener is not served rather than served without client \
+                 authentication (fail closed)",
+                clip(listener, 200)
+            ),
+            Problem::ClientCertificateValidationUnsupported {
+                listener,
+                port,
+                insecure_fallback: true,
+            } => write!(
+                f,
+                "HTTPS listener {:?} (port {port}) is covered by spec.tls.frontend \
+                 client-certificate validation in mode AllowInsecureFallback, which requests \
+                 a client certificate and admits a client whatever it presents; Sōzu cannot \
+                 request one without refusing one it cannot verify, so the listener is not \
+                 served rather than served without that handshake (fail closed)",
+                clip(listener, 200)
+            ),
+            Problem::CACertificateRefInvalid {
+                listener,
+                reference,
+                reason,
+            } => {
+                let why = match *reason {
+                    "InvalidCACertificateKind" => {
+                        "is of a kind this controller does not support (only a core ConfigMap is)"
+                    }
+                    "RefNotPermitted" => "is in another namespace, and no ReferenceGrant permits it",
+                    _ => "is invalid",
+                };
+                write!(
+                    f,
+                    "spec.tls.frontend caCertificateRef {} of HTTPS listener {:?} {why}",
+                    clip(reference, 400),
+                    clip(listener, 200)
+                )
+            }
+            Problem::CACertificateRefNotResolved {
+                listener,
+                reference,
+            } => write!(
+                f,
+                "spec.tls.frontend caCertificateRef {} of HTTPS listener {:?} was not \
+                 resolved: this controller does not read ConfigMaps, so whether it exists and \
+                 holds ca.crt is unknown",
+                clip(reference, 400),
+                clip(listener, 200)
+            ),
+            Problem::NoValidCACertificate { listener } => write!(
+                f,
+                "HTTPS listener {:?} has no valid spec.tls.frontend caCertificateRef to \
+                 validate client certificates against; the listener is not served (fail closed)",
+                clip(listener, 200)
             ),
             Problem::GatewayParametersUnsupported { reference } => write!(
                 f,

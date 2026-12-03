@@ -32,10 +32,14 @@
 //!
 //! Not yet: query matches, weighted multi-backend split on an HTTPRoute (incl.
 //! a single weight-0 drain, on every route kind), rule timeouts and retries
-//! (`retry_gaps`), per-backendRef filters, TLS Passthrough, RequestMirror, and
-//! `ReplacePrefixMatch` (redirect and URLRewrite). Header matches are
-//! programmed, but Sōzu ranks them above path and method, so the builder lifts
-//! the routes that outrank them (`lift_header_matches`).
+//! (`retry_gaps`), per-backendRef filters, TLS Passthrough, RequestMirror,
+//! `ReplacePrefixMatch` (redirect and URLRewrite), and the Gateway's
+//! `spec.tls`: an HTTPS listener asked to validate client certificates is
+//! refused rather than served without the check (`refuse_client_validation`),
+//! and the backend client certificate, which only a BackendTLSPolicy would
+//! use, is reported. Header matches are programmed, but Sōzu ranks them above
+//! path and method, so the builder lifts the routes that outrank them
+//! (`lift_header_matches`).
 //! Query match and weighted HTTP split are Sōzu limits (weights are honoured,
 //! since 2.3.2 by every policy, but a backend is selected per connection, not
 //! per request, and there is no native 500). `ReplacePrefixMatch` needs the
@@ -61,6 +65,8 @@ use sozu_command_lib::config::validate_header_predicate;
 use sozu_command_lib::proto::command::{HeaderMatchKind, HeaderPredicate};
 use sozu_gw_gateway_api::gateway::{
     GatewayListenersAllowedRoutesNamespacesFrom as ApiAllowedFrom, GatewayListenersTlsMode,
+    GatewayTlsFrontend, GatewayTlsFrontendDefaultValidationMode as DefaultValidationMode,
+    GatewayTlsFrontendPerPortTlsValidationMode as PerPortValidationMode,
 };
 use sozu_gw_gateway_api::httproute::{
     HttpRouteRules, HttpRouteRulesFilters, HttpRouteRulesFiltersRequestRedirectPathType,
@@ -104,6 +110,11 @@ pub struct GatewayResult {
     /// Gateway API `Accepted` condition reason, including partial listener acceptance.
     pub accepted_reason: &'static str,
     pub programmed: bool,
+    /// `spec.tls.frontend` selects `AllowInsecureFallback`, by default or for
+    /// a port: the Gateway API's `InsecureFrontendValidationMode` condition,
+    /// which tells the configuration. The listeners it covers are refused all
+    /// the same (`refuse_client_validation`).
+    pub insecure_frontend_validation: bool,
     pub problems: Vec<Problem>,
     /// Per-listener status (one entry per declared listener, in spec order).
     pub listeners: Vec<ListenerStatus>,
@@ -326,6 +337,7 @@ fn build_listener(
     gw_ns: &str,
     gw_name: &str,
     l: &sozu_gw_gateway_api::gateway::GatewayListeners,
+    frontend_tls: Option<&GatewayTlsFrontend>,
     certificates: &mut Vec<ClaimedCert>,
     problems: &mut Vec<Problem>,
 ) -> ListenerInfo {
@@ -383,6 +395,25 @@ fn build_listener(
         return info;
     };
 
+    // Client-certificate validation is asked of the HTTPS listeners on a port,
+    // never of the others (an HTTP listener on a port a `perPort` entry names
+    // is untouched). A listener it covers is refused below, and loads none of
+    // its certificates, like the other refusals. Every refusal returns through
+    // `refused`, so a listener refused first for its port or its hostname
+    // still tells its CA references, which never read resolved.
+    let validation = match protocol {
+        ListenerProtocol::Https => {
+            frontend_tls.and_then(|frontend| client_validation(frontend, l.port))
+        }
+        _ => None,
+    };
+    let refused = |mut info: ListenerInfo, problems: &mut Vec<Problem>| {
+        if let Some(validation) = &validation {
+            refuse_client_validation(inputs, gw_ns, l, validation, &mut info, problems);
+        }
+        listener_kinds(info, l, protocol)
+    };
+
     // `listener.port` declares the externally advertised port — what clients
     // connect to on the LoadBalancer Service — NOT the pod-level bind (under
     // the chart defaults the Service maps 80 → 8080 / 443 → 8443, so
@@ -409,7 +440,7 @@ fn build_listener(
             protocol: l.protocol.clone(),
             exposed: cfg.advertised_ports(wanted),
         });
-        return listener_kinds(info, l, protocol);
+        return refused(info, problems);
     };
     info.bind = Some(BuildConfig::bind_addr(entry.bind));
 
@@ -429,7 +460,7 @@ fn build_listener(
                 owner: owner.to_string(),
                 claimed_by: gw_ns.to_string(),
             });
-            return listener_kinds(info, l, protocol);
+            return refused(info, problems);
         }
     }
 
@@ -453,9 +484,13 @@ fn build_listener(
                     reason,
                     listener: Some(l.name.clone()),
                 });
-                return listener_kinds(info, l, protocol);
+                return refused(info, problems);
             }
         }
+    }
+
+    if validation.is_some() {
+        return refused(info, problems);
     }
 
     if !selector_unevaluable {
@@ -595,18 +630,27 @@ pub(crate) fn build_gateway(
         }
         let (ns, name) = meta_nn(&gw.metadata.namespace, &gw.metadata.name);
         let mut problems = Vec::new();
-        // Gateway API v1.6.1 added these to the Gateway spec. Neither is
-        // honoured, and both are reported rather than dropped: `tls` carries
-        // client-certificate validation (a security control Sōzu 2.3 offers
-        // only per HTTPS listener; the first HTTPS exposure entry is shared by
-        // every Gateway and Ingress on the instance, a further Gateway-only
-        // entry is its own listener and could carry it, not wired yet). Such a
-        // Gateway is still served, with no client authentication: this is
-        // fail-open until it is wired or refused. `allowedListeners` decides
-        // which namespaces may contribute listeners — a permission, not a
-        // preference.
-        if gw.spec.tls.is_some() {
-            problems.push(Problem::GatewaySpecUnsupported { field: "spec.tls" });
+        // Gateway API v1.6.1 added `tls` and `allowedListeners` to the Gateway
+        // spec, and neither is enforced. `tls.frontend` asks HTTPS listeners
+        // for client-certificate validation, which is settled per listener
+        // (`refuse_client_validation`): a listener it covers is refused, in
+        // either mode, rather than served without the handshake it asks for.
+        // `tls.backend` names the client certificate the Gateway presents
+        // when it opens TLS to a backend, which only a BackendTLSPolicy asks
+        // of it and Sōzu never does: it changes nothing about what is served,
+        // so it is reported, and the Gateway stays accepted, as the API keeps
+        // it on an invalid one. `allowedListeners` decides which namespaces
+        // may contribute listeners — a permission, not a preference.
+        let frontend_tls = gw.spec.tls.as_ref().and_then(|tls| tls.frontend.as_ref());
+        if gw
+            .spec
+            .tls
+            .as_ref()
+            .is_some_and(|tls| tls.backend.is_some())
+        {
+            problems.push(Problem::GatewaySpecUnsupported {
+                field: "spec.tls.backend",
+            });
         }
         if gw.spec.allowed_listeners.is_some() {
             problems.push(Problem::GatewaySpecUnsupported {
@@ -628,6 +672,7 @@ pub(crate) fn build_gateway(
                     &ns,
                     &name,
                     l,
+                    frontend_tls,
                     &mut gateway_certificates,
                     &mut problems,
                 )
@@ -684,6 +729,7 @@ pub(crate) fn build_gateway(
             accepted,
             accepted_reason,
             programmed,
+            insecure_frontend_validation: frontend_tls.is_some_and(selects_insecure_fallback),
             problems,
             // Filled after route attachment, once attachedRoutes is known.
             listeners: Vec::new(),
@@ -1021,6 +1067,212 @@ fn load_listener_certs(
         "InvalidCertificateRef"
     };
     (loaded, reason)
+}
+
+/// One `spec.tls.frontend` validation block, from `default` or a `perPort`
+/// entry alike (kopium generates a type per position).
+struct ClientValidation<'a> {
+    refs: Vec<CaRef<'a>>,
+    insecure_fallback: bool,
+}
+
+/// One `caCertificateRefs` entry.
+struct CaRef<'a> {
+    group: &'a str,
+    kind: &'a str,
+    name: &'a str,
+    namespace: Option<&'a str>,
+}
+
+impl CaRef<'_> {
+    /// `group/kind namespace/name`, the core group spelled `core`.
+    fn describe(&self, gw_ns: &str) -> String {
+        let group = if self.group.is_empty() {
+            "core"
+        } else {
+            self.group
+        };
+        let ns = self.namespace.unwrap_or(gw_ns);
+        format!("{group}/{} {ns}/{}", self.kind, self.name)
+    }
+
+    /// Why this reference is invalid on its face, as the listener
+    /// `ResolvedRefs` reason the Gateway API names for it; `None` when it may
+    /// resolve. The Gateway API's core support is a ConfigMap (`ca.crt`);
+    /// anything else, a ClusterTrustBundle included, is a kind this build does
+    /// not read. Whether the ConfigMap exists is not known here: `None` is
+    /// never a resolved reference (`CACertificateRefNotResolved`).
+    fn fault(&self, inputs: &Inputs, gw_ns: &str) -> Option<&'static str> {
+        if !self.group.is_empty() || self.kind != "ConfigMap" {
+            return Some("InvalidCACertificateKind");
+        }
+        let ns = self.namespace.unwrap_or(gw_ns);
+        if ns != gw_ns
+            && !reference_granted(
+                inputs,
+                ns,
+                "",
+                "ConfigMap",
+                self.name,
+                gw_ns,
+                GW_GROUP,
+                "Gateway",
+            )
+        {
+            return Some("RefNotPermitted");
+        }
+        None
+    }
+}
+
+/// The client-certificate validation `spec.tls.frontend` asks of the HTTPS
+/// listeners on `port`: the `perPort` entry naming that port replaces
+/// `default` whole, so one whose own `validation` is unset asks for none.
+///
+/// A mode this build does not know reads as `AllowValidOnly`, the one that
+/// refuses: what a newer mode relaxes is unknown, what this one requires is not.
+fn client_validation(frontend: &GatewayTlsFrontend, port: i32) -> Option<ClientValidation<'_>> {
+    if let Some(entry) = frontend.per_port.iter().flatten().find(|p| p.port == port) {
+        let validation = entry.tls.validation.as_ref()?;
+        return Some(ClientValidation {
+            refs: validation
+                .ca_certificate_refs
+                .iter()
+                .map(|r| CaRef {
+                    group: &r.group,
+                    kind: &r.kind,
+                    name: &r.name,
+                    namespace: r.namespace.as_deref(),
+                })
+                .collect(),
+            insecure_fallback: matches!(
+                validation.mode,
+                Some(PerPortValidationMode::AllowInsecureFallback)
+            ),
+        });
+    }
+    let validation = frontend.default.validation.as_ref()?;
+    Some(ClientValidation {
+        refs: validation
+            .ca_certificate_refs
+            .iter()
+            .map(|r| CaRef {
+                group: &r.group,
+                kind: &r.kind,
+                name: &r.name,
+                namespace: r.namespace.as_deref(),
+            })
+            .collect(),
+        insecure_fallback: matches!(
+            validation.mode,
+            Some(DefaultValidationMode::AllowInsecureFallback)
+        ),
+    })
+}
+
+/// Does `spec.tls.frontend` select `AllowInsecureFallback` anywhere, by
+/// default or for a port? The Gateway API sets `InsecureFrontendValidationMode`
+/// on such a Gateway, whatever listeners it has.
+fn selects_insecure_fallback(frontend: &GatewayTlsFrontend) -> bool {
+    let default = frontend
+        .default
+        .validation
+        .as_ref()
+        .is_some_and(|v| matches!(v.mode, Some(DefaultValidationMode::AllowInsecureFallback)));
+    default
+        || frontend.per_port.iter().flatten().any(|p| {
+            p.tls.validation.as_ref().is_some_and(|v| {
+                matches!(v.mode, Some(PerPortValidationMode::AllowInsecureFallback))
+            })
+        })
+}
+
+/// Refuse an HTTPS listener `spec.tls.frontend` covers with client-certificate
+/// validation, in either mode, and say why.
+///
+/// Sōzu 2.3 validates client certificates per HTTPS listener — not per SNI
+/// name, nor per Gateway — and the HTTPS listeners Gateways attach to are
+/// static, outside the IR, the first one shared by every Gateway and Ingress
+/// of the instance. So this build enforces no validation, and serving the
+/// listener without it would approximate what its owner asked for:
+///  - `AllowValidOnly` would admit the clients its owner shut out;
+///  - `AllowInsecureFallback` asks for a client certificate and admits a
+///    client whatever it presents. Served without the request, that is not the
+///    handshake the mode describes, and Sōzu's `OPTIONAL` client
+///    authentication cannot stand in for it: it refuses a certificate it
+///    cannot verify, which this mode admits.
+///
+/// Both fail closed: `Accepted: False` / `UnsupportedValue`, its routes no
+/// longer attach to it and its certificates are not loaded; the Gateway's
+/// other listeners are served as before. The CA references fail
+/// `ResolvedRefs`, never `True`: one invalid on its face with the reason the
+/// Gateway API names (`InvalidCACertificateKind`, `RefNotPermitted`; when every
+/// one is, the listener is refused `NoValidCACertificate` instead, as the API
+/// requires), and a ConfigMap that may resolve with `CACertificateRefNotResolved`:
+/// ConfigMaps are not watched, so whether it exists and holds `ca.crt` is
+/// unknown, and it is never taken for a valid one.
+///
+/// A listener already refused for its port or its hostname goes through here
+/// too: its references are told all the same, and it keeps its own `Accepted`
+/// reason but for `NoValidCACertificate`, which the API requires whatever else
+/// refuses the listener.
+fn refuse_client_validation(
+    inputs: &Inputs,
+    gw_ns: &str,
+    l: &sozu_gw_gateway_api::gateway::GatewayListeners,
+    validation: &ClientValidation<'_>,
+    info: &mut ListenerInfo,
+    problems: &mut Vec<Problem>,
+) {
+    let mut invalid_reason = None;
+    let mut invalid = 0usize;
+    for r in &validation.refs {
+        let reference = r.describe(gw_ns);
+        match r.fault(inputs, gw_ns) {
+            Some(reason) => {
+                invalid += 1;
+                invalid_reason.get_or_insert(reason);
+                problems.push(Problem::CACertificateRefInvalid {
+                    listener: l.name.clone(),
+                    reference,
+                    reason,
+                });
+            }
+            None => problems.push(Problem::CACertificateRefNotResolved {
+                listener: l.name.clone(),
+                reference,
+            }),
+        }
+    }
+    // The Gateway API's own reasons first: the one this build adds only says
+    // a reference was not read.
+    if !validation.refs.is_empty() {
+        fail_ref(
+            &mut info.resolved_refs,
+            &mut info.resolved_refs_reason,
+            invalid_reason.unwrap_or("CACertificateRefNotResolved"),
+        );
+    }
+    problems.push(Problem::ClientCertificateValidationUnsupported {
+        listener: l.name.clone(),
+        port: l.port,
+        insecure_fallback: validation.insecure_fallback,
+    });
+    // The CRD requires one reference at least; none at all leaves nothing to
+    // validate against either. The Gateway API requires `NoValidCACertificate`
+    // whatever else refuses the listener; the reason this build adds yields to
+    // a refusal made before validation was looked at (its port, its hostname).
+    if invalid == validation.refs.len() {
+        problems.push(Problem::NoValidCACertificate {
+            listener: l.name.clone(),
+        });
+        info.accepted_reason = "NoValidCACertificate";
+    } else if info.accepted {
+        info.accepted_reason = "UnsupportedValue";
+    }
+    info.accepted = false;
+    info.programmed = false;
+    info.programmed_reason = "Invalid";
 }
 
 /// Resolve one HTTPRoute rule into frontends on the candidate listeners.
