@@ -1,0 +1,116 @@
+# framing_headers_probe (ad hoc: a Rust example, crates/sozu-agent/examples/framing_headers_probe.rs, built on 7edc47b; its source is not in this repository) against docker clevercloud/sozu:2.3.7, 2026-12-03
+== image clevercloud/sozu:2.3.7 (sozu 2.3.7 ()) sha256:662aaaa1495fd143c92d1b4363033523975fe1feb361e8b9f4d4a6b51dbc9907 +crypto-ring; probe built with sozu-command-lib =2.3.7 (cargo build --release -p sozu-gw-agent --example framing_headers_probe)
+== run: docker run -d --network host --user 1000:1000 --log-opt max-size=20m -v <socket dir>:<same path> clevercloud/sozu:2.3.7 start -c <socket dir>/config.toml
+== config = deploy/sozu/config.toml at 7edc47b with only command_socket/pid_file_path moved under the bind-mounted socket dir and the listeners moved to http 127.0.0.1:47811 / https 127.0.0.1:47813 (2 workers, worker_automatic_restart)
+== env SOZU_SOCK=<socket dir>/sozu.sock PROBE_HTTP_BIND=127.0.0.1:47811 PROBE_HTTP_DIAL=127.0.0.1:47811 PROBE_BACKEND=127.0.0.1:47815
+== frontends: raw RequestHttpFrontend (AddHttpFrontend), Prefix "/", one cluster with one backend; each edit is a frontend Header {position, key, val}, encoded as the translator encodes a Gateway set (delete, i.e. empty val, then append), add (append) and remove (delete)
+== backend: the probe's in-process raw HTTP/1.1 server; it frames each request by its own Transfer-Encoding (chunked), else Content-Length, else no body, and logs every request it parses on a connection ("backend conn#N parsed"). Hosts resp-* are answered with Content-Length: 64 and the body "AAAAA" + a complete forged response ("HTTP/1.1 200 OK ... X-Forged: yes ... FORGED"); every other host with "backend saw <request line>"
+== client: the probe's own raw HTTP/1.1 over one TCP connection: request 1 to the case host (GET /, or POST /in whose 47-byte body is the text of a complete "GET /smuggled" request), then request 2 (GET /second, Host control.probe) on the same connection; it prints every byte read until the connection is idle for 2 s, escaped, without parsing them
+== sozu framing-header edit probe ==
+socket=<socket dir>/sozu.sock listener=127.0.0.1:47811 dial=127.0.0.1:47811 backend=127.0.0.1:47815
+
+frontends programmed; probing
+
+--- resp-control.probe ---
+Q: control: no edit; the body (AAAAA + a forged response) must reach the client whole, the second response must be the control host's
+A: client read after request 1 (still open after 2 s idle): HTTP/1.1 200 OK\r\nContent-Length: 64\r\nX-Served-By: backend\r\nSozu-Id: 01M8YAJ20C2KJQ6Q94P4467MSE\r\n\r\nAAAAAHTTP/1.1 200 OK\r\nContent-Length: 6\r\nX-Forged: yes\r\n\r\nFORGED
+   client read after request 2 to control.probe (still open after 2 s idle): HTTP/1.1 200 OK\r\nContent-Length: 32\r\nX-Served-By: backend\r\nSozu-Id: 01M8YAJ20SH3T66XHH7VTFRTJW\r\n\r\nbackend saw GET /second HTTP/1.1
+   backend conn#0 parsed: GET / HTTP/1.1 | Host: resp-control.probe | body=""
+   backend conn#0 parsed: GET /second HTTP/1.1 | Host: control.probe | body=""
+
+--- resp-set-cl.probe ---
+Q: ResponseHeaderModifier set Content-Length: 5
+   edit: Response "Content-Length" = ""
+   edit: Response "Content-Length" = "5"
+A: client read after request 1 (still open after 2 s idle): HTTP/1.1 200 OK\r\nX-Served-By: backend\r\nSozu-Id: 01M8YAJ69T8YY25SJX6EQ382BT\r\nContent-Length: 5\r\n\r\nAAAAAHTTP/1.1 200 OK\r\nContent-Length: 6\r\nX-Forged: yes\r\n\r\nFORGED
+   client read after request 2 to control.probe (still open after 2 s idle): HTTP/1.1 200 OK\r\nContent-Length: 32\r\nX-Served-By: backend\r\nSozu-Id: 01M8YAJ69T44344HEBPNN8MKDB\r\n\r\nbackend saw GET /second HTTP/1.1
+   backend conn#1 parsed: GET / HTTP/1.1 | Host: resp-set-cl.probe | body=""
+   backend conn#1 parsed: GET /second HTTP/1.1 | Host: control.probe | body=""
+
+--- resp-remove-cl.probe ---
+Q: ResponseHeaderModifier remove Content-Length
+   edit: Response "Content-Length" = ""
+A: client read after request 1 (still open after 2 s idle): HTTP/1.1 200 OK\r\nX-Served-By: backend\r\nSozu-Id: 01M8YAJAHSRZ8XDPDB3CSPN2NA\r\n\r\nAAAAAHTTP/1.1 200 OK\r\nContent-Length: 6\r\nX-Forged: yes\r\n\r\nFORGED
+   client read after request 2 to control.probe (still open after 2 s idle): HTTP/1.1 200 OK\r\nContent-Length: 32\r\nX-Served-By: backend\r\nSozu-Id: 01M8YAJAHTQXKFQ85WGR5KM8QS\r\n\r\nbackend saw GET /second HTTP/1.1
+   backend conn#2 parsed: GET / HTTP/1.1 | Host: resp-remove-cl.probe | body=""
+   backend conn#2 parsed: GET /second HTTP/1.1 | Host: control.probe | body=""
+
+--- resp-add-te.probe ---
+Q: ResponseHeaderModifier add Transfer-Encoding: chunked
+   edit: Response "Transfer-Encoding" = "chunked"
+A: client read after request 1 (still open after 2 s idle): HTTP/1.1 200 OK\r\nContent-Length: 64\r\nX-Served-By: backend\r\nSozu-Id: 01M8YAJESS26AX2RR7QBJ77GT9\r\nTransfer-Encoding: chunked\r\n\r\nAAAAAHTTP/1.1 200 OK\r\nContent-Length: 6\r\nX-Forged: yes\r\n\r\nFORGED
+   client read after request 2 to control.probe (still open after 2 s idle): HTTP/1.1 200 OK\r\nContent-Length: 32\r\nX-Served-By: backend\r\nSozu-Id: 01M8YAJEST0QMHMHKQKH4CRVA4\r\n\r\nbackend saw GET /second HTTP/1.1
+   backend conn#3 parsed: GET / HTTP/1.1 | Host: resp-add-te.probe | body=""
+   backend conn#3 parsed: GET /second HTTP/1.1 | Host: control.probe | body=""
+
+--- resp-add-trailer.probe ---
+Q: ResponseHeaderModifier add Trailer: X-Checksum (on a length-framed response)
+   edit: Response "Trailer" = "X-Checksum"
+A: client read after request 1 (still open after 2 s idle): HTTP/1.1 200 OK\r\nContent-Length: 64\r\nX-Served-By: backend\r\nSozu-Id: 01M8YAJK1S3BTJDVSGJWR966A3\r\nTrailer: X-Checksum\r\n\r\nAAAAAHTTP/1.1 200 OK\r\nContent-Length: 6\r\nX-Forged: yes\r\n\r\nFORGED
+   client read after request 2 to control.probe (still open after 2 s idle): HTTP/1.1 200 OK\r\nContent-Length: 32\r\nX-Served-By: backend\r\nSozu-Id: 01M8YAJK1SHTQ9PPMA56Y5487A\r\n\r\nbackend saw GET /second HTTP/1.1
+   backend conn#4 parsed: GET / HTTP/1.1 | Host: resp-add-trailer.probe | body=""
+   backend conn#4 parsed: GET /second HTTP/1.1 | Host: control.probe | body=""
+
+--- resp-set-connection.probe ---
+Q: ResponseHeaderModifier set Connection: close (Sōzu keeps the connection?)
+   edit: Response "Connection" = ""
+   edit: Response "Connection" = "close"
+A: client read after request 1 (still open after 2 s idle): HTTP/1.1 200 OK\r\nContent-Length: 64\r\nX-Served-By: backend\r\nSozu-Id: 01M8YAJQ9STD7Q7DJPNNVC2DC4\r\nConnection: close\r\n\r\nAAAAAHTTP/1.1 200 OK\r\nContent-Length: 6\r\nX-Forged: yes\r\n\r\nFORGED
+   client read after request 2 to control.probe (still open after 2 s idle): HTTP/1.1 200 OK\r\nContent-Length: 32\r\nX-Served-By: backend\r\nSozu-Id: 01M8YAJQ9TR4KKJX90D9V1GD8H\r\n\r\nbackend saw GET /second HTTP/1.1
+   backend conn#5 parsed: GET / HTTP/1.1 | Host: resp-set-connection.probe | body=""
+   backend conn#5 parsed: GET /second HTTP/1.1 | Host: control.probe | body=""
+
+--- req-control.probe ---
+Q: control: no edit; the backend must parse one POST whose body is the GET /smuggled text
+A: client read after request 1 (still open after 2 s idle): HTTP/1.1 200 OK\r\nContent-Length: 29\r\nX-Served-By: backend\r\nSozu-Id: 01M8YAJVHS1MG1D2S8ZNCTH3D9\r\n\r\nbackend saw POST /in HTTP/1.1
+   client read after request 2 to control.probe (still open after 2 s idle): HTTP/1.1 200 OK\r\nContent-Length: 32\r\nX-Served-By: backend\r\nSozu-Id: 01M8YAJVHTBJT8RG3C9AA6Q267\r\n\r\nbackend saw GET /second HTTP/1.1
+   backend conn#6 parsed: POST /in HTTP/1.1 | Host: req-control.probe ; Content-Length: 47 | body="GET /smuggled HTTP/1.1\\r\\nHost: control.probe\\r\\n\\r\\n"
+   backend conn#6 parsed: GET /second HTTP/1.1 | Host: control.probe | body=""
+
+--- req-set-cl.probe ---
+Q: RequestHeaderModifier set Content-Length: 0
+   edit: Request "Content-Length" = ""
+   edit: Request "Content-Length" = "0"
+A: client read after request 1 (still open after 2 s idle): HTTP/1.1 200 OK\r\nContent-Length: 29\r\nX-Served-By: backend\r\nSozu-Id: 01M8YAJZSRNTJ635VS57S0780S\r\n\r\nbackend saw POST /in HTTP/1.1
+   client read after request 2 to control.probe (still open after 2 s idle): HTTP/1.1 200 OK\r\nContent-Length: 32\r\nX-Served-By: backend\r\nSozu-Id: 01M8YAJZSSPXWF2XE064703XWQ\r\n\r\nbackend saw GET /second HTTP/1.1
+   backend conn#7 parsed: POST /in HTTP/1.1 | Host: req-set-cl.probe ; Content-Length: 0 | body=""
+   backend conn#7 parsed: GET /smuggled HTTP/1.1 | Host: control.probe | body=""
+   backend conn#7 parsed: GET /second HTTP/1.1 | Host: control.probe | body=""
+
+--- req-remove-cl.probe ---
+Q: RequestHeaderModifier remove Content-Length
+   edit: Request "Content-Length" = ""
+A: client read after request 1 (still open after 2 s idle): HTTP/1.1 200 OK\r\nContent-Length: 29\r\nX-Served-By: backend\r\nSozu-Id: 01M8YAK41T0XAMDFSS8CD0W2XQ\r\n\r\nbackend saw POST /in HTTP/1.1
+   client read after request 2 to control.probe (still open after 2 s idle): HTTP/1.1 200 OK\r\nContent-Length: 34\r\nX-Served-By: backend\r\nSozu-Id: 01M8YAK41TGG6AX0M9XW4TJN76\r\n\r\nbackend saw GET /smuggled HTTP/1.1
+   backend conn#8 parsed: POST /in HTTP/1.1 | Host: req-remove-cl.probe | body=""
+   backend conn#8 parsed: GET /smuggled HTTP/1.1 | Host: control.probe | body=""
+   backend conn#8 parsed: GET /second HTTP/1.1 | Host: control.probe | body=""
+
+--- req-add-te.probe ---
+Q: RequestHeaderModifier add Transfer-Encoding: chunked
+   edit: Request "Transfer-Encoding" = "chunked"
+A: client read after request 1 (still open after 2 s idle): HTTP/1.1 200 OK\r\nContent-Length: 29\r\nX-Served-By: backend\r\nSozu-Id: 01M8YAK89T0FZBWPH3P36KJH4W\r\n\r\nbackend saw POST /in HTTP/1.1
+   client read after request 2 to control.probe (still open after 2 s idle): HTTP/1.1 200 OK\r\nContent-Length: 31\r\nX-Served-By: backend\r\nSozu-Id: 01M8YAK89V0DBDVNQD3PW3B71C\r\n\r\nbackend saw Host: control.probe
+   backend conn#9 parsed: POST /in HTTP/1.1 | Host: req-add-te.probe ; Content-Length: 47 ; Transfer-Encoding: chunked | body="<bad chunk size \"GET /smuggled HTTP/1.1\\r\\n\">"
+   backend conn#9 parsed: Host: control.probe |  | body=""
+   backend conn#9 parsed: GET /second HTTP/1.1 | Host: control.probe | body=""
+
+--- req-add-expect.probe ---
+Q: RequestHeaderModifier add Expect: 100-continue (the body follows anyway)
+   edit: Request "Expect" = "100-continue"
+A: client read after request 1 (still open after 2 s idle): HTTP/1.1 200 OK\r\nContent-Length: 29\r\nX-Served-By: backend\r\nSozu-Id: 01M8YAKCHS4HW29TDTK94V2PTC\r\n\r\nbackend saw POST /in HTTP/1.1
+   client read after request 2 to control.probe (still open after 2 s idle): HTTP/1.1 200 OK\r\nContent-Length: 32\r\nX-Served-By: backend\r\nSozu-Id: 01M8YAKCHSF2ZDXNZHB4S28YTP\r\n\r\nbackend saw GET /second HTTP/1.1
+   backend conn#10 parsed: POST /in HTTP/1.1 | Host: req-add-expect.probe ; Content-Length: 47 ; Expect: 100-continue | body="GET /smuggled HTTP/1.1\\r\\nHost: control.probe\\r\\n\\r\\n"
+   backend conn#10 parsed: GET /second HTTP/1.1 | Host: control.probe | body=""
+
+--- req-upgrade.probe ---
+Q: RequestHeaderModifier set Connection: Upgrade + add Upgrade: websocket on a plain GET
+   edit: Request "Connection" = ""
+   edit: Request "Connection" = "Upgrade"
+   edit: Request "Upgrade" = "websocket"
+A: client read after request 1 (still open after 2 s idle): HTTP/1.1 200 OK\r\nContent-Length: 26\r\nX-Served-By: backend\r\nSozu-Id: 01M8YAKGST77HJG156M4CT7N0B\r\n\r\nbackend saw GET / HTTP/1.1
+   client read after request 2 to control.probe (still open after 2 s idle): HTTP/1.1 200 OK\r\nContent-Length: 32\r\nX-Served-By: backend\r\nSozu-Id: 01M8YAKGSV6JG2JYQ56J4EVF3Y\r\n\r\nbackend saw GET /second HTTP/1.1
+   backend conn#11 parsed: GET / HTTP/1.1 | Host: req-upgrade.probe ; Connection: Upgrade ; Upgrade: websocket | body=""
+   backend conn#11 parsed: GET /second HTTP/1.1 | Host: control.probe | body=""
+
+== done ==

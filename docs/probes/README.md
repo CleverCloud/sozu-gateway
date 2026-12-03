@@ -43,11 +43,11 @@ stands for; the raw output follows it verbatim.
 
 So are the records marked *ad hoc* in the table below (`rewrite-host-go`, `regex-path`,
 `h2c-prior-knowledge`, `regex-path-live`, `deep-sni`, `redirect-response-headers`, `redirect-template`,
-`redirect-status-only`): Rust examples built on the repository at the commit their header names, whose source is not
-in this repository — the first three and `redirect-template` measured features this controller did not use yet,
-`regex-path-live` the change that put one to use, `deep-sni` a limit a change had to keep within,
-`redirect-response-headers` a filter combination the controller then stopped programming, and `redirect-status-only`
-a controller change that relies on what Sōzu already did. The
+`redirect-status-only`, `framing-headers`): Rust examples built on the repository at the commit their header names,
+whose source is not in this repository — the first three and `redirect-template` measured features this controller
+did not use yet, `regex-path-live` the change that put one to use, `deep-sni` a limit a change had to keep within,
+`redirect-response-headers` a filter combination the controller then stopped programming, `redirect-status-only` a
+controller change that relies on what Sōzu already did, and `framing-headers` what the builder now refuses. The
 `idna-hostnames` record drives Sōzu's own CLI; its header holds the method.
 
 | Probe | Question |
@@ -97,3 +97,4 @@ run.
 | A `RequestRedirect` beside a `ResponseHeaderModifier`, as the controller emitted it before refusing the combination: whether Sōzu's `301`/`302`/`308` answer carries the response edits a forwarded route gets, on both listeners and over HTTP/2, and whether a request edit of `Host` reaches a hostname-less redirect's `Location` (ad hoc) | 2.3.7 | [redirect-response-headers_sozu-2.3.7_2026-12-03.txt](redirect-response-headers_sozu-2.3.7_2026-12-03.txt) |
 | A frontend's own `redirect_template`, which the controller never sets: whether its fixed headers reach the `302` on both listeners and over HTTP/2, how a header value spelling a template variable is read, and what Sōzu does with a template it cannot compile (ad hoc) | 2.3.7 | [redirect-template_sozu-2.3.7_2026-12-03.txt](redirect-template_sozu-2.3.7_2026-12-03.txt) |
 | A `RequestRedirect` naming only its status (the HTTPRoute308Redirect manifest, 301, 302 and the refused 303) through the real builder, translator and agent: the `Location` Sōzu answers on HTTP and HTTPS, on a path-only prefix rule and on the root prefix, with a query, a sub-path, a port in `Host` and `POST`, and on listeners declared at 8080 and 8443 (ad hoc) | 2.3.7 | [redirect-status-only_sozu-2.3.7_2026-12-03.txt](redirect-status-only_sozu-2.3.7_2026-12-03.txt) |
+| What Sōzu does with a header edit of `Content-Length`, `Transfer-Encoding`, `Trailer`, `Connection`, `Upgrade` or `Expect`, on the request and on the response, seen from a strict backend and a raw client on one keep-alive connection (ad hoc) | 2.3.7 | [framing-headers_sozu-2.3.7_2026-12-03.txt](framing-headers_sozu-2.3.7_2026-12-03.txt) |
