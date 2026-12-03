@@ -2865,6 +2865,361 @@ fn a_redirect_combined_with_url_rewrite_is_refused() {
             if kind.contains("combined with RequestRedirect"))));
 }
 
+/// The port a redirect's `Location` names is the Gateway API's
+/// (`HTTPRequestRedirectFilter.port`): the rule's own, else the well-known
+/// port of its scheme, else the port of the listener the request came in on —
+/// written only when it is not the well-known port of the `Location`'s scheme.
+/// Sōzu strips the request's port and writes back `rewrite_port` alone, so the
+/// listener's port has to be settled per listener, from the port the Gateway
+/// declared (the exposure entry's advertised port), never from the bind. Only
+/// that case gains a `rewrite_port`: every other redirect keeps the frontend
+/// an earlier build programmed.
+mod redirect_port {
+    use super::*;
+    use sozu_command_lib::proto::command::request::RequestType;
+    use sozu_command_lib::proto::command::{RedirectScheme, RequestHttpFrontend};
+
+    fn entry(name: &str, port: u16, bind: u16, protocol: ExposedProtocol) -> ExposedPort {
+        ExposedPort {
+            name: name.to_string(),
+            port,
+            bind,
+            protocol,
+            transport: Some("TCP".to_string()),
+            owner: None,
+        }
+    }
+
+    /// The chart's 80/443, bound unprivileged, plus an HTTP and an HTTPS port
+    /// advertised at 8080 and 8443 and bound elsewhere — the shape the v1.7.0
+    /// conformance run exposed 8080 with. Every bind differs from every
+    /// advertised port, so a port taken from the bind cannot pass.
+    fn config() -> BuildConfig {
+        BuildConfig {
+            exposure: vec![
+                entry("http", 80, 8080, ExposedProtocol::Http),
+                entry("https", 443, 8443, ExposedProtocol::Https),
+                entry("http-8080", 8080, 18080, ExposedProtocol::Http),
+                entry("https-8443", 8443, 18443, ExposedProtocol::Https),
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn gateway(name: &str, protocol: &str, port: u16) -> Gateway {
+        let mut listener = json!({ "name": "l", "protocol": protocol, "port": port });
+        if protocol == "HTTPS" {
+            listener["hostname"] = json!("app.example.com");
+            listener["tls"] = json!({ "mode": "Terminate",
+                "certificateRefs": [{ "name": "app-tls" }] });
+        }
+        from_json(json!({
+            "metadata": { "name": name, "namespace": "demo" },
+            "spec": { "gatewayClassName": "sozu", "listeners": [listener] }
+        }))
+    }
+
+    /// A route on `gateway` with one redirect-only rule per `(path, filter)`.
+    fn route(gateway: &str, rules: &[(&str, serde_json::Value)]) -> HttpRoute {
+        let rules: Vec<_> = rules
+            .iter()
+            .map(|(path, redirect)| {
+                json!({
+                    "matches": [{ "path": { "type": "PathPrefix", "value": path } }],
+                    "filters": [{ "type": "RequestRedirect", "requestRedirect": redirect }]
+                })
+            })
+            .collect();
+        from_json(json!({
+            "metadata": { "name": format!("to-{gateway}"), "namespace": "demo" },
+            "spec": {
+                "parentRefs": [{ "name": gateway }],
+                "hostnames": ["app.example.com"],
+                "rules": rules
+            }
+        }))
+    }
+
+    /// The scheme and port Sōzu 2.3.7 writes into the `Location` of a redirect
+    /// frontend (`resolve_redirect_scheme` and `build_redirect_location` in
+    /// the upstream source; the port measured, PROTOCOL.md §13): the
+    /// frontend's scheme, else the request's — HTTPS on a TLS listener; the
+    /// port from `rewrite_port` alone, left out when it is the well-known
+    /// port of that scheme.
+    fn location(payload: &RequestHttpFrontend, tls: bool) -> (&'static str, Option<u32>) {
+        let scheme = match payload.redirect_scheme.map(RedirectScheme::try_from) {
+            Some(Ok(RedirectScheme::UseHttps)) => "https",
+            Some(Ok(RedirectScheme::UseHttp)) => "http",
+            _ if tls => "https",
+            _ => "http",
+        };
+        let port = match (payload.rewrite_port, scheme) {
+            (Some(80), "http") | (Some(443), "https") => None,
+            (port, _) => port,
+        };
+        (scheme, port)
+    }
+
+    /// Gateway, its listener's protocol and port, the rule's path and
+    /// `requestRedirect`, the scheme and port the `Location` names, then the
+    /// `rewrite_port` programmed for it.
+    type Case = (
+        &'static str,
+        &'static str,
+        u16,
+        &'static str,
+        serde_json::Value,
+        &'static str,
+        Option<u32>,
+        Option<u32>,
+    );
+
+    /// Gateway API v1.7.0 `HTTPRouteRedirectPortAndScheme`, case for case,
+    /// plus an HTTPS listener off 443 and a scheme naming the 8080 listener's
+    /// own, which the suite does not exercise. The `Location` must name the
+    /// listener's port when the rule names neither scheme nor port: the
+    /// suite's one failing case was the 8080 listener's, answered with no port
+    /// at all.
+    ///
+    /// The last column is what Sōzu is sent. It is the rule's own port, the
+    /// well-known port of its own `scheme` dropped, on every row but the two
+    /// that name neither on a listener off its scheme's well-known port: those
+    /// gain the listener's, and every other frontend is the one an earlier
+    /// build programmed, its `Location` already right — Sōzu leaves the
+    /// well-known port out of it.
+    #[test]
+    fn the_location_names_the_gateway_api_port_on_every_listener() {
+        // Every rule of the suite redirects to `example.org`.
+        let to = |extra: serde_json::Value| {
+            let mut redirect = json!({ "hostname": "example.org" });
+            for (k, v) in extra.as_object().expect("object").iter() {
+                redirect[k] = v.clone();
+            }
+            redirect
+        };
+        #[rustfmt::skip]
+        let cases: &[Case] = &[
+            ("gw-80", "HTTP", 80, "/scheme-nil-and-port-nil", to(json!({})), "http", None, None),
+            ("gw-80", "HTTP", 80, "/scheme-nil-and-port-80", to(json!({ "port": 80 })), "http", None, Some(80)),
+            ("gw-80", "HTTP", 80, "/scheme-nil-and-port-8080", to(json!({ "port": 8080 })), "http", Some(8080), Some(8080)),
+            ("gw-80", "HTTP", 80, "/scheme-https-and-port-nil", to(json!({ "scheme": "https" })), "https", None, None),
+            ("gw-80", "HTTP", 80, "/scheme-https-and-port-443", to(json!({ "scheme": "https", "port": 443 })), "https", None, None),
+            ("gw-80", "HTTP", 80, "/scheme-https-and-port-8443", to(json!({ "scheme": "https", "port": 8443 })), "https", Some(8443), Some(8443)),
+            ("gw-8080", "HTTP", 8080, "/scheme-nil-and-port-nil", to(json!({})), "http", Some(8080), Some(8080)),
+            ("gw-8080", "HTTP", 8080, "/scheme-nil-and-port-80", to(json!({ "port": 80 })), "http", None, Some(80)),
+            ("gw-8080", "HTTP", 8080, "/scheme-https-and-port-nil", to(json!({ "scheme": "https" })), "https", None, None),
+            // The listener's own scheme, named: its well-known port, not the
+            // listener's, which only a scheme-less redirect keeps.
+            ("gw-8080", "HTTP", 8080, "/scheme-http-and-port-nil", to(json!({ "scheme": "http" })), "http", None, None),
+            ("gw-443", "HTTPS", 443, "/scheme-nil-and-port-nil", to(json!({})), "https", None, None),
+            ("gw-443", "HTTPS", 443, "/scheme-nil-and-port-443", to(json!({ "port": 443 })), "https", None, Some(443)),
+            ("gw-443", "HTTPS", 443, "/scheme-nil-and-port-8443", to(json!({ "port": 8443 })), "https", Some(8443), Some(8443)),
+            ("gw-443", "HTTPS", 443, "/scheme-http-and-port-nil", to(json!({ "scheme": "http" })), "http", None, None),
+            ("gw-443", "HTTPS", 443, "/scheme-http-and-port-80", to(json!({ "scheme": "http", "port": 80 })), "http", None, None),
+            ("gw-443", "HTTPS", 443, "/scheme-http-and-port-8080", to(json!({ "scheme": "http", "port": 8080 })), "http", Some(8080), Some(8080)),
+            ("gw-8443", "HTTPS", 8443, "/scheme-nil-and-port-nil", to(json!({})), "https", Some(8443), Some(8443)),
+            ("gw-8443", "HTTPS", 8443, "/scheme-nil-and-port-80", to(json!({ "port": 80 })), "https", Some(80), Some(80)),
+            ("gw-8443", "HTTPS", 8443, "/scheme-nil-and-port-443", to(json!({ "port": 443 })), "https", None, Some(443)),
+            ("gw-8443", "HTTPS", 8443, "/scheme-http-and-port-nil", to(json!({ "scheme": "http" })), "http", None, None),
+            ("gw-8443", "HTTPS", 8443, "/scheme-https-and-port-nil", to(json!({ "scheme": "https" })), "https", None, None),
+        ];
+
+        let mut gateways = BTreeMap::new();
+        let mut rules: BTreeMap<&str, Vec<(&str, serde_json::Value)>> = BTreeMap::new();
+        for (gw, protocol, port, path, filter, ..) in cases {
+            gateways.insert(*gw, gateway(gw, protocol, *port));
+            rules.entry(*gw).or_default().push((*path, filter.clone()));
+        }
+        let inputs = Inputs {
+            gateway_classes: arcs(vec![gateway_class("sozu.io/gateway-controller")]),
+            gateways: arcs(gateways.into_values().collect()),
+            http_routes: arcs(rules.iter().map(|(gw, rules)| route(gw, rules)).collect()),
+            secrets: arcs(vec![tls_secret()]),
+            ..Default::default()
+        };
+        let cfg = config();
+        let out = build(&cfg, &inputs);
+        for r in &out.routes {
+            assert!(r.parents[0].accepted, "{}: {:?}", r.name, r.parents[0]);
+            assert!(
+                r.parents[0].problems.is_empty(),
+                "{}: {:?}",
+                r.name,
+                r.parents[0]
+            );
+        }
+        assert_eq!(out.ir.frontends.len(), cases.len());
+
+        let requests =
+            sozu_gw_translator::reconcile(&ir::Ir::default(), &out.ir).expect("translates");
+        let payloads: BTreeMap<String, (bool, &RequestHttpFrontend)> = requests
+            .iter()
+            .filter_map(|r| match &r.request_type {
+                Some(RequestType::AddHttpFrontend(p)) => Some((p.to_string(), (false, p))),
+                Some(RequestType::AddHttpsFrontend(p)) => Some((p.to_string(), (true, p))),
+                _ => None,
+            })
+            .collect();
+        for (_, protocol, port, path, filter, scheme, want, programmed) in cases {
+            let bind = cfg
+                .exposure
+                .iter()
+                .find(|e| {
+                    e.port == *port
+                        && (protocol == &"HTTPS") == (e.protocol == ExposedProtocol::Https)
+                })
+                .expect("exposed")
+                .bind;
+            let f = out
+                .ir
+                .frontends
+                .iter()
+                .find(|f| {
+                    f.listener.port() == bind && f.path == ir::PathMatch::Prefix(path.to_string())
+                })
+                .unwrap_or_else(|| panic!("{protocol} {port} {path}: no frontend"));
+            let (tls, payload) = payloads[&f.sozu_route_key().key];
+            assert_eq!(tls, f.tls);
+            assert_eq!(
+                location(payload, tls),
+                (*scheme, *want),
+                "{protocol} listener on {port}, {path} ({filter})"
+            );
+            assert_eq!(
+                payload.rewrite_port, *programmed,
+                "{protocol} {port} {path}"
+            );
+        }
+    }
+
+    /// An upgrade re-sends only the redirects whose `Location` was wrong.
+    /// Sōzu serves a request two method-less regex rules of one hostname both
+    /// match from the one it added last (#80), so a frontend removed and added
+    /// again can take requests a more specific rule served until then. Here a
+    /// prefix redirect naming its listener's port overlaps an `Exact` redirect
+    /// beneath it, on the 80 listener and on the 8080 one: neither may move,
+    /// and only the scheme- and port-less redirect on 8080 is sent again.
+    #[test]
+    fn an_upgrade_resends_only_the_redirects_whose_location_was_wrong() {
+        let gw: Gateway = from_json(json!({
+            "metadata": { "name": "gw", "namespace": "demo" },
+            "spec": { "gatewayClassName": "sozu", "listeners": [
+                { "name": "http", "protocol": "HTTP", "port": 80 },
+                { "name": "http-8080", "protocol": "HTTP", "port": 8080 }
+            ]}
+        }));
+        let rule = |kind: &str, path: &str, redirect: serde_json::Value| {
+            json!({
+                "matches": [{ "path": { "type": kind, "value": path } }],
+                "filters": [{ "type": "RequestRedirect", "requestRedirect": redirect }]
+            })
+        };
+        let route: HttpRoute = from_json(json!({
+            "metadata": { "name": "moves", "namespace": "demo" },
+            "spec": {
+                "parentRefs": [{ "name": "gw" }],
+                "hostnames": ["app.example.com"],
+                "rules": [
+                    rule("PathPrefix", "/foo", json!({ "hostname": "a.example", "port": 80 })),
+                    rule("Exact", "/foo/bar", json!({ "hostname": "b.example", "scheme": "http" })),
+                    rule("PathPrefix", "/moved", json!({ "hostname": "c.example" })),
+                ]
+            }
+        }));
+        let inputs = Inputs {
+            gateway_classes: arcs(vec![gateway_class("sozu.io/gateway-controller")]),
+            gateways: arcs(vec![gw]),
+            http_routes: arcs(vec![route]),
+            ..Default::default()
+        };
+        let out = build(&config(), &inputs);
+        assert!(out.routes[0].parents[0].accepted);
+        assert_eq!(out.ir.frontends.len(), 6);
+
+        // What an earlier build programmed on both listeners: each rule's
+        // redirect as written.
+        let earlier = |path: &ir::PathMatch| match path {
+            ir::PathMatch::Prefix(p) if p == "/foo" => (None, "a.example", Some(80)),
+            ir::PathMatch::Exact(p) if p == "/foo/bar" => {
+                (Some(ir::Scheme::Http), "b.example", None)
+            }
+            ir::PathMatch::Prefix(p) if p == "/moved" => (None, "c.example", None),
+            other => panic!("unexpected path {other:?}"),
+        };
+        let mut shadow = out.ir.clone();
+        for (f, before) in out.ir.frontends.iter().zip(&mut shadow.frontends) {
+            let redirect = f.filters.redirect.as_ref().expect("a redirect");
+            let (scheme, hostname, port) = earlier(&f.path);
+            assert_eq!(redirect.scheme, scheme);
+            assert_eq!(redirect.hostname.as_deref(), Some(hostname));
+            let moved = f.listener.port() == 18080 && hostname == "c.example";
+            assert_eq!(
+                redirect.port,
+                if moved { Some(8080) } else { port },
+                "{:?} on {}",
+                f.path,
+                f.listener
+            );
+            before.filters.redirect.as_mut().expect("a redirect").port = port;
+        }
+
+        let reqs = sozu_gw_translator::reconcile(&shadow, &out.ir).expect("reconcile");
+        let [removed, added] = reqs.as_slice() else {
+            panic!("one frontend sent again, got {reqs:?}");
+        };
+        let (
+            Some(RequestType::RemoveHttpFrontend(removed)),
+            Some(RequestType::AddHttpFrontend(added)),
+        ) = (&removed.request_type, &added.request_type)
+        else {
+            panic!("removed, then added: {reqs:?}");
+        };
+        for (payload, port) in [(removed, None), (added, Some(8080))] {
+            assert_eq!(payload.rewrite_host.as_deref(), Some("c.example"));
+            assert_eq!(payload.rewrite_port, port);
+            assert_eq!(payload.address.port, 18080);
+        }
+    }
+
+    /// One rule attached to two listeners of one Gateway is two frontends, and
+    /// each names its own listener's port. The rule's filters used to be one
+    /// value copied onto every listener, which is how the 8080 listener's
+    /// `Location` lost its port.
+    #[test]
+    fn one_rule_on_two_listeners_names_each_listener_port() {
+        let gw: Gateway = from_json(json!({
+            "metadata": { "name": "gw", "namespace": "demo" },
+            "spec": { "gatewayClassName": "sozu", "listeners": [
+                { "name": "http", "protocol": "HTTP", "port": 80 },
+                { "name": "http-8080", "protocol": "HTTP", "port": 8080 }
+            ]}
+        }));
+        let inputs = Inputs {
+            gateway_classes: arcs(vec![gateway_class("sozu.io/gateway-controller")]),
+            gateways: arcs(vec![gw]),
+            http_routes: arcs(vec![route(
+                "gw",
+                &[("/moved", json!({ "hostname": "example.org" }))],
+            )]),
+            ..Default::default()
+        };
+        let out = build(&config(), &inputs);
+        assert!(out.routes[0].parents[0].accepted);
+        let mut ports: Vec<_> = out
+            .ir
+            .frontends
+            .iter()
+            .map(|f| {
+                let redirect = f.filters.redirect.as_ref().expect("a redirect");
+                assert_eq!(redirect.hostname.as_deref(), Some("example.org"));
+                (f.listener.port(), redirect.port)
+            })
+            .collect();
+        ports.sort();
+        assert_eq!(ports, [(8080, None), (18080, Some(8080))]);
+    }
+}
+
 /// HTTPRoute `URLRewrite`: the `hostname` is wired onto Sōzu's `rewrite_host`
 /// (one `Host` line since Sōzu 2.3.4, measured), a `ReplaceFullPath` path onto
 /// `rewrite_path` wherever Sōzu keeps the request's query after it — every

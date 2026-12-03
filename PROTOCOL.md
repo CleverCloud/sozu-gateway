@@ -505,7 +505,7 @@ Reproduce: `bash .scratch/run-probe.sh` (will be promoted into the `justfile`).
 
 ---
 
-## 13. Rewrite & redirect templates — measured on 2.2.0; re-measured unchanged on 2.2.1 and 2.3.2 (2026-10-19) and on 2.3.6 but for `Host` (2026-11-23)
+## 13. Rewrite & redirect templates — measured on 2.2.0; re-measured unchanged on 2.2.1 and 2.3.2 (2026-10-19), on 2.3.6 but for `Host` (2026-11-23) and on 2.3.7 (2026-12-03)
 
 `RequestHttpFrontend` carries `rewrite_host`, `rewrite_path` and `rewrite_port`. The proto
 documents them under `PERMANENT` only, and describes `rewrite_host` as rewriting "both the
@@ -514,7 +514,10 @@ anything could be mapped onto them; `crates/sozu-agent/examples/rewrite_redirect
 reproduces every row below against a live Sōzu. The 2026-10-19 runs gave the same answers on
 `clevercloud/sozu:2.2.1` and `:2.3.2` except where a row says otherwise, and their echo backend
 records every `Host` line, where 2.2.0's recorded only the last. The 2026-11-23 run on `:2.3.6`
-gave the same answers on 30 of its 32 cases; the two that changed are both about `Host`.
+gave the same answers on 30 of its 32 cases; the two that changed are both about `Host`. The
+2026-12-03 run on `:2.3.7` gave the 2.3.6 answers on all 32 and adds the redirect port rows,
+each request sent with `Host: <name>:8080` to a listener bound elsewhere, as a client that
+dialled a port other than its scheme's own writes it.
 
 Setup: one cluster with one backend (an in-process echo that reports the request line and the
 `Host` it received), one frontend per row, request `GET /original` unless stated.
@@ -532,6 +535,11 @@ Setup: one cluster with one backend (an in-process echo that reports the request
 | `redirect=FOUND`, same rewrites | `302`, `Location: https://new/new` |
 | `redirect=PERMANENT_REDIRECT`, same rewrites | `308`, `Location: https://new/new` |
 | `redirect=FOUND`, same rewrites + `rewrite_port=8443` | `302`, `Location: https://new:8443/new` |
+| `redirect=FOUND`, `rewrite_host="example.org"`, no `rewrite_port`, request on `:8080` | `302`, `Location: http://example.org/original` — **the client's port is dropped** (2026-12-03) |
+| `redirect=FOUND`, no rewrite at all, request on `:8080` | `302`, `Location: http://<host>/original` — the request's own host, its port dropped (2026-12-03) |
+| `redirect=FOUND`, `rewrite_port=8080`, with or without `rewrite_host="example.org"`, request on `:8080` | `302`, `Location: http://example.org:8080/original`, or `http://<host>:8080/original` (2026-12-03) |
+| `redirect=FOUND`, `rewrite_host="example.org"`, `rewrite_port=80` (`USE_SAME`, `http`) or `scheme=USE_HTTPS` + `rewrite_port=443`, request on `:8080` | no port: `http://example.org/original`, `https://example.org/original` (2026-12-03) |
+| `redirect=FOUND`, `rewrite_host="example.org"`, `scheme=USE_HTTPS` + `rewrite_port=80` or `scheme=USE_HTTP` + `rewrite_port=443`, request on `:8080` | the port written: `https://example.org:80/original`, `http://example.org:443/original` (2026-12-03) |
 | `redirect=FOUND`, `scheme=USE_HTTPS`, no rewrites | `302`, `Location: https://<request host><request path>` |
 | `redirect=FOUND`, `rewrite_path="/new"` on the `Exact` regex, request `GET /original?q=1&x=2` | `302`, `Location: http://<host>/new` — **the query is dropped** (2026-10-19) |
 | path rule `Regex "^/foo(/\|\?\|$)"` (the pre-full-span prefix shape), `rewrite_path="/pfx[$PATH[1]]"`, request `/foo/bar/baz` | 2.2.0 and 2.2.1: `200`, backend sees `GET /pfx[/]`. 2.3.x: `404` — anchored, the pattern no longer spans the target |
@@ -542,7 +550,8 @@ Setup: one cluster with one backend (an in-process echo that reports the request
 Raw runs: [2.2.0](docs/probes/rewrite-redirect_sozu-2.2.0_2026-08-04.txt),
 [2.2.1](docs/probes/rewrite-redirect_sozu-2.2.1_2026-10-19.txt),
 [2.3.2](docs/probes/rewrite-redirect_sozu-2.3.2_2026-10-19.txt),
-[2.3.6](docs/probes/rewrite-redirect_sozu-2.3.6_2026-11-23.txt); the Go backend's answers:
+[2.3.6](docs/probes/rewrite-redirect_sozu-2.3.6_2026-11-23.txt),
+[2.3.7](docs/probes/rewrite-redirect_sozu-2.3.7_2026-12-03.txt); the Go backend's answers:
 [2.3.2](docs/probes/rewrite-host-go_sozu-2.3.2_2026-11-23.txt),
 [2.3.6](docs/probes/rewrite-host-go_sozu-2.3.6_2026-11-23.txt).
 
@@ -600,6 +609,19 @@ What that settles:
    host><request path><request query>`, so only the authority moves; with `rewrite_path` set the
    query is gone on a `Prefix` or `Regex` rule, as on the forwarding path (2026-10-19 — 2.2.0
    measured only the first case).
+7. **A redirect `Location` names `rewrite_port` and no other port.** Sōzu drops the port from
+   the request's authority and writes back `rewrite_port` alone, leaving it out when it is the
+   well-known port of the `Location`'s own scheme, not the listener's — 80 for `http`, 443 for
+   `https`, so a `USE_HTTPS` redirect from an HTTP listener leaves out 443 and writes 80
+   (measured on 2.3.7; `build_redirect_location` in the upstream source, where a cluster's
+   `https_redirect_port`, which the translator never sends, would stand in for an unset
+   `rewrite_port`). The Gateway API keeps the listener's port when a `RequestRedirect` names
+   neither `scheme` nor `port`, so the builder spells that port out per listener, from the port
+   the Gateway declares — the bind is never what the client dialled — unless it is the
+   well-known port of the listener's scheme, which the `Location` leaves out anyway. Any other
+   redirect goes out as its rule wrote it, a `port` equal to the well-known port of the rule's
+   own `scheme` dropped; a scheme-less `port: 80` on an HTTP listener is sent, and Sōzu leaves
+   it out of the `Location`.
 
 ### Header `set` appends instead of replacing — measured
 

@@ -296,7 +296,8 @@ fn apply_filters(payload: &mut RequestHttpFrontend, filters: &ir::FrontendFilter
         }
         // Sōzu builds the `Location` from the same `rewrite_*` fields it uses to
         // rewrite a forwarded request — which of the two it means is decided by
-        // `redirect`, not by the fields. An unset one keeps the request's value.
+        // `redirect`, not by the fields. An unset host or path keeps the
+        // request's value; an unset port is stripped (see `ir::Redirect::port`).
         payload.rewrite_host = redirect.hostname.clone();
         payload.rewrite_path = redirect.path.clone();
         payload.rewrite_port = redirect.port.map(u32::from);

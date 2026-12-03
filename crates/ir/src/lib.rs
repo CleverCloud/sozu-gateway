@@ -467,9 +467,11 @@ pub enum HeaderTarget {
 ///
 /// Every field is a *target* — what to replace in the request's own URL. A
 /// `None` keeps the request's value, which is Sōzu's `USE_SAME` for the scheme
-/// and its behaviour for an unset `rewrite_*`. At least one has to be `Some`,
-/// or the `Location` echoes the request and the client loops; the builder
-/// refuses that shape rather than programming it.
+/// and its behaviour for an unset `rewrite_host`/`rewrite_path`; the port is
+/// the exception (see [`Redirect::port`]). The builder refuses a rule naming
+/// no target, whose `Location` would echo the request and loop the client. A
+/// target may still equal the request's own value — `port: 80` on an HTTP
+/// listener at 80 — and that `Location` echoes the request, as the rule asked.
 ///
 /// The fields are additive, so an older controller reading a shadow that
 /// carries them ignores what it does not know — unlike a new enum *variant*,
@@ -486,7 +488,13 @@ pub struct Redirect {
     /// frontend and drops it on any other.
     #[serde(default)]
     pub path: Option<String>,
-    /// An explicit port in the `Location`. Sōzu's `rewrite_port`.
+    /// An explicit port in the `Location`. Sōzu's `rewrite_port`, left out of
+    /// the `Location` when it is the well-known port of its scheme. Unlike the
+    /// other targets, `None` does not keep the request's value: Sōzu strips
+    /// the port from the request's authority, so the `Location` names the
+    /// scheme's well-known port. The builder therefore sets the listener's
+    /// port on a redirect naming neither scheme nor port, on a listener off
+    /// its scheme's well-known port.
     #[serde(default)]
     pub port: Option<u16>,
 }
