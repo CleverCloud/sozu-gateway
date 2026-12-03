@@ -18,8 +18,8 @@ GWVER=v1.7.0
 out=$PWD
 crds=$(mktemp -d)
 base="https://raw.githubusercontent.com/kubernetes-sigs/gateway-api/$GWVER/config/crd/standard"
-for f in gatewayclasses gateways httproutes referencegrants tcproutes udproutes listenersets \
-         backendtlspolicies; do
+for f in gatewayclasses gateways httproutes grpcroutes referencegrants tcproutes udproutes \
+         listenersets backendtlspolicies; do
   curl -sSfL "$base/gateway.networking.k8s.io_${f}.yaml" -o "$crds/${f}.yaml"
 done
 
@@ -29,6 +29,9 @@ cargo install kopium --version 0.24.0 --locked
   kopium -f gatewayclasses.yaml  > "$out/src/gatewayclass.rs"
   kopium -f gateways.yaml        > "$out/src/gateway.rs"
   kopium -f httproutes.yaml      > "$out/src/httproute.rs"
+  # `v1` alone, served and stored since Gateway API v1.1: a cluster on v1.0
+  # serves only `v1alpha2`, the probe takes a 404 there and GRPCRoute stays off.
+  kopium -f grpcroutes.yaml      > "$out/src/grpcroute.rs"
   kopium -f tcproutes.yaml       > "$out/src/tcproute.rs"
   kopium -f udproutes.yaml       > "$out/src/udproute.rs"
   kopium -f listenersets.yaml    > "$out/src/listenerset.rs"

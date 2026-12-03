@@ -374,9 +374,13 @@ sozu:
   # Serve cleartext HTTP/2 to a client that opens with the HTTP/2 connection
   # preface ("prior knowledge"), on every HTTP entry of `exposure`; HTTPS
   # entries are not touched (they negotiate HTTP/2 with ALPN already). This is
-  # how a gRPC client without TLS speaks: route it with an Ingress or an
-  # HTTPRoute to a Service port declaring `appProtocol: kubernetes.io/h2c`, so
-  # Sōzu speaks HTTP/2 to the pods too. GRPCRoute itself is not implemented.
+  # how a gRPC client without TLS speaks: route it with a GRPCRoute, or with an
+  # Ingress or an HTTPRoute to a Service port declaring
+  # `appProtocol: kubernetes.io/h2c`, so Sōzu speaks HTTP/2 to the pods too (a
+  # GRPCRoute always does). The controller is told, from this same value: an
+  # HTTP Gateway listener admits GRPCRoutes only when it is on. Off, a
+  # GRPCRoute is served on HTTPS listeners only, and an HTTP listener whose
+  # `allowedRoutes.kinds` names GRPCRoute is refused and carries no route.
   #
   # Off by default, because it changes what the HTTP port answers. Measured on
   # Sōzu 2.3.6 (docs/probes/h2c-prior-knowledge_sozu-2.3.6_2026-11-23.txt):

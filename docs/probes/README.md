@@ -43,11 +43,12 @@ stands for; the raw output follows it verbatim.
 
 So are the records marked *ad hoc* in the table below (`rewrite-host-go`, `regex-path`,
 `h2c-prior-knowledge`, `regex-path-live`, `deep-sni`, `redirect-response-headers`, `redirect-template`,
-`redirect-status-only`, `framing-headers`): Rust examples built on the repository at the commit their header names,
-whose source is not in this repository — the first three and `redirect-template` measured features this controller
-did not use yet, `regex-path-live` the change that put one to use, `deep-sni` a limit a change had to keep within,
-`redirect-response-headers` a filter combination the controller then stopped programming, `redirect-status-only` a
-controller change that relies on what Sōzu already did, and `framing-headers` what the builder now refuses. The
+`redirect-status-only`, `framing-headers`, `grpcroute`, `grpcroute-order`): Rust examples built on the repository at
+the commit their header names, whose source is not in this repository — the first three and `redirect-template`
+measured features this controller did not use yet, `regex-path-live`, `grpcroute` and `grpcroute-order` the change
+that put one to use, `deep-sni` a limit a change had to keep within, `redirect-response-headers` a filter
+combination the controller then stopped programming, `redirect-status-only` a controller change that relies on what
+Sōzu already did, and `framing-headers` what the builder now refuses. The
 `idna-hostnames` record drives Sōzu's own CLI, and the `host-underscore` record that CLI, curl and small raw
 HTTP/1.1 and HTTP/2 Python clients; each header holds the method.
 
@@ -103,3 +104,5 @@ run.
 | What Sōzu does with a header edit of `Content-Length`, `Transfer-Encoding`, `Trailer`, `Connection`, `Upgrade` or `Expect`, on the request and on the response, seen from a strict backend and a raw client on one keep-alive connection (ad hoc) | 2.3.7 | [framing-headers_sozu-2.3.7_2026-12-03.txt](framing-headers_sozu-2.3.7_2026-12-03.txt) |
 | `l4_weights_probe` (local docker, deploy config, 2 workers) | 2.3.7 | [l4-weights_sozu-2.3.7_2026-12-03.txt](l4-weights_sozu-2.3.7_2026-12-03.txt) |
 | A `Host` or `:authority` holding `_` on the stock image, built without `tolerant-http1-parser`: HTTP/1.1, cleartext HTTP/2 by prior knowledge and HTTPS (with and without a certificate naming the SNI), against a catch-all, a named host and a `*.` host; a byte above `0x7F` in an HTTP/1.1 target and in an HTTP/2 `:path` as controls (Sōzu's own CLI, curl, raw Python clients) | 2.3.7 | [host-underscore_sozu-2.3.7_2026-12-03.txt](host-underscore_sozu-2.3.7_2026-12-03.txt) |
+| GRPCRoute through the real builder, translator and agent, as the change that added it first compiled it, before review (its header says what changed since), with grpc-go over cleartext HTTP/2 by prior knowledge and TLS: method matches, a header match on a `RegularExpression` method match (since refused), a header edit, the `.h2c` cluster (ad hoc) | 2.3.7 | [grpcroute_sozu-2.3.7_2026-12-03.txt](grpcroute_sozu-2.3.7_2026-12-03.txt) |
+| An Exact GRPCRoute method named `POST` against a service-wide match, in both insertion orders and after a worker re-fork, and without the method; a refused rule's cluster without backends read by grpc-go (ad hoc) | 2.3.7 | [grpcroute-order_sozu-2.3.7_2026-12-03.txt](grpcroute-order_sozu-2.3.7_2026-12-03.txt) |

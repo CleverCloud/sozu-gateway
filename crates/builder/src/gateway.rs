@@ -20,6 +20,10 @@
 //!    URLRewrite `hostname` (Sōzu's `rewrite_host`, faithful since 2.3.4) and
 //!    `path` of type `ReplaceFullPath` (`rewrite_path`), on the rule or on its
 //!    single backendRef, whose filters run after the rule's;
+//!  - `GRPCRoute` on the same listeners and into the same frontends: a method
+//!    match becomes a path rule on `/service/method`, headers and header
+//!    filters go through the HTTPRoute code, and the backend is spoken to in
+//!    HTTP/2 (see [`grpc`]);
 //!  - cross-namespace `backendRefs`/`certificateRefs` honour `ReferenceGrant`.
 //!
 //! Every path match but the root `/` is matched against the request path
@@ -70,11 +74,11 @@ use sozu_gw_gateway_api::gateway::{
     GatewayTlsFrontendPerPortTlsValidationMode as PerPortValidationMode,
 };
 use sozu_gw_gateway_api::httproute::{
-    HttpRouteRules, HttpRouteRulesBackendRefsFilters, HttpRouteRulesFilters,
-    HttpRouteRulesFiltersRequestRedirectPathType, HttpRouteRulesFiltersRequestRedirectScheme,
-    HttpRouteRulesFiltersType, HttpRouteRulesFiltersUrlRewritePathType, HttpRouteRulesMatches,
-    HttpRouteRulesMatchesHeaders, HttpRouteRulesMatchesHeadersType, HttpRouteRulesMatchesMethod,
-    HttpRouteRulesMatchesPath, HttpRouteRulesMatchesPathType, HttpRouteRulesMatchesQueryParams,
+    HttpRouteRules, HttpRouteRulesFilters, HttpRouteRulesFiltersRequestRedirectPathType,
+    HttpRouteRulesFiltersRequestRedirectScheme, HttpRouteRulesFiltersType,
+    HttpRouteRulesFiltersUrlRewritePathType, HttpRouteRulesMatches, HttpRouteRulesMatchesHeaders,
+    HttpRouteRulesMatchesHeadersType, HttpRouteRulesMatchesMethod, HttpRouteRulesMatchesPath,
+    HttpRouteRulesMatchesPathType, HttpRouteRulesMatchesQueryParams,
     HttpRouteRulesMatchesQueryParamsType, HttpRouteRulesRetry,
 };
 use sozu_gw_gateway_api::{Gateway, TcpRoute, UdpRoute};
@@ -82,11 +86,13 @@ use sozu_gw_ir as ir;
 
 use crate::selector::NamespaceSelector;
 use crate::{
-    add_service_route, admit_path, extract_cert, l4_protocol_name, meta_nn, BuildConfig,
-    CertificateSource, ClaimedCert, ExposedProtocol, FrontendSource, HttpBackendProtocol, Index,
-    Inputs, PortRef, Problem, RetryGap, SourcedFrontend, SozuRequestHeaders,
+    add_service_route, add_service_route_as, admit_path, extract_cert, l4_protocol_name, meta_nn,
+    BuildConfig, CertificateSource, ClaimedCert, ExposedProtocol, FrontendSource,
+    HttpBackendProtocol, Index, Inputs, PortRef, Problem, RetryGap, SourcedFrontend,
+    SozuRequestHeaders,
 };
 
+pub(crate) mod grpc;
 mod weighted;
 
 const GW_GROUP: &str = "gateway.networking.k8s.io";
@@ -170,7 +176,9 @@ pub struct ListenerStatus {
     pub name: String,
     /// Route kinds this listener admits (e.g. `["HTTPRoute"]`); empty if none.
     pub supported_kinds: Vec<String>,
-    /// Number of routes attached to this listener.
+    /// Number of routes attached to this listener: the parents `Accepted` on
+    /// it, not one that arbitrating the HTTP(S) frontends then refuses
+    /// (`RouteCollision`, `UnavailableMatchUnordered`).
     pub attached_routes: i32,
     pub accepted: bool,
     pub accepted_reason: &'static str,
@@ -201,7 +209,8 @@ pub struct RouteParentResult {
     /// ask for, in rule order: what `PartiallyInvalid` reports while another
     /// rule keeps the parent `Accepted`. What backend references resolve to
     /// never puts a rule here: the Gateway API keeps a rule whose reference
-    /// cannot be resolved (it answers `500`), and a weighted split or a
+    /// cannot be resolved (an HTTPRoute's answering `500`, a GRPCRoute's
+    /// `UNAVAILABLE`), and a weighted split or a
     /// `weight: 0`, which Sōzu cannot serve, stays reported in `ResolvedRefs`
     /// alone, as before. The filters of a rule's single backendRef do, as the
     /// rule's own filters would. Always
@@ -210,11 +219,14 @@ pub struct RouteParentResult {
     pub dropped_rules: Vec<DroppedRule>,
 }
 
-/// One HTTPRoute rule, or some of its matches, that the builder did not
-/// program because of what the rule asks for: a filter it cannot honour, a
-/// `retry` it cannot honour (`backoff`, `attempts: 0`), a match Sōzu cannot
-/// serve (a refused header match, a query match, a regular expression Sōzu
-/// cannot compile), or a value this build does not know.
+/// One HTTPRoute or GRPCRoute rule, or some of its matches, that the builder
+/// did not program because of what the rule asks for: a filter it cannot
+/// honour, a `retry` it cannot honour (`backoff`, `attempts: 0`), a match
+/// Sōzu cannot serve (a refused header or GRPCRoute method match, a query
+/// match, a regular expression Sōzu cannot compile), or a value this build
+/// does not know. A GRPCRoute rule dropped while its backend cannot be served
+/// still has its matches answered `UNAVAILABLE`; one whose such match cannot
+/// be programmed takes every rule of its parent with it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DroppedRule {
     /// The rule's index in `spec.rules`.
@@ -261,11 +273,12 @@ impl DroppedRule {
 /// Status conditions and Events are written back onto the *object*, so the
 /// kind has to travel with the result: the controller reads it to pick the
 /// `Api<K>` to patch and the Event's `involvedObject.kind`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub enum RouteKind {
     HttpRoute,
     TcpRoute,
     UdpRoute,
+    GrpcRoute,
 }
 
 impl RouteKind {
@@ -275,6 +288,7 @@ impl RouteKind {
             RouteKind::HttpRoute => "HTTPRoute",
             RouteKind::TcpRoute => "TCPRoute",
             RouteKind::UdpRoute => "UDPRoute",
+            RouteKind::GrpcRoute => "GRPCRoute",
         }
     }
 }
@@ -300,10 +314,14 @@ pub(crate) struct GatewayBuildResults {
     /// order: what the health-check settlement reads once the HTTP(S)
     /// frontends are arbitrated too (`settle_health_checks`).
     pub l4_carriers: Vec<L4Carrier>,
+    /// The listeners each HTTP-family parent Accepted at attachment counts
+    /// toward in `attachedRoutes`, by name, once per count: what it stops
+    /// counting toward when arbitrating the frontends takes `Accepted` away.
+    pub attachments: BTreeMap<FrontendSource, Vec<String>>,
 }
 
-/// A listener protocol this controller serves, and the one route kind that
-/// binds to it.
+/// A listener protocol this controller serves, and the route kinds that bind
+/// to it.
 ///
 /// `TLS` is deliberately absent: SNI-routed passthrough is a separate piece of
 /// work, and a listener protocol we half-understand is exactly the kind of
@@ -338,12 +356,22 @@ impl ListenerProtocol {
         }
     }
 
-    /// The single route kind this listener admits.
-    fn route_kind(self) -> RouteKind {
+    /// The route kinds a listener of this protocol admits, in the order its
+    /// `supportedKinds` lists them.
+    ///
+    /// GRPCRoute rides on the HTTP listeners. An HTTPS one serves HTTP/2
+    /// through ALPN (Sōzu offers `h2` by default, and the chart sets no
+    /// `alpn_protocols`), which is how a gRPC client with TLS speaks. An HTTP
+    /// one serves it only with `h2c_prior_knowledge`, which the chart renders
+    /// from the value `h2c` mirrors: without it Sōzu answers a gRPC client's
+    /// HTTP/2 preface with a `400`, so the listener must not claim the kind.
+    fn route_kinds(self, h2c: bool) -> &'static [RouteKind] {
         match self {
-            ListenerProtocol::Http | ListenerProtocol::Https => RouteKind::HttpRoute,
-            ListenerProtocol::Tcp => RouteKind::TcpRoute,
-            ListenerProtocol::Udp => RouteKind::UdpRoute,
+            ListenerProtocol::Http if h2c => &[RouteKind::HttpRoute, RouteKind::GrpcRoute],
+            ListenerProtocol::Http => &[RouteKind::HttpRoute],
+            ListenerProtocol::Https => &[RouteKind::HttpRoute, RouteKind::GrpcRoute],
+            ListenerProtocol::Tcp => &[RouteKind::TcpRoute],
+            ListenerProtocol::Udp => &[RouteKind::UdpRoute],
         }
     }
 
@@ -386,19 +414,24 @@ struct ListenerInfo {
     accepted_reason: &'static str,
     resolved_refs: bool,
     resolved_refs_reason: &'static str,
-    /// Route kinds this listener admits (its own kind, or a filtered subset).
+    /// Route kinds this listener admits (its protocol's kinds, or the subset
+    /// `allowedRoutes.kinds` asks for).
     supported_kinds: Vec<String>,
+    /// An HTTP listener that would admit GRPCRoute, by its
+    /// `allowedRoutes.kinds`, if the gateway served cleartext HTTP/2 by prior
+    /// knowledge, which it does not: what a GRPCRoute addressing it is told.
+    grpc_needs_h2c: bool,
 }
 
 impl ListenerInfo {
-    /// Does this listener admit `kind`? A listener serves exactly one route
-    /// kind, minus whatever `allowedRoutes.kinds` filtered out.
+    /// Does this listener admit `kind`? A listener serves its protocol's route
+    /// kinds, minus whatever `allowedRoutes.kinds` filtered out.
     fn admits_kind(&self, kind: RouteKind) -> bool {
         self.supported_kinds.iter().any(|k| k == kind.as_str())
     }
 }
 
-/// Does an `allowedRoutes.kinds` entry name the kind this listener serves?
+/// Does an `allowedRoutes.kinds` entry name `wanted`?
 fn is_wanted_kind(
     k: &sozu_gw_gateway_api::gateway::GatewayListenersAllowedRoutesKinds,
     wanted: RouteKind,
@@ -407,25 +440,29 @@ fn is_wanted_kind(
 }
 
 /// The route kinds a listener admits, and whether every requested kind is
-/// supported. `allowedRoutes.kinds` unset → the listener protocol's own kind; a
-/// requested kind it does not serve → dropped from the set and flagged
-/// (→ `InvalidRouteKinds`).
+/// supported. `allowedRoutes.kinds` unset → every kind of the listener's
+/// protocol; a requested kind it does not serve → dropped from the set and
+/// flagged (→ `InvalidRouteKinds`).
 fn listener_supported_kinds(
     l: &sozu_gw_gateway_api::gateway::GatewayListeners,
-    wanted: RouteKind,
+    wanted: &[RouteKind],
 ) -> (Vec<String>, bool) {
     match l.allowed_routes.as_ref().and_then(|ar| ar.kinds.as_ref()) {
         Some(kinds) if !kinds.is_empty() => {
-            let supported = kinds.iter().any(|k| is_wanted_kind(k, wanted));
-            let all_ok = kinds.iter().all(|k| is_wanted_kind(k, wanted));
-            let set = if supported {
-                vec![wanted.as_str().to_string()]
-            } else {
-                vec![]
-            };
+            let set = wanted
+                .iter()
+                .filter(|w| kinds.iter().any(|k| is_wanted_kind(k, **w)))
+                .map(|w| w.as_str().to_string())
+                .collect();
+            let all_ok = kinds
+                .iter()
+                .all(|k| wanted.iter().any(|w| is_wanted_kind(k, *w)));
             (set, all_ok)
         }
-        _ => (vec![wanted.as_str().to_string()], true),
+        _ => (
+            wanted.iter().map(|w| w.as_str().to_string()).collect(),
+            true,
+        ),
     }
 }
 
@@ -459,6 +496,7 @@ fn build_listener(
         resolved_refs: true,
         resolved_refs_reason: "ResolvedRefs",
         supported_kinds: vec![],
+        grpc_needs_h2c: false,
     };
 
     // A selector that *parses* is just another admission policy and changes
@@ -512,7 +550,7 @@ fn build_listener(
         if let Some(validation) = &validation {
             refuse_client_validation(inputs, gw_ns, l, validation, &mut info, problems);
         }
-        listener_kinds(info, l, protocol)
+        listener_kinds(info, l, protocol, cfg.h2c_prior_knowledge, problems)
     };
 
     // `listener.port` declares the externally advertised port — what clients
@@ -628,22 +666,62 @@ fn build_listener(
         }
     }
 
-    listener_kinds(info, l, protocol)
+    listener_kinds(info, l, protocol, cfg.h2c_prior_knowledge, problems)
 }
 
 /// Fill in the listener's admitted route kinds (and flag a requested kind it
 /// cannot serve). Applied on every return path, including the refusals: a
 /// listener that admits no routes still has to say which kind it *would* have.
+///
+/// An HTTP listener without cleartext HTTP/2 (`h2c` off) does not admit
+/// GRPCRoute ([`ListenerProtocol::route_kinds`]). Left to its defaults it
+/// says nothing about it: that is how the chart ships, and every HTTP
+/// listener would warn otherwise; a GRPCRoute addressing it is told instead.
+/// One whose `allowedRoutes.kinds` asks for GRPCRoute is reported
+/// ([`Problem::GrpcNeedsCleartextHttp2`]) on top of `InvalidRouteKinds`, and
+/// reads `Accepted: False` / `UnsupportedProtocol`, which the GRPCRoute API
+/// requires of an HTTP listener that cannot take HTTP/2 by prior knowledge;
+/// it is then not programmed, and carries no route, even of another kind it
+/// asks for.
 fn listener_kinds(
     mut info: ListenerInfo,
     l: &sozu_gw_gateway_api::gateway::GatewayListeners,
     protocol: ListenerProtocol,
+    h2c: bool,
+    problems: &mut Vec<Problem>,
 ) -> ListenerInfo {
-    let (kinds, all_ok) = listener_supported_kinds(l, protocol.route_kind());
+    let (kinds, all_ok) = listener_supported_kinds(l, protocol.route_kinds(h2c));
     info.supported_kinds = kinds;
     if !all_ok {
         info.resolved_refs = false;
         info.resolved_refs_reason = "InvalidRouteKinds";
+    }
+    if protocol == ListenerProtocol::Http && !h2c {
+        let requested = l
+            .allowed_routes
+            .as_ref()
+            .and_then(|ar| ar.kinds.as_deref())
+            .filter(|kinds| !kinds.is_empty());
+        match requested {
+            None => info.grpc_needs_h2c = true,
+            Some(kinds)
+                if kinds
+                    .iter()
+                    .any(|k| is_wanted_kind(k, RouteKind::GrpcRoute)) =>
+            {
+                info.grpc_needs_h2c = true;
+                problems.push(Problem::GrpcNeedsCleartextHttp2 {
+                    listener: l.name.clone(),
+                });
+                if info.accepted {
+                    info.accepted = false;
+                    info.accepted_reason = "UnsupportedProtocol";
+                    info.programmed = false;
+                    info.programmed_reason = "Invalid";
+                }
+            }
+            Some(_) => {}
+        }
     }
     info
 }
@@ -874,210 +952,160 @@ pub(crate) fn build_gateway(
         });
     }
 
-    // 3. HTTPRoutes attached to our Gateways. `attached` counts, per listener,
-    // the routes bound to it (`Gateway.status.listeners[].attachedRoutes`).
+    // 3. HTTPRoutes and GRPCRoutes attached to our Gateways, oldest first
+    // (`claim_order`, an HTTPRoute before a GRPCRoute of the same claim):
+    // when two of different kinds share a listener and a hostname, the older
+    // one is attached and the other is not, so it must be seen first.
+    // `attached` counts, per listener, the routes bound to it
+    // (`Gateway.status.listeners[].attachedRoutes`).
     let mut routes = Vec::new();
     let mut attached: BTreeMap<(String, String, String), i32> = BTreeMap::new();
+    let mut attachments: BTreeMap<FrontendSource, Vec<String>> = BTreeMap::new();
+    let mut holds = ListenerHolds::new();
     // Every certificate is loaded by now, the Ingresses' included.
     let registered = registered_sni_names(certificates);
     // Gateway API breaks otherwise identical matches by oldest creation time,
     // then the alphabetical namespace/name, then the first rule in that route.
     // Keep this emission order through collision resolution: backend identity
     // (including a rejection backend) must never determine the winning route.
-    let mut http_routes: Vec<_> = inputs.http_routes.iter().collect();
-    http_routes.sort_by_cached_key(|route| {
-        let (namespace, name) = meta_nn(&route.metadata.namespace, &route.metadata.name);
-        (
-            route.metadata.creation_timestamp.is_none(),
-            route.metadata.creation_timestamp.clone(),
-            format!("{namespace}/{name}"),
-        )
+    enum Family<'a> {
+        Http(&'a sozu_gw_gateway_api::HttpRoute),
+        Grpc(&'a sozu_gw_gateway_api::GrpcRoute),
+    }
+    let mut family: Vec<Family> = inputs
+        .http_routes
+        .iter()
+        .map(|route| Family::Http(route))
+        .chain(inputs.grpc_routes.iter().map(|route| Family::Grpc(route)))
+        .collect();
+    family.sort_by_cached_key(|route| match route {
+        Family::Http(route) => (claim_order(&route.metadata), RouteKind::HttpRoute),
+        Family::Grpc(route) => (claim_order(&route.metadata), RouteKind::GrpcRoute),
     });
-    for route in http_routes {
-        let (rns, rname) = meta_nn(&route.metadata.namespace, &route.metadata.name);
-        // `hostnames: []` specifies no hostname, exactly like an absent field:
-        // the Gateway API defines attachment for routes that "have not
-        // specified any hostnames", and the apiserver keeps an explicit empty
-        // array. Read once here, so the binding decision and the frontends
-        // every rule emits can never disagree on it.
-        let route_hostnames = route.spec.hostnames.as_deref().filter(|h| !h.is_empty());
-        let mut parents = Vec::new();
-
-        for pref in route.spec.parent_refs.iter().flatten() {
-            let is_gateway = pref.group.as_deref().unwrap_or(GW_GROUP) == GW_GROUP
-                && pref.kind.as_deref().unwrap_or("Gateway") == "Gateway";
-            if !is_gateway {
-                continue;
-            }
-            let gw_ns = pref.namespace.clone().unwrap_or_else(|| rns.clone());
-            let Some(listeners) = gw_listeners.get(&(gw_ns.clone(), pref.name.clone())) else {
-                continue; // not one of our Gateways
-            };
-            // Listeners the parentRef addresses (by sectionName + port), then
-            // narrowed to those that admit the route's namespace.
-            let addressable: Vec<&ListenerInfo> = listeners
-                .iter()
-                .filter(|l| l.routable)
-                .filter(|l| pref.section_name.as_ref().is_none_or(|sn| sn == &l.name))
-                .filter(|l| pref.port.is_none_or(|p| p == l.port))
-                .collect();
-            // A non-accepted listener (port-mismatched) can never serve the
-            // route, so it is no more of a binding target than one that
-            // rejects the namespace: excluding it here keeps the route from
-            // reading healthy — and from counting toward attachedRoutes —
-            // on a listener that will not carry its traffic.
-            let candidates: Vec<&ListenerInfo> = addressable
-                .iter()
-                .copied()
-                .filter(|l| l.accepted)
-                // A listener serves exactly one route kind, minus whatever
-                // `allowedRoutes.kinds` filtered out. Failing here rather than
-                // in `addressable` is what makes the reason right: the Gateway
-                // API spells a kind refusal `NotAllowedByListeners`, and
-                // `NoMatchingParent` means the parentRef addressed nothing.
-                .filter(|l| l.admits_kind(RouteKind::HttpRoute))
-                .filter(|l| l.allow_from.admits(&rns, &gw_ns, index))
-                .collect();
-
-            // Of the admitting listeners, those whose hostname the route's
-            // hostnames actually intersect, with the names served on each. A
-            // route bound to a listener it shares no hostname with is
-            // attached to nothing: it must not read Accepted, and must not
-            // count toward that listener's attachedRoutes. Nor does a name an
-            // HTTPS listener could serve only with Sōzu's default certificate
-            // attach the route there: it is withheld and reported. The
-            // intersection depends only on the route and the listener, never
-            // on a rule, so it is settled once here.
-            let mut problems = Vec::new();
-            let mut any_withheld = false;
-            let matching: Vec<(&ListenerInfo, Vec<String>)> = candidates
-                .iter()
-                .copied()
-                .filter_map(|l| {
-                    let (served, withheld) = listener_hostnames(route_hostnames, l, &registered);
-                    any_withheld |= !withheld.is_empty();
-                    // Each name once per listener already, so no search of
-                    // `problems`: a route can withhold its 16 names on every
-                    // listener of a Gateway.
-                    problems.extend(withheld.into_iter().map(|hostname| {
-                        Problem::HostnameWithoutCertificate {
-                            hostname,
-                            listener: l.name.clone(),
-                        }
-                    }));
-                    (!served.is_empty()).then_some((l, served))
-                })
-                .collect();
-
-            let mut resolved_refs = true;
-            let mut resolved_refs_reason = "ResolvedRefs";
-            let mut dropped_rules = Vec::new();
-            // No addressable listener -> NoMatchingParent; addressable but none
-            // admits this namespace -> NotAllowedByListeners; admitted but no
-            // shared hostname -> NoMatchingListenerHostname; shared hostnames,
-            // every one withheld for want of a certificate ->
-            // HostnameWithoutCertificate, the cause: the hostnames do
-            // intersect, and adding or removing a certificate must not read
-            // as a hostname mismatch. (The Gateway API lets a controller raise
-            // `Accepted` with reasons of its own.)
-            let (accepted, accepted_reason) = if addressable.is_empty() {
-                (false, "NoMatchingParent")
-            } else if candidates.is_empty() {
-                (false, "NotAllowedByListeners")
-            } else if matching.is_empty() && any_withheld {
-                (false, "HostnameWithoutCertificate")
-            } else if matching.is_empty() {
-                (false, "NoMatchingListenerHostname")
-            } else {
-                // Attribute this rule's frontends to the (route, parent) pair
-                // so a route-key collision can be reported on its result.
-                let source = FrontendSource::HttpRoute {
-                    namespace: rns.clone(),
-                    name: rname.clone(),
-                    gateway_namespace: gw_ns.clone(),
-                    gateway_name: pref.name.clone(),
-                    section_name: pref.section_name.clone(),
-                    port: pref.port,
-                };
+    for route in family {
+        let result = match route {
+            Family::Http(route) => {
                 let rules = route.spec.rules.as_deref().unwrap_or_default();
-                for (rule_index, rule) in rules.iter().enumerate() {
-                    attach_rule(
-                        inputs,
-                        index,
-                        clusters,
-                        backends,
-                        referenced,
-                        frontends,
-                        &rns,
-                        &matching,
-                        rule_index,
-                        rule,
-                        &source,
-                        &cfg.sozu_request_headers,
-                        &mut problems,
-                        &mut resolved_refs,
-                        &mut resolved_refs_reason,
-                        &mut dropped_rules,
-                    );
-                }
-                // The Gateway API accepts a route as soon as one of its rules
-                // is implemented, and reports the rules it drops in
-                // `PartiallyInvalid` (written from `dropped_rules`); only a
-                // route left with no rule at all reads `Accepted: False`.
-                // Rejecting the whole parent for one dropped rule told users
-                // the rest was not served while it was, and took the route
-                // out of its listeners' `attachedRoutes`. The exception is a
-                // value this build does not know, and a `retry.backoff`: the
-                // fields that can carry them ask for `Accepted: False` /
-                // `UnsupportedValue` on the route, whatever its other rules
-                // are, so the route reads rejected (`PartiallyInvalid` is
-                // never written beside that) while its other rules stay
-                // programmed, as before (`DroppedRule::rejects_route`).
-                let wholly_dropped = dropped_rules
-                    .iter()
-                    .filter(|dropped| dropped.matches.is_none())
-                    .count();
-                let rejected = dropped_rules.iter().any(DroppedRule::rejects_route);
-                if rejected || (!rules.is_empty() && wholly_dropped == rules.len()) {
-                    (false, "UnsupportedValue")
-                } else {
-                    (true, "Accepted")
-                }
-            };
-
-            // An accepted route binds to each candidate listener (programmed or
-            // not) — count it toward that listener's attachedRoutes.
-            if accepted {
-                for (c, _) in &matching {
-                    *attached
-                        .entry((gw_ns.clone(), pref.name.clone(), c.name.clone()))
-                        .or_insert(0) += 1;
-                }
+                let view = HttpFamilyRoute {
+                    kind: RouteKind::HttpRoute,
+                    identity: meta_nn(&route.metadata.namespace, &route.metadata.name),
+                    uid: crate::obj_uid(&route.metadata),
+                    // `hostnames: []` specifies no hostname, exactly like an
+                    // absent field: the Gateway API defines attachment for
+                    // routes that "have not specified any hostnames", and the
+                    // apiserver keeps an explicit empty array. Read once
+                    // here, so the binding decision and the frontends every
+                    // rule emits can never disagree on it.
+                    hostnames: route.spec.hostnames.as_deref().filter(|h| !h.is_empty()),
+                    parent_refs: route
+                        .spec
+                        .parent_refs
+                        .iter()
+                        .flatten()
+                        .map(|p| ParentRefView {
+                            group: p.group.clone(),
+                            kind: p.kind.clone(),
+                            name: p.name.clone(),
+                            namespace: p.namespace.clone(),
+                            port: p.port,
+                            section_name: p.section_name.clone(),
+                        })
+                        .collect(),
+                    rule_count: rules.len(),
+                };
+                attach_http_family_route(
+                    &view,
+                    index,
+                    &gw_listeners,
+                    &registered,
+                    &mut attached,
+                    &mut attachments,
+                    &mut holds,
+                    |matching, source, outcome| {
+                        let before = frontends.len();
+                        for (rule_index, rule) in rules.iter().enumerate() {
+                            attach_rule(
+                                inputs,
+                                index,
+                                clusters,
+                                backends,
+                                referenced,
+                                frontends,
+                                &view.identity.0,
+                                matching,
+                                rule_index,
+                                rule,
+                                source,
+                                &cfg.sozu_request_headers,
+                                &mut outcome.problems,
+                                &mut outcome.resolved_refs,
+                                &mut outcome.resolved_refs_reason,
+                                &mut outcome.dropped_rules,
+                            );
+                        }
+                        frontends.len() > before
+                    },
+                )
             }
-
-            parents.push(RouteParentResult {
-                gateway_namespace: gw_ns,
-                gateway_name: pref.name.clone(),
-                section_name: pref.section_name.clone(),
-                port: pref.port,
-                accepted,
-                accepted_reason,
-                resolved_refs,
-                resolved_refs_reason,
-                problems,
-                dropped_rules,
-            });
-        }
-
-        if !parents.is_empty() {
-            routes.push(RouteResult {
-                kind: RouteKind::HttpRoute,
-                namespace: rns,
-                name: rname,
-                uid: crate::obj_uid(&route.metadata),
-                parents,
-            });
-        }
+            Family::Grpc(route) => {
+                let rules = route.spec.rules.as_deref().unwrap_or_default();
+                let view = HttpFamilyRoute {
+                    kind: RouteKind::GrpcRoute,
+                    identity: meta_nn(&route.metadata.namespace, &route.metadata.name),
+                    uid: crate::obj_uid(&route.metadata),
+                    // `hostnames: []` specifies no hostname, as on an
+                    // HTTPRoute.
+                    hostnames: route.spec.hostnames.as_deref().filter(|h| !h.is_empty()),
+                    parent_refs: route
+                        .spec
+                        .parent_refs
+                        .iter()
+                        .flatten()
+                        .map(|p| ParentRefView {
+                            group: p.group.clone(),
+                            kind: p.kind.clone(),
+                            name: p.name.clone(),
+                            namespace: p.namespace.clone(),
+                            port: p.port,
+                            section_name: p.section_name.clone(),
+                        })
+                        .collect(),
+                    rule_count: rules.len(),
+                };
+                attach_http_family_route(
+                    &view,
+                    index,
+                    &gw_listeners,
+                    &registered,
+                    &mut attached,
+                    &mut attachments,
+                    &mut holds,
+                    |matching, source, outcome| {
+                        let before = frontends.len();
+                        for (rule_index, rule) in rules.iter().enumerate() {
+                            grpc::attach_rule(
+                                inputs,
+                                index,
+                                clusters,
+                                backends,
+                                referenced,
+                                frontends,
+                                &view.identity.0,
+                                matching,
+                                rule_index,
+                                rule,
+                                source,
+                                &cfg.sozu_request_headers,
+                                outcome,
+                            );
+                        }
+                        grpc::settle_parent(frontends, before, rules, outcome);
+                        frontends.len() > before
+                    },
+                )
+            }
+        };
+        routes.extend(result);
     }
 
     // 4. TCPRoutes / UDPRoutes on the layer-4 listeners. Same Service→pod-IP
@@ -1124,7 +1152,417 @@ pub(crate) fn build_gateway(
         routes,
         l4_frontends,
         l4_carriers,
+        attachments,
     }
+}
+
+/// `(no creationTimestamp, creationTimestamp, namespace/name)`: the order the
+/// Gateway API breaks ties between routes in, oldest first (an object the
+/// apiserver never stamped last), then alphabetical.
+fn claim_order(
+    meta: &k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta,
+) -> (
+    bool,
+    Option<k8s_openapi::apimachinery::pkg::apis::meta::v1::Time>,
+    String,
+) {
+    let (namespace, name) = meta_nn(&meta.namespace, &meta.name);
+    (
+        meta.creation_timestamp.is_none(),
+        meta.creation_timestamp.clone(),
+        format!("{namespace}/{name}"),
+    )
+}
+
+/// One route of the HTTP family (HTTPRoute, GRPCRoute) as their shared
+/// attachment reads it: which object, which hostnames, which parents. The
+/// rules stay typed, and the caller attaches them
+/// ([`attach_http_family_route`]).
+struct HttpFamilyRoute<'a> {
+    kind: RouteKind,
+    /// `(namespace, name)`.
+    identity: (String, String),
+    uid: Option<String>,
+    /// `None` for an absent list and an empty one alike.
+    hostnames: Option<&'a [String]>,
+    parent_refs: Vec<ParentRefView>,
+    /// How many rules the route has: a parent whose every rule is dropped
+    /// whole reads `Accepted: False`.
+    rule_count: usize,
+}
+
+/// The HTTP-family names served on each Gateway listener so far, by
+/// `(gateway namespace, gateway name, listener)` and route kind: what a route
+/// of the other kind is arbitrated against ([`kind_conflict`]). A route holds
+/// a listener's names as soon as one of its rules is programmed there, even
+/// one it reads `Accepted: False` on for another rule.
+type ListenerHolds = BTreeMap<(String, String, String), BTreeMap<RouteKind, KindHolds>>;
+
+/// The hostnames the routes of one kind serve on one listener
+/// ([`listener_hostnames`]), each with the oldest route holding it
+/// (`Kind namespace/name`), indexed so that every lookup is a few map
+/// searches: a tenant can attach as many hostnames as it likes, and a scan of
+/// the other kind's names per name would make arbitration quadratic in them.
+#[derive(Default)]
+struct KindHolds {
+    exact: BTreeMap<String, String>,
+    /// The exact names, by what a one-label wildcard covering them would
+    /// name after its `*.` (`example.com` for `a.example.com`).
+    under: BTreeSet<(String, String)>,
+    /// Wildcards, and `*` for a route and listener without hostnames.
+    patterns: BTreeMap<String, String>,
+}
+
+impl KindHolds {
+    fn hold(&mut self, hostname: String, route: &str) {
+        if hostname.contains('*') {
+            self.patterns
+                .entry(hostname)
+                .or_insert_with(|| route.to_string());
+            return;
+        }
+        if let Some(parent) = wildcard_parent(&hostname) {
+            self.under.insert((parent.to_string(), hostname.clone()));
+        }
+        self.exact
+            .entry(hostname)
+            .or_insert_with(|| route.to_string());
+    }
+
+    /// The name `hostname` shares with one of these in Sōzu, and the route
+    /// holding it: what a scan of every held name, exact names first, would
+    /// find first. Two hostnames served on one listener share a name in Sōzu
+    /// when they are the same, when one is `*` (it shares the other), and
+    /// when one is a wildcard covering the other, the covered name. Sōzu's
+    /// `*.` covers exactly one label (#82), so this is not the Gateway API's
+    /// intersection ([`host_intersection`], one or more labels): it is what
+    /// Sōzu would merge the two kinds' rules on. Two different wildcards
+    /// therefore never meet, and the names a wildcard and a name meet on are
+    /// found by that label's parent ([`wildcard_parent`]).
+    fn meets(&self, hostname: &str) -> Option<(String, &str)> {
+        let pattern = |name: &str| {
+            self.patterns
+                .get(name)
+                .map(|route| (hostname.to_string(), route.as_str()))
+        };
+        if hostname == "*" {
+            return self
+                .exact
+                .iter()
+                .chain(&self.patterns)
+                .next()
+                .map(|(held, route)| (held.clone(), route.as_str()));
+        }
+        if let Some(parent) = hostname.strip_prefix("*.") {
+            let covered = self
+                .under
+                .range((parent.to_string(), String::new())..)
+                .next()
+                .filter(|(under, _)| under == parent)
+                .and_then(|(_, name)| self.exact.get_key_value(name))
+                .map(|(name, route)| (name.clone(), route.as_str()));
+            return covered
+                .or_else(|| pattern("*"))
+                .or_else(|| pattern(hostname));
+        }
+        if let Some(route) = self.exact.get(hostname) {
+            return Some((hostname.to_string(), route));
+        }
+        pattern("*").or_else(|| {
+            let parent = wildcard_parent(hostname)?;
+            pattern(&format!("*.{parent}"))
+        })
+    }
+}
+
+/// What a wildcard covering `hostname` in Sōzu names after its `*.`: all but
+/// its first label, `None` when it has one. Sōzu's `*.` covers exactly one
+/// label (#82), unlike a Gateway API wildcard ([`wildcard_covers`]).
+fn wildcard_parent(hostname: &str) -> Option<&str> {
+    hostname
+        .split_once('.')
+        .filter(|(label, _)| !label.is_empty())
+        .map(|(_, parent)| parent)
+}
+
+/// Why `route` must not be attached to the `matching` listeners of one
+/// Gateway: an older route of the other HTTP-family kind holds one of them
+/// for a hostname Sōzu would serve for both ([`KindHolds::meets`]). The
+/// GRPCRoute API forbids merging an HTTPRoute's rules with a GRPCRoute's,
+/// which Sōzu would hold in one route table and rank together, and lets an
+/// implementation accept the older of the two instead (`creationTimestamp`,
+/// then `namespace/name`), which `holds` keeps since routes attach oldest
+/// first. Kinds outside the pair never conflict.
+fn kind_conflict(
+    route: &HttpFamilyRoute,
+    gateway: (&str, &str),
+    matching: &[(&ListenerInfo, Vec<String>)],
+    holds: &ListenerHolds,
+) -> Option<Problem> {
+    let other = match route.kind {
+        RouteKind::HttpRoute => RouteKind::GrpcRoute,
+        RouteKind::GrpcRoute => RouteKind::HttpRoute,
+        RouteKind::TcpRoute | RouteKind::UdpRoute => return None,
+    };
+    matching.iter().find_map(|(l, hosts)| {
+        let held = holds
+            .get(&(gateway.0.to_string(), gateway.1.to_string(), l.name.clone()))?
+            .get(&other)?;
+        hosts
+            .iter()
+            .find_map(|hostname| held.meets(hostname))
+            .map(|(hostname, winner)| Problem::RouteKindConflict {
+                listener: l.name.clone(),
+                hostname,
+                winner: winner.to_string(),
+            })
+    })
+}
+
+/// What attaching one route's rules to one parent leaves for its status.
+struct ParentOutcome {
+    problems: Vec<Problem>,
+    resolved_refs: bool,
+    /// The first `ResolvedRefs` failure across the rules (see [`fail_ref`]).
+    resolved_refs_reason: &'static str,
+    /// The rules, or matches, not programmed for what they ask for
+    /// ([`RouteParentResult::dropped_rules`]).
+    dropped_rules: Vec<DroppedRule>,
+    /// Set when a rule leaves the parent nothing it may serve: none of the
+    /// frontends its rules emitted is programmed, and every rule is listed
+    /// as dropped ([`Problem::UnavailableMatchRefused`], `grpc::settle_parent`).
+    refused: bool,
+}
+
+/// Bind one HTTP-family route to the listeners its parentRefs address, and
+/// have `attach_rules` emit its rules' frontends on those that admit it, with
+/// the names each serves there; it says whether it emitted any.
+///
+/// Returns the route's result, `None` when no parentRef names one of our
+/// Gateways. `attached` counts the route once per listener it binds to, and
+/// `attachments` records which, per parent ([`GatewayBuildResults::attachments`]).
+#[allow(clippy::too_many_arguments)]
+fn attach_http_family_route(
+    route: &HttpFamilyRoute,
+    index: &Index,
+    gw_listeners: &BTreeMap<(String, String), Vec<ListenerInfo>>,
+    registered: &BTreeMap<SocketAddr, BTreeSet<String>>,
+    attached: &mut BTreeMap<(String, String, String), i32>,
+    attachments: &mut BTreeMap<FrontendSource, Vec<String>>,
+    holds: &mut ListenerHolds,
+    mut attach_rules: impl FnMut(
+        &[(&ListenerInfo, Vec<String>)],
+        &FrontendSource,
+        &mut ParentOutcome,
+    ) -> bool,
+) -> Option<RouteResult> {
+    let (rns, rname) = &route.identity;
+    let mut parents = Vec::new();
+
+    for pref in &route.parent_refs {
+        let is_gateway = pref.group.as_deref().unwrap_or(GW_GROUP) == GW_GROUP
+            && pref.kind.as_deref().unwrap_or("Gateway") == "Gateway";
+        if !is_gateway {
+            continue;
+        }
+        let gw_ns = pref.namespace.clone().unwrap_or_else(|| rns.clone());
+        let Some(listeners) = gw_listeners.get(&(gw_ns.clone(), pref.name.clone())) else {
+            continue; // not one of our Gateways
+        };
+        // Listeners the parentRef addresses (by sectionName + port), then
+        // narrowed to those that admit the route's namespace.
+        let addressable: Vec<&ListenerInfo> = listeners
+            .iter()
+            .filter(|l| l.routable)
+            .filter(|l| pref.section_name.as_ref().is_none_or(|sn| sn == &l.name))
+            .filter(|l| pref.port.is_none_or(|p| p == l.port))
+            .collect();
+        // A non-accepted listener (port-mismatched) can never serve the
+        // route, so it is no more of a binding target than one that
+        // rejects the namespace: excluding it here keeps the route from
+        // reading healthy — and from counting toward attachedRoutes —
+        // on a listener that will not carry its traffic.
+        let candidates: Vec<&ListenerInfo> = addressable
+            .iter()
+            .copied()
+            .filter(|l| l.accepted)
+            // A listener serves its protocol's route kinds, minus whatever
+            // `allowedRoutes.kinds` filtered out. Failing here rather than
+            // in `addressable` is what makes the reason right: the Gateway
+            // API spells a kind refusal `NotAllowedByListeners`, and
+            // `NoMatchingParent` means the parentRef addressed nothing.
+            .filter(|l| l.admits_kind(route.kind))
+            .filter(|l| l.allow_from.admits(rns, &gw_ns, index))
+            .collect();
+
+        let mut outcome = ParentOutcome {
+            problems: Vec::new(),
+            resolved_refs: true,
+            resolved_refs_reason: "ResolvedRefs",
+            dropped_rules: Vec::new(),
+            refused: false,
+        };
+        // Of the admitting listeners, those whose hostname the route's
+        // hostnames actually intersect, with the names served on each. A
+        // route bound to a listener it shares no hostname with is attached
+        // to nothing: it must not read Accepted, and must not count toward
+        // that listener's attachedRoutes. Nor does a name an HTTPS listener
+        // could serve only with Sōzu's default certificate attach the route
+        // there: it is withheld and reported. The intersection depends only
+        // on the route and the listener, never on a rule, so it is settled
+        // once here.
+        let mut any_withheld = false;
+        let matching: Vec<(&ListenerInfo, Vec<String>)> = candidates
+            .iter()
+            .copied()
+            .filter_map(|l| {
+                let (served, withheld) = listener_hostnames(route.hostnames, l, registered);
+                any_withheld |= !withheld.is_empty();
+                // Each name once per listener already, so no search of
+                // `problems`: a route can withhold its 16 names on every
+                // listener of a Gateway.
+                outcome
+                    .problems
+                    .extend(withheld.into_iter().map(|hostname| {
+                        Problem::HostnameWithoutCertificate {
+                            hostname,
+                            listener: l.name.clone(),
+                        }
+                    }));
+                (!served.is_empty()).then_some((l, served))
+            })
+            .collect();
+
+        // An HTTP listener that would take this GRPCRoute but for cleartext
+        // HTTP/2, when no listener of the parent carries it: said on the
+        // route, so a route attached nowhere tells why. One the parent
+        // carries elsewhere (over TLS, the chart's default) is not told: it
+        // is served, and a listener not admitting a kind is no fault of the
+        // route. Only a listener sharing a hostname with the route counts;
+        // that includes one refused for asking for GRPCRoute alone
+        // (`listener_kinds`), but no listener refused for anything else.
+        if route.kind == RouteKind::GrpcRoute && matching.is_empty() {
+            for l in addressable.iter().filter(|l| {
+                (l.accepted || l.accepted_reason == "UnsupportedProtocol")
+                    && l.grpc_needs_h2c
+                    && l.allow_from.admits(rns, &gw_ns, index)
+                    && !effective_hostnames(route.hostnames, l.hostname.as_deref()).is_empty()
+            }) {
+                outcome.problems.push(Problem::GrpcNeedsCleartextHttp2 {
+                    listener: l.name.clone(),
+                });
+            }
+        }
+        // Attribute this parent's frontends to the (route, parent) pair so a
+        // route-key collision can be reported on its result.
+        let source = FrontendSource::Route {
+            kind: route.kind,
+            namespace: rns.clone(),
+            name: rname.clone(),
+            gateway_namespace: gw_ns.clone(),
+            gateway_name: pref.name.clone(),
+            section_name: pref.section_name.clone(),
+            port: pref.port,
+        };
+        // No addressable listener -> NoMatchingParent; addressable but none
+        // admits this namespace -> NotAllowedByListeners; admitted but no
+        // shared hostname -> NoMatchingListenerHostname; shared hostnames,
+        // every one withheld for want of a certificate ->
+        // HostnameWithoutCertificate, the cause: the hostnames do intersect,
+        // and adding or removing a certificate must not read as a hostname
+        // mismatch. (The Gateway API lets a controller raise `Accepted` with
+        // reasons of its own.) An older route of the other kind holding a
+        // name there -> RouteKindConflict.
+        let mut serves = false;
+        let (accepted, accepted_reason) = if addressable.is_empty() {
+            (false, "NoMatchingParent")
+        } else if candidates.is_empty() {
+            (false, "NotAllowedByListeners")
+        } else if matching.is_empty() && any_withheld {
+            (false, "HostnameWithoutCertificate")
+        } else if matching.is_empty() {
+            (false, "NoMatchingListenerHostname")
+        } else if let Some(problem) = kind_conflict(route, (&gw_ns, &pref.name), &matching, holds) {
+            outcome.problems.push(problem);
+            (false, "RouteKindConflict")
+        } else {
+            serves = attach_rules(&matching, &source, &mut outcome);
+            // The Gateway API accepts a route as soon as one of its rules
+            // is implemented, and reports the rules it drops in
+            // `PartiallyInvalid` (written from `dropped_rules`); only a
+            // route left with no rule at all reads `Accepted: False`.
+            // Rejecting the whole parent for one dropped rule told users
+            // the rest was not served while it was, and took the route
+            // out of its listeners' `attachedRoutes`. The exception is a
+            // value this build does not know, and a `retry.backoff`: the
+            // fields that can carry them ask for `Accepted: False` /
+            // `UnsupportedValue` on the route, whatever its other rules
+            // are, so the route reads rejected (`PartiallyInvalid` is
+            // never written beside that) while its other rules stay
+            // programmed, as before (`DroppedRule::rejects_route`).
+            let wholly_dropped = outcome
+                .dropped_rules
+                .iter()
+                .filter(|dropped| dropped.matches.is_none())
+                .count();
+            let rejected = outcome.dropped_rules.iter().any(DroppedRule::rejects_route);
+            if rejected || (route.rule_count > 0 && wholly_dropped == route.rule_count) {
+                (false, "UnsupportedValue")
+            } else {
+                (true, "Accepted")
+            }
+        };
+
+        // An accepted route binds to each candidate listener (programmed or
+        // not) — count it toward that listener's attachedRoutes, until
+        // arbitrating the frontends takes `Accepted` away (`attachments`).
+        // A route whose rules are served there holds its hostnames against a
+        // newer route of the other kind, accepted or not, and keeps them
+        // whatever arbitration does: a route rejected for one rule (a value
+        // this build does not know) leaves its other rules programmed, which
+        // a route of the other kind must not be merged with either.
+        if accepted || serves {
+            let holder = format!("{} {rns}/{rname}", route.kind.as_str());
+            let mut counted = Vec::new();
+            for (c, hosts) in &matching {
+                let key = (gw_ns.clone(), pref.name.clone(), c.name.clone());
+                if accepted {
+                    *attached.entry(key.clone()).or_insert(0) += 1;
+                    counted.push(c.name.clone());
+                }
+                let held = holds.entry(key).or_default().entry(route.kind).or_default();
+                for hostname in hosts {
+                    held.hold(hostname.clone(), &holder);
+                }
+            }
+            if accepted {
+                // The first of identical parentRefs, which the API forbids:
+                // the one arbitration reports on.
+                attachments.entry(source).or_insert(counted);
+            }
+        }
+
+        parents.push(RouteParentResult {
+            gateway_namespace: gw_ns,
+            gateway_name: pref.name.clone(),
+            section_name: pref.section_name.clone(),
+            port: pref.port,
+            accepted,
+            accepted_reason,
+            resolved_refs: outcome.resolved_refs,
+            resolved_refs_reason: outcome.resolved_refs_reason,
+            problems: outcome.problems,
+            dropped_rules: outcome.dropped_rules,
+        });
+    }
+
+    (!parents.is_empty()).then(|| RouteResult {
+        kind: route.kind,
+        namespace: rns.clone(),
+        name: rname.clone(),
+        uid: route.uid.clone(),
+        parents,
+    })
 }
 
 /// Load an HTTPS listener's `certificateRefs` (Terminate only). Returns whether
@@ -1432,7 +1870,6 @@ fn refuse_client_validation(
     info.programmed_reason = "Invalid";
 }
 
-/// Resolve one HTTPRoute rule into frontends on the candidate listeners.
 /// Record a `ResolvedRefs` failure, keeping the first reason seen across a route's
 /// rules (the Gateway API reports a single reason per parent).
 fn fail_ref(resolved: &mut bool, reason: &mut &'static str, new_reason: &'static str) {
@@ -1442,6 +1879,7 @@ fn fail_ref(resolved: &mut bool, reason: &mut &'static str, new_reason: &'static
     *resolved = false;
 }
 
+/// Resolve one HTTPRoute rule into frontends on the candidate listeners.
 #[allow(clippy::too_many_arguments)]
 fn attach_rule(
     inputs: &Inputs,
@@ -1571,13 +2009,11 @@ fn attach_rule(
     // listeners' `attachedRoutes` without the route changing. A rule dropped
     // whole for its filters is listed once, its unknown match values
     // included (`drop_whole_rule`), so its matches are not reduced.
-    let mut route_matches: Vec<(ir::PathMatch, Option<String>, Vec<ir::HeaderMatch>)> = Vec::new();
+    let mut route_matches: Vec<RouteMatch> = Vec::new();
     match rule.matches.as_ref() {
         _ if unprogrammable => {}
-        None => route_matches.push((ir::PathMatch::Prefix("/".to_string()), None, vec![])),
-        Some(ms) if ms.is_empty() => {
-            route_matches.push((ir::PathMatch::Prefix("/".to_string()), None, vec![]))
-        }
+        None => route_matches.push(RouteMatch::root()),
+        Some(ms) if ms.is_empty() => route_matches.push(RouteMatch::root()),
         Some(ms) => {
             // A match dimension we cannot serve — a query match, a header
             // match or a regex Sōzu would refuse, or a value this build does
@@ -1664,149 +2100,385 @@ fn attach_rule(
             fail_ref(resolved_refs, resolved_refs_reason, "BackendNotFound");
             return;
         }
-    } else if refs.len() > 1 {
-        // The filters of one backendRef among several run only on the
-        // requests forwarded to it, and Sōzu's live on the frontend, which
-        // runs them on every request it matches whichever backend serves it.
-        // Reported on their own, so that a rule with them stays refused
-        // should several backendRefs ever be served.
-        for br in &refs {
-            if br.filters.as_ref().is_some_and(|f| !f.is_empty()) {
-                problems.push(Problem::FilterUnsupported {
-                    kind: format!(
-                        "on backendRef {}, filters of one backendRef among several (Sōzu \
-                         applies a frontend's filters to every request it forwards, whichever \
-                         backend serves it)",
-                        shown_backend_ref(&br.name)
-                    ),
-                });
-            }
-        }
-        problems.push(Problem::WeightedBackendsUnsupported);
-        fail_ref(resolved_refs, resolved_refs_reason, "BackendNotFound");
-        return;
     } else {
-        let br = refs[0];
-        let is_service = br.group.as_deref().unwrap_or("").is_empty()
-            && br.kind.as_deref().unwrap_or("Service") == "Service";
-        if !is_service {
-            problems.push(Problem::NonServiceBackend);
-            fail_ref(resolved_refs, resolved_refs_reason, "InvalidKind");
-            return;
-        }
-        // A single backendRef with `weight: 0` (the standard drain pattern)
-        // must receive NO traffic; with every weight zero the spec calls for
-        // a 500 on matching requests. Sōzu can neither weight nor synthesize
-        // that 500, so fail closed — report and skip the rule — instead of
-        // serving the drained backend 100% of the traffic. Any positive
-        // weight on a single ref *is* 100% and keeps working. Like every
-        // other skipped rule, the skip must show in the status, not only in
-        // the problem list: downgrade ResolvedRefs the same way the
-        // weighted-split path does, so the route never reads fully healthy
-        // while nothing is programmed.
-        if br.weight == Some(0) {
-            problems.push(Problem::ZeroWeightBackendUnsupported {
-                service: br.name.clone(),
-            });
-            fail_ref(resolved_refs, resolved_refs_reason, "BackendNotFound");
-            return;
-        }
-        let backend_ns = br.namespace.clone().unwrap_or_else(|| route_ns.to_string());
-        if backend_ns != route_ns
-            && !reference_granted(
-                inputs,
-                &backend_ns,
-                "",
-                "Service",
-                &br.name,
-                route_ns,
-                GW_GROUP,
-                "HTTPRoute",
-            )
-        {
-            problems.push(Problem::BackendRefNotPermitted {
-                reference: format!("Service {backend_ns}/{}", br.name),
-            });
-            fail_ref(resolved_refs, resolved_refs_reason, "RefNotPermitted");
-            return;
-        }
-        let Some(port) = br.port else {
-            problems.push(Problem::ServicePortNotFound {
-                service: br.name.clone(),
-                port: "<unspecified>".to_string(),
-            });
-            fail_ref(resolved_refs, resolved_refs_reason, "BackendNotFound");
-            return;
-        };
-        // The TCP entry when the Service also exposes this number over UDP:
-        // an HTTP route reaches its backend over TCP.
-        let port_ref = PortRef::HttpNumber(port);
-        // Read here and not in `add_service_route`, which TCPRoute/UDPRoute
-        // share: a layer-4 route to a TLS port is passthrough.
-        let protocol = HttpBackendProtocol::of(index, &backend_ns, &br.name, &port_ref);
+        let refs: Vec<BackendRefView> = refs
+            .iter()
+            .map(|br| BackendRefView {
+                group: br.group.clone(),
+                kind: br.kind.clone(),
+                name: br.name.clone(),
+                namespace: br.namespace.clone(),
+                port: br.port,
+                weight: br.weight,
+                has_filters: br.filters.as_ref().is_some_and(|f| !f.is_empty()),
+            })
+            .collect();
         // A rule refused for its filters programs nothing, so its Service
-        // gets no cluster: the backendRef is only looked up, for the status.
+        // gets no cluster: the backendRef is only looked up, for the status,
+        // and recorded nowhere, since nothing of the rule reads its pods.
         if unprogrammable {
-            match crate::service_port(index, &backend_ns, &br.name, &port_ref) {
-                Err(problem) => {
-                    problems.push(problem);
-                    fail_ref(resolved_refs, resolved_refs_reason, "BackendNotFound");
-                }
-                Ok(_) => {
-                    if let Some(problem) = protocol.problem(&br.name) {
-                        if !problems.contains(&problem) {
-                            problems.push(problem);
-                        }
-                        fail_ref(resolved_refs, resolved_refs_reason, "UnsupportedProtocol");
-                    }
-                }
-            }
+            rule_backend_servable(
+                inputs,
+                index,
+                &mut BTreeSet::new(),
+                RouteKind::HttpRoute,
+                route_ns,
+                &refs,
+                problems,
+                resolved_refs,
+                resolved_refs_reason,
+            );
             return;
         }
-        match add_service_route(
+        let Some(cluster_id) = resolve_rule_backend(
+            inputs,
             index,
             clusters,
             backends,
             referenced,
-            &backend_ns,
-            &br.name,
-            &port_ref,
+            RouteKind::HttpRoute,
+            route_ns,
+            &refs,
             problems,
-        ) {
-            Err(problem) => {
-                problems.push(problem);
-                fail_ref(resolved_refs, resolved_refs_reason, "BackendNotFound");
-                return;
-            }
-            Ok((cid, has_endpoints)) => {
-                protocol.configure(clusters, &cid);
-                // GEP-1911: a backend the route cannot speak the declared
-                // protocol to reads `ResolvedRefs: False` /
-                // `UnsupportedProtocol`. Unlike every other refused backend,
-                // the rule stays programmed, as it was before this check
-                // existed: dropping its match would let another rule answer
-                // its requests (`HttpBackendProtocol::Unsupported`).
-                if let Some(problem) = protocol.problem(&br.name) {
-                    if !problems.contains(&problem) {
-                        problems.push(problem);
-                    }
-                    fail_ref(resolved_refs, resolved_refs_reason, "UnsupportedProtocol");
-                }
-                if !has_endpoints {
-                    problems.push(Problem::NoReadyEndpoints {
-                        service: br.name.clone(),
-                    });
-                }
-                Some(cid)
-            }
-        }
+            resolved_refs,
+            resolved_refs_reason,
+        ) else {
+            return;
+        };
+        Some(cluster_id)
     };
     // A refused rule with no backendRef, a redirect rule: nothing to check.
     if unprogrammable {
         return;
     }
 
-    for (path, method, header_matches) in &route_matches {
+    emit_frontends(
+        frontends,
+        candidates,
+        &route_matches,
+        cluster_id.as_deref(),
+        None,
+        &filters,
+        source,
+        problems,
+    );
+}
+
+/// The Service port the one `backendRef` of an HTTP-family rule names, once
+/// [`check_rule_backend`] admits it.
+struct RuleBackend<'r> {
+    namespace: String,
+    name: &'r str,
+    port_ref: PortRef,
+}
+
+/// What [`resolve_rule_backend`] refuses before it reads the Service: more
+/// than one backendRef, another kind than a Service, a `weight: 0` drain, a
+/// cross-namespace reference no ReferenceGrant allows, no port. `None` when
+/// it refuses, with the reason reported and `ResolvedRefs` failed.
+///
+/// Sōzu routes a frontend to one cluster and picks a backend per connection,
+/// so a weighted split across several refs cannot be expressed, nor a single
+/// `weight: 0` drain; a GRPCRoute is refused both exactly as an HTTPRoute is.
+/// Every refusal here is reported in `ResolvedRefs` only, never as a dropped
+/// rule: the Gateway API keeps a rule with invalid backends (an HTTPRoute
+/// answering `500`, a GRPCRoute `UNAVAILABLE`) and the route accepted.
+fn check_rule_backend<'r>(
+    inputs: &Inputs,
+    kind: RouteKind,
+    route_ns: &str,
+    refs: &'r [BackendRefView],
+    problems: &mut Vec<Problem>,
+    resolved_refs: &mut bool,
+    resolved_refs_reason: &mut &'static str,
+) -> Option<RuleBackend<'r>> {
+    if refs.len() > 1 {
+        // The filters of one backendRef among several run only on the
+        // requests forwarded to it, and Sōzu's live on the frontend, which
+        // runs them on every request it matches whichever backend serves it.
+        // Reported on their own, so that a rule with them stays refused
+        // should several backendRefs ever be served.
+        for br in refs.iter().filter(|br| br.has_filters) {
+            problems.push(Problem::FilterUnsupported {
+                kind: format!(
+                    "on backendRef {}, filters of one backendRef among several (Sōzu applies a \
+                     frontend's filters to every request it forwards, whichever backend serves \
+                     it)",
+                    shown_backend_ref(&br.name)
+                ),
+            });
+        }
+        problems.push(Problem::WeightedBackendsUnsupported);
+        fail_ref(resolved_refs, resolved_refs_reason, "BackendNotFound");
+        return None;
+    }
+    let br = refs.first()?;
+    let is_service = br.group.as_deref().unwrap_or("").is_empty()
+        && br.kind.as_deref().unwrap_or("Service") == "Service";
+    if !is_service {
+        problems.push(Problem::NonServiceBackend);
+        fail_ref(resolved_refs, resolved_refs_reason, "InvalidKind");
+        return None;
+    }
+    // A single backendRef with `weight: 0` (the standard drain pattern)
+    // must receive NO traffic; with every weight zero the spec calls for
+    // a 500 on matching requests. Sōzu can neither weight nor synthesize
+    // that 500, so fail closed — report and skip the rule — instead of
+    // serving the drained backend 100% of the traffic. Any positive
+    // weight on a single ref *is* 100% and keeps working. Like every
+    // other skipped rule, the skip must show in the status, not only in
+    // the problem list: downgrade ResolvedRefs the same way the
+    // weighted-split path does, so the route never reads fully healthy
+    // while nothing is programmed.
+    if br.weight == Some(0) {
+        problems.push(Problem::ZeroWeightBackendUnsupported {
+            service: br.name.clone(),
+        });
+        fail_ref(resolved_refs, resolved_refs_reason, "BackendNotFound");
+        return None;
+    }
+    let backend_ns = br.namespace.clone().unwrap_or_else(|| route_ns.to_string());
+    if backend_ns != route_ns
+        && !reference_granted(
+            inputs,
+            &backend_ns,
+            "",
+            "Service",
+            &br.name,
+            route_ns,
+            GW_GROUP,
+            kind.as_str(),
+        )
+    {
+        problems.push(Problem::BackendRefNotPermitted {
+            reference: format!("Service {backend_ns}/{}", br.name),
+        });
+        fail_ref(resolved_refs, resolved_refs_reason, "RefNotPermitted");
+        return None;
+    }
+    let Some(port) = br.port else {
+        problems.push(Problem::ServicePortNotFound {
+            service: br.name.clone(),
+            port: "<unspecified>".to_string(),
+        });
+        fail_ref(resolved_refs, resolved_refs_reason, "BackendNotFound");
+        return None;
+    };
+    Some(RuleBackend {
+        namespace: backend_ns,
+        name: &br.name,
+        // The TCP entry when the Service also exposes this number over UDP:
+        // an HTTP route reaches its backend over TCP.
+        port_ref: PortRef::HttpNumber(port),
+    })
+}
+
+/// The one Service `backendRef` of an HTTP-family rule, resolved to the id of
+/// the cluster it routes to, with its pods as backends — `None` when it
+/// cannot be ([`check_rule_backend`], or no such Service port), with the
+/// reason reported and `ResolvedRefs` failed. A Service port without a ready
+/// pod still resolves, reported ([`Problem::NoReadyEndpoints`]).
+#[allow(clippy::too_many_arguments)]
+fn resolve_rule_backend(
+    inputs: &Inputs,
+    index: &Index,
+    clusters: &mut BTreeMap<String, ir::Cluster>,
+    backends: &mut BTreeMap<String, ir::Backend>,
+    referenced: &mut BTreeSet<String>,
+    kind: RouteKind,
+    route_ns: &str,
+    refs: &[BackendRefView],
+    problems: &mut Vec<Problem>,
+    resolved_refs: &mut bool,
+    resolved_refs_reason: &mut &'static str,
+) -> Option<String> {
+    let RuleBackend {
+        namespace: backend_ns,
+        name,
+        port_ref,
+    } = check_rule_backend(
+        inputs,
+        kind,
+        route_ns,
+        refs,
+        problems,
+        resolved_refs,
+        resolved_refs_reason,
+    )?;
+    // Read here and not in `add_service_route`, which TCPRoute/UDPRoute
+    // share: a layer-4 route to a TLS port is passthrough.
+    let protocol = HttpBackendProtocol::of(index, &backend_ns, name, &port_ref);
+    // A GRPCRoute speaks HTTP/2 to its backend whatever the port declares
+    // (`grpc::cluster_variant`), on a cluster of its own when the port's
+    // clusters speak HTTP/1.1.
+    let variant = match kind {
+        RouteKind::GrpcRoute => grpc::cluster_variant(&protocol),
+        _ => None,
+    };
+    match add_service_route_as(
+        index,
+        clusters,
+        backends,
+        referenced,
+        &backend_ns,
+        name,
+        &port_ref,
+        variant,
+        problems,
+    ) {
+        Err(problem) => {
+            problems.push(problem);
+            fail_ref(resolved_refs, resolved_refs_reason, "BackendNotFound");
+            None
+        }
+        Ok((cid, has_endpoints)) => {
+            if variant.is_some() {
+                // Only GRPCRoutes reach a variant cluster, and all of them
+                // speak HTTP/2 to it.
+                if let Some(cluster) = clusters.get_mut(&cid) {
+                    cluster.http2 = true;
+                }
+            } else {
+                protocol.configure(clusters, &cid);
+            }
+            // GEP-1911: a backend the route cannot speak the declared
+            // protocol to reads `ResolvedRefs: False` /
+            // `UnsupportedProtocol`. Unlike every other refused backend,
+            // the rule stays programmed, as it was before this check
+            // existed: dropping its match would let another rule answer
+            // its requests (`HttpBackendProtocol::Unsupported`).
+            if let Some(problem) = protocol_problem(kind, &protocol, name) {
+                if !problems.contains(&problem) {
+                    problems.push(problem);
+                }
+                fail_ref(resolved_refs, resolved_refs_reason, "UnsupportedProtocol");
+            }
+            if !has_endpoints {
+                problems.push(Problem::NoReadyEndpoints {
+                    service: name.to_string(),
+                });
+            }
+            Some(cid)
+        }
+    }
+}
+
+/// What a route of `kind` is told of a backend port declaring a protocol it
+/// cannot speak ([`HttpBackendProtocol::problem`]): a GRPCRoute speaks HTTP/2
+/// to it whatever it declares, and is told so.
+fn protocol_problem(
+    kind: RouteKind,
+    protocol: &HttpBackendProtocol,
+    service: &str,
+) -> Option<Problem> {
+    match kind {
+        RouteKind::GrpcRoute => protocol.grpc_problem(service),
+        _ => protocol.problem(service),
+    }
+}
+
+/// Whether [`resolve_rule_backend`] would resolve the backendRefs to a
+/// cluster, reported as it reports it when it would not, without reading the
+/// pods behind the Service port or declaring anything: a rule that reaches
+/// no backend, whatever this says, must cost no more than the reference and
+/// the Service it names. A Service port counts whether or not a pod is ready
+/// behind it, as it does there; a protocol the route cannot speak to it is
+/// reported as it is there, and still counts.
+#[allow(clippy::too_many_arguments)]
+fn rule_backend_servable(
+    inputs: &Inputs,
+    index: &Index,
+    referenced: &mut BTreeSet<String>,
+    kind: RouteKind,
+    route_ns: &str,
+    refs: &[BackendRefView],
+    problems: &mut Vec<Problem>,
+    resolved_refs: &mut bool,
+    resolved_refs_reason: &mut &'static str,
+) -> bool {
+    let Some(RuleBackend {
+        namespace,
+        name,
+        port_ref,
+    }) = check_rule_backend(
+        inputs,
+        kind,
+        route_ns,
+        refs,
+        problems,
+        resolved_refs,
+        resolved_refs_reason,
+    )
+    else {
+        return false;
+    };
+    // Where `add_service_route_as` records it: before the Service is read.
+    referenced.insert(format!("{namespace}/{name}"));
+    // All that `add_service_route_as` refuses: no such Service, no such
+    // port. Past it, the pods are read and nothing more is refused.
+    match crate::service_port(index, &namespace, name, &port_ref) {
+        Ok(_) => {
+            let protocol = HttpBackendProtocol::of(index, &namespace, name, &port_ref);
+            if let Some(problem) = protocol_problem(kind, &protocol, name) {
+                if !problems.contains(&problem) {
+                    problems.push(problem);
+                }
+                fail_ref(resolved_refs, resolved_refs_reason, "UnsupportedProtocol");
+            }
+            true
+        }
+        Err(problem) => {
+            problems.push(problem);
+            fail_ref(resolved_refs, resolved_refs_reason, "BackendNotFound");
+            false
+        }
+    }
+}
+
+/// One match of an HTTP-family rule, compiled.
+struct RouteMatch {
+    path: ir::PathMatch,
+    method: Option<String>,
+    headers: Vec<ir::HeaderMatch>,
+    /// The GRPCRoute method match it compiles; `None` on an HTTPRoute.
+    grpc: Option<grpc::MethodShape>,
+}
+
+impl RouteMatch {
+    /// An HTTPRoute rule without matches: every request.
+    fn root() -> Self {
+        RouteMatch {
+            path: ir::PathMatch::Prefix("/".to_string()),
+            method: None,
+            headers: vec![],
+            grpc: None,
+        }
+    }
+}
+
+/// Emit one frontend per (match, programmed candidate listener, hostname
+/// served there) of an HTTP-family rule. A hostname Sōzu cannot parse is
+/// reported and left out; the rest of the rule still programs. `unavailable`
+/// is why a GRPCRoute rule is answered `UNAVAILABLE`
+/// ([`SourcedFrontend::unavailable`]).
+#[allow(clippy::too_many_arguments)]
+fn emit_frontends(
+    frontends: &mut Vec<SourcedFrontend>,
+    candidates: &[(&ListenerInfo, Vec<String>)],
+    route_matches: &[RouteMatch],
+    cluster_id: Option<&str>,
+    unavailable: Option<&'static str>,
+    filters: &ir::FrontendFilters,
+    source: &FrontendSource,
+    problems: &mut Vec<Problem>,
+) {
+    for RouteMatch {
+        path,
+        method,
+        headers: header_matches,
+        grpc,
+    } in route_matches
+    {
         for (l, hosts) in candidates {
             // A bound-but-unprogrammed listener (e.g. a cert-less HTTPS listener)
             // counts toward attachedRoutes but carries no frontend.
@@ -1821,7 +2493,7 @@ fn attach_rule(
                 continue;
             };
             let tls = protocol == ListenerProtocol::Https;
-            let listener_filters = filters_on_listener(&filters, tls, port);
+            let listener_filters = filters_on_listener(filters, tls, port);
             for hostname in hosts {
                 // Checked on the name actually emitted, not on the route's
                 // spelling: the intersection with a wildcard listener can be
@@ -1838,7 +2510,7 @@ fn attach_rule(
                         hostname: hostname.clone(),
                         path: path.clone(),
                         method: method.clone(),
-                        cluster_id: cluster_id.clone(),
+                        cluster_id: cluster_id.map(str::to_string),
                         tls,
                         filters: listener_filters.clone(),
                         listener: bind,
@@ -1847,6 +2519,8 @@ fn attach_rule(
                         path_only: crate::path_only(path, true),
                     },
                     source: source.clone(),
+                    grpc: grpc.clone(),
+                    unavailable,
                 });
             }
         }
@@ -1860,17 +2534,39 @@ fn attach_rule(
 fn drop_whole_rule(
     rule_index: usize,
     rule: &HttpRouteRules,
-    mut reasons: Vec<Problem>,
-    mut unknown_value: bool,
+    reasons: Vec<Problem>,
+    unknown_value: bool,
     problems: &mut Vec<Problem>,
     dropped: &mut Vec<DroppedRule>,
 ) {
-    for problem in rule
-        .matches
-        .iter()
-        .flatten()
-        .filter_map(unknown_match_value)
-    {
+    record_whole_drop(
+        rule_index,
+        rule.name.clone(),
+        reasons,
+        unknown_value,
+        rule.matches
+            .iter()
+            .flatten()
+            .filter_map(unknown_match_value),
+        problems,
+        dropped,
+    );
+}
+
+/// Record the rule at `rule_index` as dropped whole, for `reasons`, whatever
+/// its route kind: `unknown_in_matches` are the values this build does not
+/// know in its matches, each also a reason, any of which rejects the route.
+/// Every reason goes among `problems` too, once, for the Warning Events.
+fn record_whole_drop(
+    rule_index: usize,
+    name: Option<String>,
+    mut reasons: Vec<Problem>,
+    mut unknown_value: bool,
+    unknown_in_matches: impl IntoIterator<Item = Problem>,
+    problems: &mut Vec<Problem>,
+    dropped: &mut Vec<DroppedRule>,
+) {
+    for problem in unknown_in_matches {
         unknown_value = true;
         if !reasons.contains(&problem) {
             reasons.push(problem);
@@ -1883,7 +2579,7 @@ fn drop_whole_rule(
     }
     dropped.push(DroppedRule {
         index: rule_index,
-        name: rule.name.clone(),
+        name,
         matches: None,
         problems: reasons,
         unknown_value,
@@ -1906,17 +2602,25 @@ enum MatchRefusal {
 fn reduce_match(
     m: &HttpRouteRulesMatches,
     sozu_headers: &SozuRequestHeaders,
-) -> Result<(ir::PathMatch, Option<String>, Vec<ir::HeaderMatch>), MatchRefusal> {
+) -> Result<RouteMatch, MatchRefusal> {
     if let Some(problem) = unknown_match_value(m) {
         return Err(MatchRefusal::UnknownValue(problem));
     }
     if m.query_params.as_ref().is_some_and(|q| !q.is_empty()) {
         return Err(MatchRefusal::Unsupported(Problem::QueryMatchUnsupported));
     }
-    let headers = header_matches(m.headers.as_deref().unwrap_or(&[]), sozu_headers)
-        .map_err(MatchRefusal::Unsupported)?;
+    let headers = header_matches(
+        &HeaderMatchSpec::http(m.headers.as_deref().unwrap_or(&[])),
+        sozu_headers,
+    )
+    .map_err(MatchRefusal::Unsupported)?;
     let path = path_match(m.path.as_ref()).map_err(MatchRefusal::Unsupported)?;
-    Ok((path, m.method.as_ref().and_then(method_string), headers))
+    Ok(RouteMatch {
+        path,
+        method: m.method.as_ref().and_then(method_string),
+        headers,
+        grpc: None,
+    })
 }
 
 /// The first value of `m` this build's generated types do not know, as the
@@ -1937,10 +2641,10 @@ fn unknown_match_value(m: &HttpRouteRulesMatches) -> Option<Problem> {
     if matches!(m.method, Some(HttpRouteRulesMatchesMethod::Unknown)) {
         return Some(Problem::UnknownMatchValue { field: "method" });
     }
-    if let Some(header) = effective_headers(m.headers.as_deref().unwrap_or(&[]))
-        .find(|h| matches!(h.r#type, Some(HttpRouteRulesMatchesHeadersType::Unknown)))
+    if let Some(problem) =
+        unknown_header_type(&HeaderMatchSpec::http(m.headers.as_deref().unwrap_or(&[])))
     {
-        return Some(unknown_header_match_type(&header.name));
+        return Some(problem);
     }
     if effective_query_params(m.query_params.as_deref().unwrap_or(&[])).any(|q| {
         matches!(
@@ -1957,10 +2661,11 @@ fn unknown_match_value(m: &HttpRouteRulesMatches) -> Option<Problem> {
 
 /// The header entries of a match that count. Names are case-insensitive, and
 /// of several entries naming one header the API says only the first MUST be
-/// considered and the later ones MUST be ignored, whatever they ask for.
-fn effective_headers(
-    headers: &[HttpRouteRulesMatchesHeaders],
-) -> impl Iterator<Item = &HttpRouteRulesMatchesHeaders> {
+/// considered and the later ones MUST be ignored, whatever they ask for — on
+/// an HTTPRoute and on a GRPCRoute alike.
+fn effective_headers<'s, 'a>(
+    headers: &'s [HeaderMatchSpec<'a>],
+) -> impl Iterator<Item = &'s HeaderMatchSpec<'a>> {
     let mut seen: BTreeSet<String> = BTreeSet::new();
     headers
         .iter()
@@ -1977,6 +2682,15 @@ fn effective_query_params(
     params
         .iter()
         .filter(move |param| seen.insert(param.name.as_str()))
+}
+
+/// The refusal of the first header match counted ([`effective_headers`])
+/// whose `type` this build does not know: entries the API says to ignore are
+/// ignored before their type is looked at.
+fn unknown_header_type(headers: &[HeaderMatchSpec]) -> Option<Problem> {
+    effective_headers(headers)
+        .find(|h| matches!(h.r#type, HeaderMatchType::Unknown))
+        .map(|h| unknown_header_match_type(h.name))
 }
 
 /// The refusal of a header match whose `type` this build does not know.
@@ -2084,6 +2798,43 @@ fn retry_gaps(retry: &HttpRouteRulesRetry, forwards: bool) -> Vec<RetryGap> {
     gaps
 }
 
+/// One header condition of an HTTPRoute or GRPCRoute match, as
+/// [`header_matches`] reads it: the two kinds spell it with types of their
+/// own, and mean the same by it.
+struct HeaderMatchSpec<'a> {
+    name: &'a str,
+    r#type: HeaderMatchType,
+    value: &'a str,
+}
+
+impl<'a> HeaderMatchSpec<'a> {
+    /// An HTTPRoute match's `headers`.
+    fn http(headers: &'a [HttpRouteRulesMatchesHeaders]) -> Vec<Self> {
+        headers
+            .iter()
+            .map(|h| HeaderMatchSpec {
+                name: &h.name,
+                r#type: match h.r#type {
+                    None | Some(HttpRouteRulesMatchesHeadersType::Exact) => HeaderMatchType::Exact,
+                    Some(HttpRouteRulesMatchesHeadersType::RegularExpression) => {
+                        HeaderMatchType::RegularExpression
+                    }
+                    Some(HttpRouteRulesMatchesHeadersType::Unknown) => HeaderMatchType::Unknown,
+                },
+                value: &h.value,
+            })
+            .collect()
+    }
+}
+
+/// A header match's `type`; unset is `Exact`.
+enum HeaderMatchType {
+    Exact,
+    RegularExpression,
+    /// A member the generated types do not name.
+    Unknown,
+}
+
 /// Map an HTTPRoute match's `headers` onto Sōzu header predicates
 /// ([`ir::HeaderMatch`], canonical order), or refuse the whole match with the
 /// [`Problem::HeaderMatchRefused`] that says why.
@@ -2112,7 +2863,7 @@ fn retry_gaps(retry: &HttpRouteRulesRetry, forwards: bool) -> Vec<RetryGap> {
 /// - a match type this build does not know, which [`unknown_match_value`]
 ///   refuses first, since it also rejects the route.
 fn header_matches(
-    headers: &[HttpRouteRulesMatchesHeaders],
+    headers: &[HeaderMatchSpec],
     sozu_headers: &SozuRequestHeaders,
 ) -> Result<Vec<ir::HeaderMatch>, Problem> {
     let refuse = |header: &str, reason: String| Problem::HeaderMatchRefused {
@@ -2122,35 +2873,33 @@ fn header_matches(
     let mut out = Vec::new();
     for header in effective_headers(headers) {
         let name = header.name.to_ascii_lowercase();
-        let value = header.value.clone();
+        let value = header.value.to_string();
         let (kind, sozu_kind) = match header.r#type {
-            None | Some(HttpRouteRulesMatchesHeadersType::Exact) => {
-                (ir::HeaderMatchKind::Exact(value), HeaderMatchKind::Exact)
-            }
-            Some(HttpRouteRulesMatchesHeadersType::RegularExpression) => {
+            HeaderMatchType::Exact => (ir::HeaderMatchKind::Exact(value), HeaderMatchKind::Exact),
+            HeaderMatchType::RegularExpression => {
                 (ir::HeaderMatchKind::Regex(value), HeaderMatchKind::Regex)
             }
             // Refused before, by `unknown_match_value`, which rejects the
             // route for it; refused here too should that ever change.
-            Some(HttpRouteRulesMatchesHeadersType::Unknown) => {
-                return Err(unknown_header_match_type(&header.name));
+            HeaderMatchType::Unknown => {
+                return Err(unknown_header_match_type(header.name));
             }
         };
         let predicate = HeaderPredicate {
-            name: header.name.clone(),
+            name: header.name.to_string(),
             kind: sozu_kind as i32,
-            value: Some(header.value.clone()),
+            value: Some(header.value.to_string()),
         };
         if let Err(reason) = validate_header_predicate(&predicate) {
-            return Err(refuse(&header.name, format!("Sōzu refuses it: {reason}")));
+            return Err(refuse(header.name, format!("Sōzu refuses it: {reason}")));
         }
         if let Some(reason) = sozu_headers.set_before_routing(&name) {
-            return Err(refuse(&header.name, reason.to_string()));
+            return Err(refuse(header.name, reason.to_string()));
         }
         match &kind {
             ir::HeaderMatchKind::Exact(value) if value.is_empty() => {
                 return Err(refuse(
-                    &header.name,
+                    header.name,
                     "an exact value cannot be empty".to_string(),
                 ));
             }
@@ -2158,7 +2907,7 @@ fn header_matches(
                 if value.starts_with([' ', '\t']) || value.ends_with([' ', '\t']) =>
             {
                 return Err(refuse(
-                    &header.name,
+                    header.name,
                     "Sōzu trims the surrounding whitespace of a request value, so an exact value \
                      starting or ending with a space or a tab never matches"
                         .to_string(),
@@ -2167,7 +2916,7 @@ fn header_matches(
             ir::HeaderMatchKind::Regex(pattern) => {
                 if let Some(reason) = crate::sozu_regex_refusal(pattern) {
                     return Err(refuse(
-                        &header.name,
+                        header.name,
                         format!("not a regular expression Sōzu can compile: {reason}"),
                     ));
                 }
@@ -2553,12 +3302,13 @@ fn host_target_refusal(target: &str) -> Option<&'static str> {
 /// A backendRef's filters as rule filters. The Gateway API declares both
 /// lists as `[]HTTPRouteFilter` (v1.7.0 `httproute_types.go:271` and `:1911`);
 /// kopium names the two schemas apart, so the conversion goes through the JSON
-/// form they share. `None` when a filter does not come back whole, which only
-/// a drift between the two generated types can cause: a field the rule type
-/// lacks would be dropped, and the rule must not be served without it.
-fn as_rule_filters(
-    filters: &[HttpRouteRulesBackendRefsFilters],
-) -> Option<Vec<HttpRouteRulesFilters>> {
+/// form they share. A GRPCRoute's filters, on the rule or on a backendRef, are
+/// read the same way: each `GRPCRouteFilter` is an `HTTPRouteFilter` of the
+/// same type and fields (`grpc::parse_filters`). `None` when a filter does not
+/// come back whole, which only a drift between the generated types can cause:
+/// a field the rule type lacks would be dropped, and the rule must not be
+/// served without it.
+fn as_rule_filters<F: Serialize>(filters: &[F]) -> Option<Vec<HttpRouteRulesFilters>> {
     filters
         .iter()
         .map(|filter| {
@@ -3488,11 +4238,11 @@ struct L4RouteView {
     /// apiserver somehow never stamped, which sorts last: an established route
     /// should not lose its port to one whose age we cannot establish.
     creation: Option<String>,
-    parent_refs: Vec<L4ParentRefView>,
-    backend_refs: Vec<L4BackendRefView>,
+    parent_refs: Vec<ParentRefView>,
+    backend_refs: Vec<BackendRefView>,
 }
 
-struct L4ParentRefView {
+struct ParentRefView {
     group: Option<String>,
     kind: Option<String>,
     name: String,
@@ -3501,13 +4251,16 @@ struct L4ParentRefView {
     section_name: Option<String>,
 }
 
-struct L4BackendRefView {
+/// A route's `backendRef`, whatever its kind.
+struct BackendRefView {
     group: Option<String>,
     kind: Option<String>,
     name: String,
     namespace: Option<String>,
     port: Option<i32>,
     weight: Option<i32>,
+    /// Per-backendRef filters, which no layer-4 route has.
+    has_filters: bool,
 }
 
 /// `metadata.creationTimestamp` as its RFC 3339 spelling, which sorts
@@ -3533,7 +4286,7 @@ impl L4RouteView {
                 .parent_refs
                 .iter()
                 .flatten()
-                .map(|p| L4ParentRefView {
+                .map(|p| ParentRefView {
                     group: p.group.clone(),
                     kind: p.kind.clone(),
                     name: p.name.clone(),
@@ -3547,13 +4300,14 @@ impl L4RouteView {
                 .rules
                 .iter()
                 .flat_map(|r| r.backend_refs.iter())
-                .map(|b| L4BackendRefView {
+                .map(|b| BackendRefView {
                     group: b.group.clone(),
                     kind: b.kind.clone(),
                     name: b.name.clone(),
                     namespace: b.namespace.clone(),
                     port: b.port,
                     weight: b.weight,
+                    has_filters: false,
                 })
                 .collect(),
         }
@@ -3573,7 +4327,7 @@ impl L4RouteView {
                 .parent_refs
                 .iter()
                 .flatten()
-                .map(|p| L4ParentRefView {
+                .map(|p| ParentRefView {
                     group: p.group.clone(),
                     kind: p.kind.clone(),
                     name: p.name.clone(),
@@ -3587,13 +4341,14 @@ impl L4RouteView {
                 .rules
                 .iter()
                 .flat_map(|r| r.backend_refs.iter())
-                .map(|b| L4BackendRefView {
+                .map(|b| BackendRefView {
                     group: b.group.clone(),
                     kind: b.kind.clone(),
                     name: b.name.clone(),
                     namespace: b.namespace.clone(),
                     port: b.port,
                     weight: b.weight,
+                    has_filters: false,
                 })
                 .collect(),
         }
@@ -4123,7 +4878,9 @@ fn reference_granted(
 
 #[cfg(test)]
 mod tests {
-    use super::{as_rule_filters, effective_hostnames, host_intersection, wildcard_covers};
+    use super::{
+        as_rule_filters, effective_hostnames, host_intersection, wildcard_covers, KindHolds,
+    };
     use sozu_gw_gateway_api::httproute::HttpRouteRulesBackendRefsFilters;
 
     #[test]
@@ -4185,6 +4942,106 @@ mod tests {
             serde_json::from_value(json.clone()).expect("backendRef filters");
         let converted = as_rule_filters(&filters).expect("every filter converts");
         assert_eq!(serde_json::to_value(converted).unwrap(), json);
+    }
+
+    /// Whether `wildcard` covers `host` as Sōzu matches it, and so as it
+    /// would merge two route kinds' rules: exactly one label under its `*.`
+    /// (#82), never another wildcard. Its own oracle, not
+    /// `host_intersection`, which reads a Gateway API wildcard over one or
+    /// more labels.
+    fn sozu_covers(wildcard: &str, host: &str) -> bool {
+        wildcard.strip_prefix("*.").is_some_and(|suffix| {
+            host.split_once('.')
+                .is_some_and(|(label, rest)| !label.is_empty() && label != "*" && rest == suffix)
+        })
+    }
+
+    /// The name two effective hostnames of one listener share in Sōzu, if
+    /// any: `*` shares every name, a wildcard the names one label under it.
+    fn hostnames_meet(a: &str, b: &str) -> Option<String> {
+        match (a, b) {
+            ("*", other) | (other, "*") => Some(other.to_string()),
+            _ if a == b => Some(a.to_string()),
+            _ if sozu_covers(a, b) => Some(b.to_string()),
+            _ if sozu_covers(b, a) => Some(a.to_string()),
+            _ => None,
+        }
+    }
+
+    /// What [`KindHolds::meets`] answers, found by scanning every name held,
+    /// exact names first, each map in its order.
+    fn scan<'a>(holds: &'a KindHolds, hostname: &str) -> Option<(String, &'a str)> {
+        holds
+            .exact
+            .iter()
+            .chain(&holds.patterns)
+            .find_map(|(held, route)| {
+                hostnames_meet(hostname, held).map(|shared| (shared, route.as_str()))
+            })
+    }
+
+    /// Every subset of a pool of names held, against every name of the pool
+    /// asked: the indexed lookup answers what a scan of every name finds.
+    #[test]
+    fn a_lookup_finds_what_a_scan_of_every_held_name_finds() {
+        let pool = [
+            "*",
+            "*.example.com",
+            "*.other.com",
+            "a.example.com",
+            "b.example.com",
+            "a.b.example.com",
+            "example.com",
+            "localhost",
+            "a.other.com",
+        ];
+        for subset in 0u32..(1 << pool.len()) {
+            let mut holds = KindHolds::default();
+            for (i, name) in pool.iter().enumerate() {
+                if subset & (1 << i) != 0 {
+                    holds.hold(name.to_string(), &format!("HTTPRoute demo/{name}"));
+                }
+            }
+            for asked in pool
+                .iter()
+                .chain(&["*.b.example.com", "c.example.com", "com"])
+            {
+                assert_eq!(
+                    holds.meets(asked),
+                    scan(&holds, asked),
+                    "{asked} against {subset:#b}"
+                );
+            }
+        }
+    }
+
+    /// Exact names of one kind against disjoint exact names of the other is
+    /// a lookup per name, never a scan of the other kind's names: one tenant
+    /// can attach as many hostnames as it likes, and arbitration runs inline
+    /// in the global reconcile.
+    #[test]
+    fn disjoint_exact_names_are_settled_by_lookups() {
+        const NAMES: usize = 20_000;
+        let mut holds = KindHolds::default();
+        for i in 0..NAMES {
+            holds.hold(format!("h{i}.http.example.com"), "HTTPRoute demo/web");
+        }
+        // A wildcard and `*` held too, as a listener without a hostname and
+        // a wildcard route would.
+        let asked: Vec<String> = (0..NAMES)
+            .map(|i| format!("g{i}.grpc.example.com"))
+            .chain((0..NAMES).map(|i| format!("*.g{i}.grpc.example.com")))
+            .collect();
+        let started = std::time::Instant::now();
+        assert!(asked.iter().all(|hostname| holds.meets(hostname).is_none()));
+        let elapsed = started.elapsed();
+        // A few milliseconds in a debug build. A scan of the held names per
+        // lookup, as a first version did, took 50 s on the same input.
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "{} lookups against {NAMES} names took {elapsed:?}",
+            asked.len()
+        );
     }
 
     #[test]

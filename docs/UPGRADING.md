@@ -4,6 +4,152 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## GRPCRoute is served
+
+GRPCRoutes used to be ignored without a word: no status, no Event. The
+controller now watches them (an optional CRD, like TCPRoute and UDPRoute) and
+programs them into Sōzu next to HTTPRoutes, on the same listeners. What you
+may notice on the first reconcile after the upgrade:
+
+- **The chart's ClusterRole grants `grpcroutes` and `grpcroutes/status`.**
+  Upgrade the chart with the controller. The controller probes the kind at
+  startup and reads only a `404` as "not installed": run against a ClusterRole
+  without the grant, on a cluster whose Gateway API CRDs include GRPCRoute (the
+  standard channel has since v1.1), it exits with a `403` and is restarted
+  until the grant is there.
+- **HTTPS listeners list `GRPCRoute` in `status.listeners[].supportedKinds`**,
+  next to `HTTPRoute`: one status write per Gateway once the rollout is over.
+  While old and new Pods run side by side, each writes the list it knows, so
+  the listener status flips between them, as the GatewayClass status does;
+  changing `sozu.h2cPriorKnowledge` flips HTTP listeners the same way until
+  its rollout ends. An HTTP listener
+  lists it only when `sozu.h2cPriorKnowledge` is on, because a gRPC client
+  without TLS speaks nothing but HTTP/2 by prior knowledge, which Sōzu answers
+  with a `400` otherwise. The controller reads that value from
+  `SOZU_GW_SOZU_H2C_PRIOR_KNOWLEDGE`, which the chart renders from the same
+  value ([GatewayClass status](#gatewayclass-status-lists-the-features-measured-passing)).
+- **An HTTP listener whose `allowedRoutes.kinds` names `GRPCRoute` while
+  `sozu.h2cPriorKnowledge` is off now reads `Accepted: False` /
+  `UnsupportedProtocol`** and carries no route — **its HTTPRoutes included**,
+  which it used to serve (it read `InvalidRouteKinds` only). The GRPCRoute API
+  requires that refusal of a listener that cannot take HTTP/2 by prior
+  knowledge. Before upgrading, either turn `sozu.h2cPriorKnowledge` on or
+  remove `GRPCRoute` from that listener's `kinds`. To find them:
+  `kubectl get gateways -A -o json | jq -r '.items[] | .metadata.namespace + "/" + .metadata.name + " " + (.spec.listeners[] | select(.protocol == "HTTP" and any(.allowedRoutes.kinds[]?; .kind == "GRPCRoute")) | .name)'`.
+- **An HTTPRoute and a GRPCRoute are never merged on one Gateway listener.**
+  When they share a name there that Sōzu would serve for both (the same name,
+  a catch-all, or a wildcard and a name one label under it), the older route
+  keeps the listener and the newer one reads `Accepted: False` /
+  `RouteKindConflict` on that parent, with a Warning Event naming the winner:
+  an HTTPRoute created after a GRPCRoute for the same hostname stops being
+  served on that listener, even when one rule of the older route is dropped
+  ([`PartiallyInvalid`](#a-route-with-dropped-rules-stays-accepted-partiallyinvalid))
+  or the older route is rejected for a value the controller does not know,
+  while its other rules are served. Serve REST and gRPC on one hostname from
+  one route kind, or give them separate hostnames or listeners. GRPCRoutes
+  still contend for Sōzu route keys with Ingresses, and with routes of other
+  Gateways sharing the instance's address, oldest object first
+  (`RouteCollision` on the newer one).
+- **A GRPCRoute's status follows the HTTPRoute conventions**: a rule whose
+  filter cannot be honoured, or a match Sōzu cannot hold, is dropped and
+  listed in `PartiallyInvalid` while another rule is served
+  ([dropped rules](#a-route-with-dropped-rules-stays-accepted-partiallyinvalid)),
+  the route reading `Accepted: False` / `UnsupportedValue` when none is left;
+  a filter `type`, or a header or method match `type`, the controller does not
+  know rejects the whole route. Its filters, on the rule and on its only
+  backendRef, are read and checked as an HTTPRoute's
+  ([`backendRef` filters](#httproute-backendref-filters-are-applied),
+  [framing headers](#header-edits-may-no-longer-touch-framing-or-connection-headers)),
+  and a name more than one label under an HTTPS wildcard listener is withheld
+  ([deep names](#httproute-hostnames-meet-wildcard-listeners-at-any-depth)).
+- **A GRPCRoute rule nothing can serve is answered `UNAVAILABLE`.** A rule
+  whose backendRefs cannot be served (a missing Service or port, a kind other
+  than Service, a cross-namespace reference without a grant, a weighted split
+  or a `weight: 0` drain, none at all) or that carries an `ExtensionRef`
+  filter keeps its matches, sent to a cluster without backends,
+  `sozu-gateway.unavailable`, which Sōzu answers with `503`; such calls no
+  longer fall through to another rule. That holds even when the rule also
+  carries a filter the controller cannot honour, which otherwise takes the
+  rule out (it is still listed as dropped). The route reads
+  `ResolvedRefs: False` and gets an `AnsweredUnavailable` Warning Event. Such
+  a match is never skipped alone:
+  - where it cannot be programmed at all (a header match on a method named
+    alone or a `RegularExpression`, or a header or method match Sōzu
+    refuses), nothing of the route is programmed on that parent, every rule
+    of it dropped: `Accepted: False` / `UnsupportedValue`, with an
+    `UnavailableMatchRefused` Warning Event;
+  - where Sōzu could not keep it in the GRPCRoute order (where a match to a
+    backend would be skipped, next bullet), the whole route is refused on that
+    hostname, every rule of it there: `Accepted: False` / `UnsupportedValue`,
+    with an `UnavailableMatchUnordered` Warning Event. The match that outranks
+    it can belong to any route on that hostname, a newer one or another
+    namespace's included, so one `UNAVAILABLE` match — a Service missing for a
+    moment — takes every rule of an older route offline there while a higher
+    match meets it. When refusals keep bringing back matches that unsettle
+    others, after three rounds every route answering `UNAVAILABLE` on that
+    hostname is refused there, including ones nothing skipped. A route
+    refused on a hostname this way no longer counts in its listener's
+    `attachedRoutes`, and drops each `AnsweredUnavailable` Event whose
+    matches are answered `UNAVAILABLE` nowhere any more (as it does for a
+    rule an older route's identical match beats to its Sōzu route key), but
+    it still holds the listener against a newer route of the other kind,
+    which reads `RouteKindConflict`: neither serves that hostname there until
+    the `UNAVAILABLE` match is fixed or removed. A route refused whole
+    (`UnavailableMatchRefused`) holds nothing.
+- **Some GRPCRoute matches are skipped** where Sōzu could not keep the
+  GRPCRoute order in every order it holds routes in: a method named alone or a
+  `RegularExpression` beside a higher match to another backend or with other
+  filters on the same hostname (`GrpcMatchUnordered`), any two matches one
+  call can meet on a route without hostnames, a header match naming no method
+  below a plain method named alone or `RegularExpression`
+  (`HeaderMatchOutranksRoute`), and the lower of two header matches with the
+  same method match that one call can meet, to another backend or with other
+  filters, on every hostname: Sōzu never serves the GRPCRoute's "more header
+  matches wins" (`HeaderMatchOverlap`, #80). These leave the route's status
+  as it is, as on an HTTPRoute. A header match on a method named alone or a
+  `RegularExpression` is refused (`GrpcMethodMatchRefused`), a dropped match.
+  On a rule to a backend each is reported and the route's other matches are
+  served; on a rule answered `UNAVAILABLE`, see the previous bullet. An
+  `Exact` service and method matches `POST` only, which every gRPC call is.
+- **`status.listeners[].attachedRoutes` no longer counts a route parent
+  that loses a Sōzu route key** (`Accepted: False` / `RouteCollision`), an
+  HTTPRoute's included, nor a GRPCRoute refused on a hostname: the Gateway
+  API counts only routes `Accepted` on the listener. A Gateway whose
+  listeners carry such losers sees its counts drop on the first reconcile,
+  one status write.
+- **The controller's warning for a route with problems reads
+  `route has problems`, with a `kind` field**; it read
+  `httproute has problems` for every route kind. Adjust a log filter matching
+  the old text.
+- **A GRPCRoute to a Service port without `appProtocol: kubernetes.io/h2c`
+  gets a cluster of its own**, `namespace.service.port.h2c`, over the same
+  pods, speaking HTTP/2 to them; the port's own cluster, and every Ingress or
+  HTTPRoute to it, keeps HTTP/1.1. The Service's `sozu.io/*` annotations apply
+  to both, each counting on its own: a per-IP connection cap is a cap per
+  cluster, a health check probes each pod once per cluster, and per-cluster
+  metrics are split between the two. A `BackendTLSPolicy` targeting the port
+  closes that cluster, and the port's own too when an Ingress or HTTPRoute
+  reaches it
+  ([BackendTLSPolicy](#a-backendtlspolicy-closes-the-service-ports-it-targets)):
+  the GRPCRoute's calls are answered `UNAVAILABLE`, it reads
+  `ResolvedRefs: False` / `UnsupportedProtocol`, and its Gateway becomes one of
+  the policy's ancestors.
+- **A GRPCRoute with an explicit `hostnames: []`** attaches as if the field
+  were absent, as an HTTPRoute does
+  ([`hostnames: []`](#an-httproute-with-hostnames--attaches)).
+- **Every Warning Event's message fits the apiserver's limit.** Each problem
+  message is cut to 900 bytes, on a character boundary, before it reaches an
+  Event or a condition: one built from long service names, regular
+  expressions or route names keeps its head and loses its end.
+
+The IR and the shadow format are unchanged: a downgraded controller removes
+the GRPCRoute frontends and their clusters, `sozu-gateway.unavailable`
+included, from Sōzu on its first reconcile, and Sōzu needs no restart. It does
+not watch GRPCRoutes, so their `status.parents` keep what this version last
+wrote until you remove them.
+
+---
+
 ## A `BackendTLSPolicy` closes the Service ports it targets
 
 Sōzu cannot open TLS to a backend
@@ -22,8 +168,10 @@ after the upgrade:
 
 - **Requests to a targeted port are answered `503`, by Sōzu.** A TCP port of
   the Service a policy targets — the one its `sectionName` names, or every TCP
-  port without one — that an Ingress or HTTPRoute proxies to keeps its routes
-  and is programmed with no backends. Its routes are not dropped, so no other
+  port without one — that an Ingress or HTTPRoute (or a GRPCRoute, since
+  [GRPCRoute is served](#grpcroute-is-served)) proxies to keeps its routes,
+  and the cluster each of them reaches it through is programmed with no
+  backends: the port's own, or a GRPCRoute's `.h2c` cluster of the port. Its routes are not dropped, so no other
   rule (`/` beside `/api`) answers in their place. Every policy closes what it
   targets, valid or not: none can be honoured. A client connection already
   open when the policy lands gets the `503` on its next request too (measured
@@ -31,17 +179,19 @@ after the upgrade:
   connection to the removed backend is not reused).
 - **Layer 4 is left alone, mostly.** A port only TCPRoutes reach keeps its
   backends: a TCPRoute forwards the client's own bytes, TLS included, and the
-  Gateway opens no TLS for it. One Service port is one cluster, though, so a
-  TCPRoute with a single backendRef sharing a closed port with an HTTP route
-  loses its backends too. A weighted TCPRoute or UDPRoute rule forwards
+  Gateway opens no TLS for it. Closing goes by cluster, though: a TCPRoute
+  with a single backendRef shares the port's own cluster, so it loses its
+  backends too when an Ingress or HTTPRoute (or a GRPCRoute to a port
+  declaring `kubernetes.io/h2c`) reaches that port; beside only GRPCRoutes,
+  which reach the port through its `.h2c` cluster, it keeps forwarding. A weighted TCPRoute or UDPRoute rule forwards
   through a cluster of its own, which pools the endpoints of its Services'
   ports ([weighted backendRefs](#tcproute-and-udproute-rules-split-traffic-over-weighted-backendrefs)),
   so it keeps forwarding, even to a port the policy closes for HTTP routes,
   and is not told. UDP ports are never closed: a policy covers none, and a
   UDPRoute resolves its Service's UDP entry, a cluster of its own
   ([by protocol](#a-layer-4-route-resolves-its-service-port-by-protocol)).
-- **Routes say why.** An HTTPRoute to a closed port, and a single-backendRef
-  TCPRoute sharing one, reads `ResolvedRefs: False` / `UnsupportedProtocol`; it and an Ingress
+- **Routes say why.** An HTTPRoute (or GRPCRoute) to a closed port, and a
+  single-backendRef TCPRoute sharing one, reads `ResolvedRefs: False` / `UnsupportedProtocol`; it and an Ingress
   get a `BackendTlsPolicyUnsupported` Warning Event.
 - **The policy gets a status.** `status.ancestors` has an entry per Gateway
   whose routes reach a closed port (a single-backendRef TCPRoute sharing one
@@ -1142,9 +1292,15 @@ hostname-less routes: a header match there may now be skipped where Sōzu's
 order would decide between it and this route (`HeaderMatchOverlap` or
 `HeaderMatchOutranksRoute`), and an older such route's header matches count
 first towards the 64 weighed per hostname, so a newer route's may now read
-`HeaderMatchLimit`. List these routes before upgrading, with their age and
-parents, and check each against the routes it will compete with; delete one
-you do not want served, or give it the hostnames it should serve:
+`HeaderMatchLimit`. Such a route also holds its listener's name against
+GRPCRoutes ([GRPCRoute is served](#grpcroute-is-served); `*` behind a listener
+without hostname, which meets every name), so a newer GRPCRoute on that
+listener reads `RouteKindConflict` for any name Sōzu would serve for both:
+every name behind a listener without hostname, the listener's own name and
+the names one label under it behind a wildcard listener. List these routes
+before upgrading, with their age and parents, and check each against the
+routes it will compete with; delete one you do not want served, or give it
+the hostnames it should serve:
 
 ```sh
 kubectl get httproute -A -o json | jq -r '.items[]
@@ -1405,8 +1561,9 @@ What it does, measured on Sōzu 2.3.6
   measured behind the option on clusters set up as that mapping sets them up
   (`http2` on, and unset). Cleartext gRPC needs the two together, the value
   on the gateway and `kubernetes.io/h2c` on the backend port, routed by an
-  Ingress or an HTTPRoute; GRPCRoute is not implemented. A gRPC client was not
-  part of the measurement: curl's HTTP/2 `GET` was.
+  Ingress or an HTTPRoute; GRPCRoute was not implemented yet (it is now, and
+  needs only the value: [GRPCRoute is served](#grpcroute-is-served)). A gRPC
+  client was not part of the measurement: curl's HTTP/2 `GET` was.
 - **`Upgrade: h2c` is still not honoured**: an HTTP/1.1 request offering it is
   answered over HTTP/1.1.
 - Sōzu counts the connections it serves this way (`http.h2c.prior_knowledge`).

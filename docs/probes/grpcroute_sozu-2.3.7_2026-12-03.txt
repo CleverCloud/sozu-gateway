@@ -1,0 +1,73 @@
+# Provenance: the commit named below (8b4ef5c) is this change as first written, before review; it was amended since and
+# is not in the published history. The builder of the commit that adds this file, given the same objects, compiles
+# rule 1 to the same Exact path, now named `POST` (every gRPC call is one), and refuses rule 2's shape, a header match
+# on a RegularExpression method match (`GrpcMethodMatchRefused`: the match skipped, the route still Accepted); rule 3
+# and the clusters are unchanged. The `version: two` calls below therefore measured a header match it no longer
+# programs; the end-to-end facts this record is cited for (both listeners carry grpc-go calls, the `.h2c` cluster, the
+# request header edit, Sōzu's 404 read as UNIMPLEMENTED) do not depend on either change.
+# grpc_route_probe against the sozu 2.3.7 release binary, 2026-12-03
+# Question: does what the builder compiles a GRPCRoute into route real gRPC calls, over cleartext HTTP/2 by prior
+# knowledge (the HTTP listener with `h2c_prior_knowledge = true`) and over TLS (the HTTPS listener, ALPN h2): an Exact
+# service+method match, a RegularExpression method match with a header match, a service-only match, a
+# RequestHeaderModifier, a backend port without `appProtocol` (reached through the `.h2c` cluster variant, HTTP/2 on)
+# and one declaring `kubernetes.io/h2c` (its own cluster, HTTP/2 on); what a call no rule matches gets.
+# Sōzu: `sozu 2.3.7 () +jemallocator +crypto-ring`, run locally as `sozu start -c config.toml`: 2 workers,
+# worker_automatic_restart, buffer_size 16_393, connect_timeout 2, Sōzu's default front/back/request timeouts;
+# listeners HTTP 0.0.0.0:28881 with `h2c_prior_knowledge = true` and HTTPS 0.0.0.0:28882 (tls_versions 1.2, 1.3).
+# Probe: ad hoc, a Rust example (grpc_route_probe.rs, built on 8b4ef5c, source not in this repository) that builds
+# GatewayClass + Gateway (listeners `http` 80 → bind 28881, `https` 443 app.example.com → bind 28882, certificate
+# crates/builder/tests/fixtures/cert_a.pem) + one GRPCRoute (below) + two Services/EndpointSlices with BuildConfig
+# { h2c_prior_knowledge: true }, then `translator::reconcile(empty, ir)` and `SozuAgent::apply`.
+# Backends and client: one Go program on grpc-go v1.84.0 (go 1.27.4): `server` serves grpc.health.v1 (SERVING) and
+# stamps every answer with the response header `backend: <name>`, echoing the request's `x-tenant` and `version` as
+# `echo-x-tenant`/`echo-version`, and answers an unknown method itself with UNIMPLEMENTED; `client` dials with
+# `grpc.NewClient` (insecure credentials, or TLS with InsecureSkipVerify), authority app.example.com, and invokes
+# the method path given with a HealthCheckRequest, one fresh connection per call.
+#   v1 = 127.0.0.1:28891, Service svc-v1 port 8080 without appProtocol
+#   v2 = 127.0.0.1:28892, Service svc-v2 port 8080 with appProtocol kubernetes.io/h2c
+# GRPCRoute demo/echo, parentRef gw (no sectionName), hostnames [app.example.com]:
+#   rule 1: method {service: grpc.health.v1.Health, method: Check}; RequestHeaderModifier set x-tenant: a -> svc-v1
+#   rule 2: method {type: RegularExpression, service: "grpc\.health\..*", method: "Ch.*"},
+#           headers [version: two] -> svc-v2
+#   rule 3: method {service: pkg.Only} -> svc-v2
+
+== build ==
+GRPCRoute echo: accepted=true (Accepted) resolved=true (ResolvedRefs) problems=[]
+listener http kinds=["HTTPRoute", "GRPCRoute"] attached=1
+listener https kinds=["HTTPRoute", "GRPCRoute"] attached=1
+cluster demo.svc-v1.8080.h2c http2=true
+cluster demo.svc-v2.8080 http2=true
+frontend app.example.com tls=false Exact("/grpc.health.v1.Health/Check") path_only=true -> Some("demo.svc-v1.8080.h2c") headers=[]
+frontend app.example.com tls=true Exact("/grpc.health.v1.Health/Check") path_only=true -> Some("demo.svc-v1.8080.h2c") headers=[]
+frontend app.example.com tls=false Regex("^/(?:grpc\\.health\\..*)/(?:Ch.*)$") path_only=true -> Some("demo.svc-v2.8080") headers=[HeaderMatch { name: "version", kind: Exact("two") }]
+frontend app.example.com tls=true Regex("^/(?:grpc\\.health\\..*)/(?:Ch.*)$") path_only=true -> Some("demo.svc-v2.8080") headers=[HeaderMatch { name: "version", kind: Exact("two") }]
+frontend app.example.com tls=false Prefix("/pkg.Only") path_only=true -> Some("demo.svc-v2.8080") headers=[]
+frontend app.example.com tls=true Prefix("/pkg.Only") path_only=true -> Some("demo.svc-v2.8080") headers=[]
+applied 11 requests
+
+== calls, cleartext (127.0.0.1:28881, h2c by prior knowledge) ==
+method=/grpc.health.v1.Health/Check code=OK backend="v1" echo-x-tenant="a" echo-version="" status=SERVING
+method=/grpc.health.v1.Health/Check code=OK backend="v2" echo-x-tenant="" echo-version="two" status=SERVING      (sent with version: two)
+method=/grpc.health.v1.Health/Nope code=Unimplemented backend="" echo-x-tenant="" echo-version="" status=UNKNOWN
+  error: rpc error: code = Unimplemented desc = unexpected HTTP status code received from server: 404 (Not Found); malformed header: missing HTTP content-type
+  (body: Sōzu's own 404 page, "route": "POST app.example.com/grpc.health.v1.Health/Nope")
+method=/pkg.Only/Anything code=Unimplemented backend="v2" echo-x-tenant="" echo-version="" status=UNKNOWN
+  error: rpc error: code = Unimplemented desc = unknown method on v2
+method=/grpc.health.v1.Health/Check code=Unimplemented backend="" ...     (authority other.example.com: Sōzu's 404)
+
+== calls, TLS (127.0.0.1:28882, ALPN h2) ==
+method=/grpc.health.v1.Health/Check code=OK backend="v1" echo-x-tenant="a" echo-version="" status=SERVING
+method=/grpc.health.v1.Health/Check code=OK backend="v2" echo-x-tenant="" echo-version="two" status=SERVING      (sent with version: two)
+method=/grpc.health.v1.Health/Nope code=Unimplemented backend="" ...      (Sōzu's 404, as above)
+method=/pkg.Only/Anything code=Unimplemented backend="v2" ...             (reached v2, which has no such method)
+method=/grpc.health.v1.Health/Check code=Unimplemented backend="" ...     (authority other.example.com: Sōzu's 404)
+
+== repeat, 20 rounds of (cleartext Check, cleartext Check + version: two, TLS Check), fresh connection each ==
+     40 method=/grpc.health.v1.Health/Check code=OK backend="v1" echo-x-tenant="a" echo-version="" status=SERVING
+     20 method=/grpc.health.v1.Health/Check code=OK backend="v2" echo-x-tenant="" echo-version="two" status=SERVING
+
+# Reading: both listeners carry grpc-go calls end to end on 2.3.7, the HTTP one by prior knowledge; the backend
+# without appProtocol, which speaks only HTTP/2 (a grpc-go server), is reached through the `.h2c` cluster; the
+# request header edit reaches the backend; a method or host no frontend matches gets Sōzu's 404, which grpc-go reads
+# as UNIMPLEMENTED. Not covered here: streaming RPCs, trailers-only error answers from the backend (measured on
+# 2.3.2 over HTTPS, grpc-errors_sozu-2.3.2_2026-10-19.txt), the conformance suite's own client.

@@ -160,7 +160,8 @@ spec:
             {{- if eq (include "sozu-gateway.h2cPriorKnowledge" .) "true" }}
             # Sōzu's HTTP listeners take cleartext HTTP/2 by prior knowledge
             # (sozu.h2cPriorKnowledge), so GatewayClass status may claim
-            # HTTPRouteBackendProtocolH2C, whose test reaches the gateway that way.
+            # HTTPRouteBackendProtocolH2C, whose test reaches the gateway that way,
+            # and HTTP Gateway listeners may admit GRPCRoutes.
             - name: SOZU_GW_SOZU_H2C_PRIOR_KNOWLEDGE
               value: "true"
             {{- end }}

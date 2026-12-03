@@ -41,8 +41,8 @@ use sozu_gw_builder::{
     build, BuildConfig, ExposedPort, HealthCheckDefault, Inputs, SozuRequestHeaders,
 };
 use sozu_gw_gateway_api::{
-    BackendTlsPolicy, Gateway, GatewayClass, HttpRoute, ListenerSet, ReferenceGrant, TcpRoute,
-    UdpRoute,
+    BackendTlsPolicy, Gateway, GatewayClass, GrpcRoute, HttpRoute, ListenerSet, ReferenceGrant,
+    TcpRoute, UdpRoute,
 };
 use sozu_gw_translator as tr;
 
@@ -296,10 +296,13 @@ struct Args {
     /// Whether Sōzu's HTTP listeners serve cleartext HTTP/2 by prior
     /// knowledge: its `h2c_prior_knowledge` listener option, which the chart
     /// renders from the same value (`sozu.h2cPriorKnowledge`). Never sent over
-    /// the command socket. It decides only whether GatewayClass status claims
+    /// the command socket. It decides whether GatewayClass status claims
     /// `HTTPRouteBackendProtocolH2C`, whose conformance test reaches the
     /// gateway that way and passed only with the option on (see
-    /// `status::supported_features`).
+    /// `status::supported_features`), and whether an HTTP Gateway listener
+    /// admits GRPCRoutes: a gRPC client without TLS speaks nothing else, so
+    /// claiming them with it off would program routes whose clients get a
+    /// `400`.
     #[arg(
         long,
         env = "SOZU_GW_SOZU_H2C_PRIOR_KNOWLEDGE",
@@ -365,6 +368,7 @@ struct Stores {
     backend_tls_policies: Store<BackendTlsPolicy>,
     /// Trimmed to their `ca.crt` ([`trim_config_map`]).
     config_maps: Store<ConfigMap>,
+    grpc_routes: Store<GrpcRoute>,
 }
 
 /// Spawn a watcher+reflector that keeps `writer`'s store fresh and pings `tx`
@@ -796,11 +800,12 @@ async fn maybe_retry(timer: Option<&mut RetryTimer>) {
 const REQUIRED_GATEWAY_API_KINDS: [&str; 4] =
     ["GatewayClass", "Gateway", "HTTPRoute", "ReferenceGrant"];
 
-/// Kinds that are genuinely optional: their absence costs layer-4 routing, or
-/// the policies nobody can then write, and nothing else. Probed independently
-/// of the required set, so a cluster with "core yes, layer 4 no" does not read
-/// as "Gateway API not installed".
-const OPTIONAL_GATEWAY_API_KINDS: [&str; 3] = ["TCPRoute", "UDPRoute", "BackendTLSPolicy"];
+/// Kinds that are genuinely optional: the absence of each costs its own
+/// routing (layer 4, gRPC), or the policies nobody can then write, and
+/// nothing else. Probed independently of the required set, so a cluster with
+/// "core yes, layer 4 no" does not read as "Gateway API not installed".
+const OPTIONAL_GATEWAY_API_KINDS: [&str; 4] =
+    ["TCPRoute", "UDPRoute", "GRPCRoute", "BackendTLSPolicy"];
 
 /// Which Gateway API kinds this cluster serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -809,6 +814,8 @@ struct GatewayApiSupport {
     core: bool,
     tcp_routes: bool,
     udp_routes: bool,
+    /// GRPCRoute `v1`, served since Gateway API v1.1.
+    grpc_routes: bool,
     /// ListenerSet (`v1` from Gateway API v1.5). Optional too, and never
     /// routed: watched, by the default instance only, to answer each one
     /// naming our Gateways with its refusal. Absent, there is no ListenerSet
@@ -827,6 +834,7 @@ impl GatewayApiSupport {
             core: true,
             tcp_routes: true,
             udp_routes: true,
+            grpc_routes: true,
             listener_sets: true,
             backend_tls_policies: true,
         }
@@ -845,12 +853,13 @@ impl GatewayApiSupport {
 /// Ingress-only mode for its lifetime.
 ///
 /// The optional kinds are probed too, and a **403 on them is fatal, not
-/// "absent"** — the v1.6.1 standard-channel bundle ships tcproutes/udproutes,
-/// listenersets and backendtlspolicies, so a ClusterRole that predates this
-/// grant answers 403 where the CRD is plainly installed. Reading that as
-/// absence would silently drop layer-4 routing on exactly the clusters that
-/// have it, leave every ListenerSet without the answer the Gateway API
-/// requires, and serve in cleartext the backends a BackendTLSPolicy closes.
+/// "absent"** — the v1.6.1 standard-channel bundle ships tcproutes,
+/// udproutes, grpcroutes, listenersets and backendtlspolicies, so a
+/// ClusterRole that predates this grant answers 403 where the CRD is plainly
+/// installed. Reading that as absence would silently drop that routing on
+/// exactly the clusters that have it, leave every ListenerSet without the
+/// answer the Gateway API requires, and serve in cleartext the backends a
+/// BackendTLSPolicy closes.
 ///
 /// `BackendTLSPolicy` is probed even when the required set is not served: it
 /// closes the Service ports an Ingress proxies to too, and a cluster with the
@@ -891,6 +900,7 @@ async fn gateway_api_available(client: &Client) -> Result<GatewayApiSupport> {
         core: true,
         tcp_routes: crd_served::<TcpRoute>(client).await?,
         udp_routes: crd_served::<UdpRoute>(client).await?,
+        grpc_routes: crd_served::<GrpcRoute>(client).await?,
         listener_sets: crd_served::<ListenerSet>(client).await?,
         backend_tls_policies,
     };
@@ -899,6 +909,7 @@ async fn gateway_api_available(client: &Client) -> Result<GatewayApiSupport> {
         .zip([
             support.tcp_routes,
             support.udp_routes,
+            support.grpc_routes,
             support.backend_tls_policies,
         ])
         .filter_map(|(kind, served)| (!served).then_some(*kind))
@@ -906,7 +917,7 @@ async fn gateway_api_available(client: &Client) -> Result<GatewayApiSupport> {
     if !absent.is_empty() {
         info!(
             ?absent,
-            "optional Gateway API CRDs are not installed; what they carry (TCP/UDP \
+            "optional Gateway API CRDs are not installed; what they carry (TCP/UDP and gRPC \
              routing, BackendTLSPolicy) is unavailable, the rest of the Gateway API is \
              unaffected"
         );
@@ -1152,6 +1163,7 @@ async fn reconcile(
         exposure: exposure.to_vec(),
         health_check: health_check_default(args),
         sozu_request_headers: sozu_request_headers(args),
+        h2c_prior_knowledge: args.sozu_h2c_prior_knowledge,
     };
     let policy_status_ready = policy_status_ready(&stores.config_maps);
     // The stores hand out `Arc`s to the cached objects; the builder borrows
@@ -1168,6 +1180,7 @@ async fn reconcile(
         reference_grants: stores.reference_grants.state(),
         tcp_routes: stores.tcp_routes.state(),
         udp_routes: stores.udp_routes.state(),
+        grpc_routes: stores.grpc_routes.state(),
         listener_sets: stores.listener_sets.state(),
         backend_tls_policies: stores.backend_tls_policies.state(),
         config_maps: stores.config_maps.state(),
@@ -1206,7 +1219,7 @@ async fn reconcile(
     for route in &out.routes {
         for parent in &route.parents {
             if !parent.problems.is_empty() {
-                warn!(namespace = %route.namespace, name = %route.name, gateway = %parent.gateway_name, problems = ?parent.problems, "httproute has problems");
+                warn!(kind = route.kind.as_str(), namespace = %route.namespace, name = %route.name, gateway = %parent.gateway_name, problems = ?parent.problems, "route has problems");
             }
         }
     }
@@ -1567,6 +1580,7 @@ async fn main() -> Result<()> {
     let (listener_sets, ls_w) = reflector::store();
     let (backend_tls_policies, btls_w) = reflector::store();
     let (config_maps, cm_w) = reflector::store();
+    let (grpc_routes, grpc_w) = reflector::store();
     let gw_api = gateway_api_available(&ops_client).await?;
     let gateway_api_enabled = gw_api.core;
     if gateway_api_enabled {
@@ -1622,6 +1636,17 @@ async fn main() -> Result<()> {
         } else {
             drop(udp_w);
         }
+        if gw_api.grpc_routes {
+            spawn_watch::<GrpcRoute>(
+                Api::all(client.clone()),
+                watch_all(),
+                grpc_w,
+                tx.clone(),
+                "grpcroute",
+            );
+        } else {
+            drop(grpc_w);
+        }
         if gw_api.listener_sets && answers_listener_sets {
             spawn_watch::<ListenerSet>(
                 Api::all(client.clone()),
@@ -1635,7 +1660,7 @@ async fn main() -> Result<()> {
         }
     } else {
         info!("Gateway API CRDs not found; running in Ingress-only mode");
-        drop((gc_w, gw_w, hr_w, rg_w, tcp_w, udp_w, ls_w));
+        drop((gc_w, gw_w, hr_w, rg_w, tcp_w, udp_w, grpc_w, ls_w));
     }
     // A BackendTLSPolicy closes the ports it targets (Sōzu has no TLS to
     // backends), so it must be watched wherever it is served, the rest of the
@@ -1696,6 +1721,7 @@ async fn main() -> Result<()> {
         reference_grants,
         tcp_routes,
         udp_routes,
+        grpc_routes,
         listener_sets,
         listener_sets_served: gateway_api_enabled && gw_api.listener_sets,
         backend_tls_policies,
@@ -1724,6 +1750,10 @@ async fn main() -> Result<()> {
             ready_when(gateway_api_enabled, &stores.reference_grants),
             ready_when(gateway_api_enabled && gw_api.tcp_routes, &stores.tcp_routes),
             ready_when(gateway_api_enabled && gw_api.udp_routes, &stores.udp_routes),
+            ready_when(
+                gateway_api_enabled && gw_api.grpc_routes,
+                &stores.grpc_routes
+            ),
             ready_when(
                 gateway_api_enabled && gw_api.listener_sets && answers_listener_sets,
                 &stores.listener_sets
@@ -1893,9 +1923,9 @@ async fn main() -> Result<()> {
                 // stream ending — fail fast rather than run blind.
                 //
                 // This covers the optional kinds as well as the core: installing
-                // TCPRoute, ListenerSet or BackendTLSPolicy under a live
-                // controller must not leave it blind to the kind for the rest of
-                // the process's life either.
+                // TCPRoute, GRPCRoute, ListenerSet or BackendTLSPolicy under a
+                // live controller must not leave it blind to the kind for the
+                // rest of the process's life either.
                 if gw_api != GatewayApiSupport::full() {
                     match gateway_api_available(&ops_client).await {
                         Ok(now) if now != gw_api => {
@@ -2601,6 +2631,7 @@ mod tests {
             core: true,
             tcp_routes: false,
             udp_routes: false,
+            grpc_routes: false,
             listener_sets: false,
             backend_tls_policies: false,
         };
@@ -2622,6 +2653,14 @@ mod tests {
             },
             GatewayApiSupport::full(),
         );
+        // Nor, on v1.0, a GRPCRoute `v1`.
+        assert_ne!(
+            GatewayApiSupport {
+                grpc_routes: false,
+                ..GatewayApiSupport::full()
+            },
+            GatewayApiSupport::full(),
+        );
         // Nor, before v1.4, a BackendTLSPolicy, whose watch closes ports.
         assert_ne!(
             GatewayApiSupport {
@@ -2636,6 +2675,7 @@ mod tests {
                 core: false,
                 tcp_routes: false,
                 udp_routes: false,
+                grpc_routes: false,
                 listener_sets: false,
                 backend_tls_policies: false,
             },
@@ -2684,6 +2724,25 @@ mod tests {
         Client::new(service, "default")
     }
 
+    /// GRPCRoute is optional: a cluster that does not serve it keeps every
+    /// other kind. A forbidden probe is never "absent": the chart grants the
+    /// kind, and reading a stale ClusterRole as absence would drop gRPC
+    /// routing on exactly the clusters that serve it.
+    #[tokio::test]
+    async fn grpc_routes_are_optional_and_a_forbidden_probe_is_fatal() {
+        let support = |missing, forbidden| async move {
+            gateway_api_available(&probe_client(missing, forbidden)).await
+        };
+        assert_eq!(
+            support(&["grpcroutes"], &[]).await.unwrap(),
+            GatewayApiSupport {
+                grpc_routes: false,
+                ..GatewayApiSupport::full()
+            }
+        );
+        assert!(support(&[], &["grpcroutes"]).await.is_err());
+    }
+
     /// BackendTLSPolicy closes Ingress backends too, so a cluster serving it
     /// without the rest of the Gateway API still watches it.
     #[tokio::test]
@@ -2707,6 +2766,7 @@ mod tests {
             "referencegrants",
             "tcproutes",
             "udproutes",
+            "grpcroutes",
             "listenersets",
             "backendtlspolicies",
         ];
@@ -2715,7 +2775,7 @@ mod tests {
             GatewayApiSupport::default()
         );
         assert_eq!(
-            support(&nothing[..7], &[]).await.unwrap(),
+            support(&nothing[..8], &[]).await.unwrap(),
             GatewayApiSupport {
                 backend_tls_policies: true,
                 ..GatewayApiSupport::default()

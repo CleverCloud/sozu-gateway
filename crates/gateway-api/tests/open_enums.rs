@@ -112,3 +112,36 @@ fn a_listener_set_page_survives_an_unknown_member() {
         Some(ListenerSetListenersAllowedRoutesNamespacesFrom::Unknown)
     ));
 }
+
+#[test]
+fn grpc_route_enums_are_open_too() {
+    // GRPCRoute's enums take the same post-processing as the other kinds': a
+    // filter type or a method match type from a newer CRD must land on
+    // `Unknown`, not fail the page.
+    use sozu_gw_gateway_api::grpcroute::{
+        GrpcRouteRulesFiltersType, GrpcRouteRulesMatchesMethodType,
+    };
+    use sozu_gw_gateway_api::GrpcRoute;
+    let route: GrpcRoute = serde_json::from_value(serde_json::json!({
+        "apiVersion": "gateway.networking.k8s.io/v1", "kind": "GRPCRoute",
+        "metadata": { "name": "r", "namespace": "demo" },
+        "spec": { "rules": [{
+            "filters": [{ "type": "AFilterFromAFutureRelease" }],
+            "matches": [{ "method": { "type": "AMatchFromAFutureRelease", "service": "s" } }]
+        }] }
+    }))
+    .expect("must parse");
+    let rules = route.spec.rules.expect("one rule");
+    assert!(matches!(
+        rules[0].filters.as_ref().expect("one filter")[0].r#type,
+        GrpcRouteRulesFiltersType::Unknown
+    ));
+    let method = rules[0].matches.as_ref().expect("one match")[0]
+        .method
+        .as_ref()
+        .expect("a method match");
+    assert!(matches!(
+        method.r#type,
+        Some(GrpcRouteRulesMatchesMethodType::Unknown)
+    ));
+}

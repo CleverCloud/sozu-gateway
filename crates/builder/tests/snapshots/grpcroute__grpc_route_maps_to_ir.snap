@@ -1,0 +1,156 @@
+---
+source: crates/builder/tests/grpcroute.rs
+expression: out.ir
+---
+{
+  "clusters": [
+    {
+      "id": "demo.api.8080.h2c",
+      "load_balancing": "RoundRobin",
+      "sticky_session": false,
+      "https_redirect": false,
+      "max_connections_per_ip": null,
+      "retry_after": null,
+      "http2": true
+    },
+    {
+      "id": "demo.grpc.8080",
+      "load_balancing": "RoundRobin",
+      "sticky_session": false,
+      "https_redirect": false,
+      "max_connections_per_ip": null,
+      "retry_after": null,
+      "http2": true
+    }
+  ],
+  "frontends": [
+    {
+      "hostname": "app.example.com",
+      "path": {
+        "Exact": "/pkg.Echo/Say"
+      },
+      "method": "POST",
+      "cluster_id": "demo.grpc.8080",
+      "tls": false,
+      "listener": "0.0.0.0:80",
+      "filters": {
+        "header_mods": [
+          {
+            "on": "Request",
+            "key": "X-Tenant",
+            "value": null
+          },
+          {
+            "on": "Request",
+            "key": "X-Tenant",
+            "value": "a"
+          }
+        ],
+        "redirect": null,
+        "rewrite": null
+      },
+      "path_only": true
+    },
+    {
+      "hostname": "app.example.com",
+      "path": {
+        "Exact": "/pkg.Echo/Say"
+      },
+      "method": "POST",
+      "cluster_id": "demo.grpc.8080",
+      "tls": true,
+      "listener": "0.0.0.0:443",
+      "filters": {
+        "header_mods": [
+          {
+            "on": "Request",
+            "key": "X-Tenant",
+            "value": null
+          },
+          {
+            "on": "Request",
+            "key": "X-Tenant",
+            "value": "a"
+          }
+        ],
+        "redirect": null,
+        "rewrite": null
+      },
+      "path_only": true
+    },
+    {
+      "hostname": "app.example.com",
+      "path": {
+        "Prefix": "/pkg.Other"
+      },
+      "method": null,
+      "cluster_id": "demo.api.8080.h2c",
+      "tls": false,
+      "listener": "0.0.0.0:80",
+      "filters": {
+        "header_mods": [],
+        "redirect": null,
+        "rewrite": null
+      },
+      "header_matches": [
+        {
+          "name": "version",
+          "kind": {
+            "Exact": "two"
+          }
+        }
+      ],
+      "path_only": true
+    },
+    {
+      "hostname": "app.example.com",
+      "path": {
+        "Prefix": "/pkg.Other"
+      },
+      "method": null,
+      "cluster_id": "demo.api.8080.h2c",
+      "tls": true,
+      "listener": "0.0.0.0:443",
+      "filters": {
+        "header_mods": [],
+        "redirect": null,
+        "rewrite": null
+      },
+      "header_matches": [
+        {
+          "name": "version",
+          "kind": {
+            "Exact": "two"
+          }
+        }
+      ],
+      "path_only": true
+    }
+  ],
+  "backends": [
+    {
+      "cluster_id": "demo.api.8080.h2c",
+      "backend_id": "demo.api.8080.h2c#10.0.0.2:3000",
+      "address": "10.0.0.2:3000",
+      "weight": null
+    },
+    {
+      "cluster_id": "demo.grpc.8080",
+      "backend_id": "demo.grpc.8080#10.0.0.1:3000",
+      "address": "10.0.0.1:3000",
+      "weight": null
+    }
+  ],
+  "certificates": [
+    {
+      "listener": "0.0.0.0:443",
+      "certificate": "-----BEGIN CERTIFICATE-----\nMIIBpTCCAUugAwIBAgIUblpeGr9XPTD3zeWWYEbu7sgjXmcwCgYIKoZIzj0EAwIw\nGjEYMBYGA1UEAwwPYXBwLmV4YW1wbGUuY29tMB4XDTI2MDYyMjE0MDUwNVoXDTM2\nMDYxOTE0MDUwNVowGjEYMBYGA1UEAwwPYXBwLmV4YW1wbGUuY29tMFkwEwYHKoZI\nzj0CAQYIKoZIzj0DAQcDQgAEBaLuu0lVhUXnh/SamgpEpAGfxr27/9FWrR0p9stl\nnSZemaqqSkQEok1z+P0eZQr/x7iomhVmPmt6+ZVFs1EkoaNvMG0wHQYDVR0OBBYE\nFP3kqoLsEYsh7+Vd4ri4jzL3ed2bMB8GA1UdIwQYMBaAFP3kqoLsEYsh7+Vd4ri4\njzL3ed2bMA8GA1UdEwEB/wQFMAMBAf8wGgYDVR0RBBMwEYIPYXBwLmV4YW1wbGUu\nY29tMAoGCCqGSM49BAMCA0gAMEUCIQDIFfl1wLYPICltOZ8OWVWsjmH2h0zOiXYU\naPKjr9jyPwIgXp854lfa4ccn6OAmdanaiutMxYV8CuWsGKycTOy2K6s=\n-----END CERTIFICATE-----",
+      "chain": [],
+      "key": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg02uAvP3KOMuLqXiP\nxZGEZUK0+ggXy1aAIBM2L366tsmhRANCAAQFou67SVWFReeH9JqaCkSkAZ/Gvbv/\n0VatHSn2y2WdJl6ZqqpKRASiTXP4/R5lCv/HuKiaFWY+a3r5lUWzUSSh\n-----END PRIVATE KEY-----\n",
+      "names": [
+        "app.example.com"
+      ]
+    }
+  ],
+  "l4_frontends": []
+}

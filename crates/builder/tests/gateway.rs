@@ -1449,6 +1449,8 @@ fn losing_route_parent_is_not_accepted_with_route_collision_reason() {
         .expect("winning route present");
     assert!(winner.parents[0].accepted, "the winner stays clean");
     assert!(winner.parents[0].problems.is_empty());
+    // attachedRoutes counts the routes Accepted on the listener: the winner.
+    assert_eq!(out.gateways[0].listeners[0].attached_routes, 1);
 }
 
 #[test]
@@ -1524,6 +1526,14 @@ fn collision_lands_on_the_parent_ref_that_produced_the_frontend() {
         key_only: false,
         kind_twin: false,
     }));
+    // Each listener counts the parents Accepted on it: `a` the route, `b`
+    // the redirect only.
+    let attached: Vec<(&str, i32)> = out.gateways[0]
+        .listeners
+        .iter()
+        .map(|l| (l.name.as_str(), l.attached_routes))
+        .collect();
+    assert_eq!(attached, [("a", 1), ("b", 1)]);
 }
 
 #[test]

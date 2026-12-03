@@ -62,7 +62,7 @@ use sozu_gw_builder::{
 use sozu_gw_gateway_api::gateway::{GatewayStatusAddresses, GatewayStatusListenersSupportedKinds};
 use sozu_gw_gateway_api::gatewayclass::GatewayClassStatusSupportedFeatures;
 use sozu_gw_gateway_api::{
-    BackendTlsPolicy, Gateway, GatewayClass, HttpRoute, ListenerSet, TcpRoute, UdpRoute,
+    BackendTlsPolicy, Gateway, GatewayClass, GrpcRoute, HttpRoute, ListenerSet, TcpRoute, UdpRoute,
 };
 
 const GW_GROUP: &str = "gateway.networking.k8s.io";
@@ -234,6 +234,9 @@ pub async fn write_status(
             }
             RouteKind::UdpRoute => {
                 write_route::<UdpRoute>(client, controller_name, update, scope).await
+            }
+            RouteKind::GrpcRoute => {
+                write_route::<GrpcRoute>(client, controller_name, update, scope).await
             }
         };
         if let Err(e) = written {
@@ -1417,6 +1420,7 @@ macro_rules! impl_route_parents {
 impl_route_parents!(HttpRoute);
 impl_route_parents!(TcpRoute);
 impl_route_parents!(UdpRoute);
+impl_route_parents!(GrpcRoute);
 
 /// The `status.parents[]` we want on a route: every entry owned by another
 /// controller or Gateway instance kept as read, plus our resolved parents,
@@ -1597,7 +1601,7 @@ pub fn route_updates(
         .iter()
         .map(|r| ((r.kind, r.namespace.as_str(), r.name.as_str()), r))
         .collect();
-    // One call per kind: `collect` is generic over the route type, and the three
+    // One call per kind: `collect` is generic over the route type, and the
     // kopium-generated types share no trait to iterate them together.
     let mut updates = Vec::new();
     collect(
@@ -1619,6 +1623,14 @@ pub fn route_updates(
     collect(
         &inputs.udp_routes,
         RouteKind::UdpRoute,
+        &index,
+        controller_name,
+        scope,
+        &mut updates,
+    );
+    collect(
+        &inputs.grpc_routes,
+        RouteKind::GrpcRoute,
         &index,
         controller_name,
         scope,
@@ -3247,9 +3259,12 @@ mod tests {
     /// in place: `Accepted: True` on a route no longer served. A tenant sets
     /// the diagnostics' length: here five matches, each refused for a header
     /// regex Sōzu cannot compile, whose diagnostic quotes the 4 KiB pattern
-    /// and underlines it. Every match refused rejects the route with the five
-    /// in `Accepted`; beside a rule to a missing Service the route stays
-    /// accepted with them in `ResolvedRefs`, and rule 0 in `PartiallyInvalid`.
+    /// and underlines it, five of them past that limit unclipped. The builder
+    /// holds each to an Event note's budget, cut and marked, and the message
+    /// built from them stays within its own. Every match refused rejects the
+    /// route with the five in `Accepted`; beside a rule to a missing Service
+    /// the route stays accepted with them in `ResolvedRefs`, and rule 0 in
+    /// `PartiallyInvalid`.
     #[test]
     fn route_condition_messages_stay_bounded_whatever_the_diagnostics() {
         fn object<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> Arc<T> {
@@ -3316,8 +3331,17 @@ mod tests {
             };
             let out = sozu_gw_builder::build(&sozu_gw_builder::BuildConfig::default(), &inputs);
             let problems = &out.routes[0].parents[0].problems;
-            let diagnostics: usize = problems.iter().map(|p| p.to_string().chars().count()).sum();
-            assert!(diagnostics > 32_768, "past the CRD's limit: {diagnostics}");
+            // Each refusal quotes the 4 KiB pattern twice: the builder cuts it
+            // to an Event note's budget, and marks the cut.
+            let refusals: Vec<String> = problems
+                .iter()
+                .filter(|p| matches!(p, Problem::HeaderMatchRefused { .. }))
+                .map(Problem::to_string)
+                .collect();
+            assert_eq!(refusals.len(), 5);
+            for note in &refusals {
+                assert!(note.len() <= 900 && note.ends_with('…'), "{note}");
+            }
             let scope = GatewayScope::default();
             let parents = route_parents(controller, &out.routes[0], &[], Some(1), &scope);
             let entry = &parents[0];
@@ -4252,6 +4276,42 @@ mod tests {
     }
 
     #[test]
+    fn a_grpc_route_gets_its_own_result_beside_an_http_route_of_its_name() {
+        // One name, two kinds, two objects: each must be written its own
+        // result, never the other's.
+        let controller = "sozu.io/gateway-controller";
+        let scope = GatewayScope::default();
+        let http = route(vec![parent(Some("http"), true)]);
+        let mut grpc = route(vec![parent(Some("https"), false)]);
+        grpc.kind = RouteKind::GrpcRoute;
+        let object = |kind: &str| {
+            json!({
+                "apiVersion": "gateway.networking.k8s.io/v1", "kind": kind,
+                "metadata": {"namespace": http.namespace, "name": http.name, "generation": 1},
+                "spec": {"parentRefs": [{"name": "gw"}]}
+            })
+        };
+        let mut inputs = Inputs::default();
+        inputs.http_routes.push(Arc::new(
+            serde_json::from_value(object("HTTPRoute")).unwrap(),
+        ));
+        inputs.grpc_routes.push(Arc::new(
+            serde_json::from_value(object("GRPCRoute")).unwrap(),
+        ));
+        let updates = route_updates(&[http.clone(), grpc.clone()], &inputs, controller, &scope);
+        assert_eq!(updates.len(), 2);
+        let of = |kind| {
+            updates
+                .iter()
+                .find(|u| u.route.kind == kind)
+                .map(|u| &u.route)
+                .expect("an update per kind")
+        };
+        assert_eq!(of(RouteKind::HttpRoute), &http);
+        assert_eq!(of(RouteKind::GrpcRoute), &grpc);
+    }
+
+    #[test]
     fn cluster_ip_addresses_are_internal_and_pending_load_balancers_stay_pending() {
         let mut service: Service = serde_json::from_value(json!({
             "spec":{"type":"ClusterIP","clusterIP":"10.0.0.10","clusterIPs":["10.0.0.10","fd00::10"]}
@@ -4326,6 +4386,7 @@ mod tests {
                     // one of them must send the version it read.
                     let versioned = gateway
                         || state.object["kind"] == "HTTPRoute"
+                        || state.object["kind"] == "GRPCRoute"
                         || state.object["kind"] == "GatewayClass"
                         || state.object["kind"] == "ListenerSet"
                         || state.object["kind"] == "BackendTLSPolicy";
@@ -4471,6 +4532,77 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(state.lock().unwrap().patches, 0);
+    }
+
+    /// A GRPCRoute's status goes through the same raw read-merge-write as an
+    /// HTTPRoute's: another controller's entry and a foreign condition in our
+    /// own entry are kept byte for byte, a dropped rule writes
+    /// `PartiallyInvalid`, the write sends the version it read, and a second
+    /// pass is a no-op.
+    #[tokio::test]
+    async fn a_grpc_route_status_is_merged_like_an_http_routes() {
+        let controller = "sozu.io/gateway-controller";
+        let theirs = json!({
+            "controllerName": "example.net/other",
+            "parentRef": { "group": GW_GROUP, "kind": "Gateway", "name": "other-gw",
+                           "namespace": "demo" },
+            "conditions": [foreign_condition("Accepted", 1)]
+        });
+        let ours = json!({
+            "controllerName": controller,
+            "parentRef": { "group": GW_GROUP, "kind": "Gateway", "name": "gw",
+                           "namespace": "sozu-system" },
+            "conditions": [foreign_condition("example.net/Policy", 1)]
+        });
+        let mut object = current_route();
+        object["kind"] = json!("GRPCRoute");
+        object["status"]["parents"] = json!([theirs.clone(), ours]);
+        let (client, state) = mock_client(object, false, false);
+        let mut partly = parent(None, true);
+        partly.dropped_rules = vec![dropped(1, None)];
+        let mut grpc = route(vec![partly]);
+        grpc.kind = RouteKind::GrpcRoute;
+        let update = RouteStatusUpdate {
+            route: grpc,
+            generation: Some(1),
+        };
+        write_route::<GrpcRoute>(&client, controller, &update, &GatewayScope::default())
+            .await
+            .unwrap();
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(state.patches, 1);
+            let parents = state.object["status"]["parents"].as_array().unwrap();
+            assert_eq!(parents.len(), 2, "{parents:?}");
+            assert_eq!(
+                parents[0], theirs,
+                "another controller's entry, byte for byte"
+            );
+            let types: Vec<&str> = parents[1]["conditions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|c| c["type"].as_str())
+                .collect();
+            assert_eq!(
+                types,
+                [
+                    "example.net/Policy",
+                    "Accepted",
+                    "ResolvedRefs",
+                    "PartiallyInvalid"
+                ]
+            );
+            assert_eq!(
+                parents[1]["conditions"][0],
+                foreign_condition("example.net/Policy", 1),
+                "a foreign condition in our entry, byte for byte"
+            );
+        }
+        write_route::<GrpcRoute>(&client, controller, &update, &GatewayScope::default())
+            .await
+            .unwrap();
+        assert_eq!(state.lock().unwrap().patches, 1, "a second pass is a no-op");
     }
 
     fn current_gateway() -> serde_json::Value {

@@ -18,13 +18,19 @@
 //!
 //! Which ports: every TCP port a target names (`sectionName`, a port name)
 //! or, without one, every TCP port of the Service; a policy applies to TCP
-//! traffic only. A port is closed when an HTTP(S) frontend, Ingress or
-//! HTTPRoute, proxies to it: those are the connections the Gateway opens. A
+//! traffic only. A port is closed when an HTTP(S) frontend, Ingress,
+//! HTTPRoute or GRPCRoute, proxies to it: those are the connections the
+//! Gateway opens. Closing goes by cluster: each cluster such a frontend names
+//! is emptied. A GRPCRoute reaches a port that does not declare
+//! `kubernetes.io/h2c` through a cluster of its own over the same pods, the
+//! port's `.h2c` variant (`gateway::grpc::cluster_variant`), found by its
+//! port (`gateway::grpc::port_cluster`); the port's own cluster is closed only
+//! when an Ingress or HTTPRoute (or a GRPCRoute to an h2c port) names it. A
 //! TCPRoute forwards the client's bytes, TLS included, and terminates
-//! nothing, so a port that only layer-4 routes reach is left alone. One
-//! Service port is one cluster whatever the route kind, though, so a
-//! single-backendRef TCPRoute sharing a closed port loses its backends too,
-//! and is told. A weighted TCPRoute or UDPRoute rule forwards through a
+//! nothing, so a port that only layer-4 routes reach is left alone. A
+//! single-backendRef TCPRoute shares the port's own cluster whatever the
+//! route kind, though, so it loses its backends too when that cluster is
+//! closed, and is told. A weighted TCPRoute or UDPRoute rule forwards through a
 //! cluster of its own instead, which pools the endpoints of its Service ports
 //! and is no port's cluster: no HTTP(S) frontend shares it, so a policy never
 //! closes it, and the rule keeps forwarding, untold, as on a port only
@@ -65,7 +71,7 @@ use sozu_gw_gateway_api::backendtlspolicy::{
 use sozu_gw_gateway_api::BackendTlsPolicy;
 use sozu_gw_ir as ir;
 
-use crate::gateway::L4Carrier;
+use crate::gateway::{grpc, L4Carrier};
 use crate::{
     meta_nn, obj_uid, owner_claim, port_cluster_id, port_protocol, FrontendSource, Index,
     IngressResult, Inputs, Problem, RouteKind, RouteParentResult, RouteResult, SourcedFrontend,
@@ -531,7 +537,8 @@ fn report(problems: &mut Vec<Problem>, problem: Problem) {
 }
 
 /// Drop a `kubernetes.io/wss` report, which says its port is still sent
-/// cleartext HTTP/1.1, where a closing report of the same port contradicts it
+/// cleartext (HTTP/1.1, or HTTP/2 from a GRPCRoute), where a closing report
+/// of the same port contradicts it
 /// — unless `still_open(name, port)`: the wss report names the backendRef
 /// alone, and one route may reach Services of that name in two namespaces,
 /// one closed and one not.
@@ -552,6 +559,7 @@ fn supersede_wss(problems: &mut Vec<Problem>, still_open: impl Fn(&str, i32) -> 
         .iter()
         .map(|p| {
             matches!(p, Problem::UnsupportedAppProtocol { service, port, .. }
+                | Problem::UnsupportedGrpcAppProtocol { service, port, .. }
                 if closed.contains(&(service.as_str(), *port)) && !still_open(service, *port))
         })
         .collect();
@@ -722,11 +730,12 @@ pub(crate) fn settle_backend_tls_policies(
             .entry((r.namespace.clone(), r.name.clone()))
             .or_insert(i);
     }
-    let mut route_at: BTreeMap<(String, String), usize> = BTreeMap::new();
+    // Keyed by kind too: an HTTPRoute and a GRPCRoute may share a name.
+    let mut route_at: BTreeMap<(RouteKind, String, String), usize> = BTreeMap::new();
     for (i, r) in routes.iter().enumerate() {
-        if r.kind == RouteKind::HttpRoute {
+        if matches!(r.kind, RouteKind::HttpRoute | RouteKind::GrpcRoute) {
             route_at
-                .entry((r.namespace.clone(), r.name.clone()))
+                .entry((r.kind, r.namespace.clone(), r.name.clone()))
                 .or_insert(i);
         }
     }
@@ -757,8 +766,12 @@ pub(crate) fn settle_backend_tls_policies(
             }
         }
     };
+    // The clusters closed, as frontends name them: a port's own, or the
+    // `.h2c` variant a GRPCRoute reaches it through, each looked up in
+    // `closers` by its port (`grpc::port_cluster`), never indexed.
     let mut shut: BTreeSet<String> = BTreeSet::new();
-    // (route, parent) -> the clusters its frontends reach that stay open.
+    // (route, parent) -> the Service ports its frontends reach that stay
+    // open, by port cluster id.
     let mut open: BTreeMap<(usize, usize), BTreeSet<&str>> = BTreeMap::new();
     // The kept frontends and the identical ones folded into them: Sōzu holds
     // one route for both, and its connections are each owner's. A redirect
@@ -771,7 +784,10 @@ pub(crate) fn settle_backend_tls_policies(
         let Some(cluster_id) = sf.frontend.cluster_id.as_deref() else {
             continue;
         };
-        let closed = closers.get(cluster_id);
+        // The Service port a GRPCRoute's `.h2c` variant stands for: the
+        // maps here are keyed by port, and the variant is closed with it.
+        let port_cluster = grpc::port_cluster(cluster_id);
+        let closed = closers.get(port_cluster);
         if closed.is_some() {
             shut.insert(cluster_id.to_string());
         }
@@ -784,7 +800,8 @@ pub(crate) fn settle_backend_tls_policies(
                     report(&mut results[i].problems, problem(closed, false));
                 }
             }
-            FrontendSource::HttpRoute {
+            FrontendSource::Route {
+                kind,
                 namespace,
                 name,
                 gateway_namespace,
@@ -796,10 +813,10 @@ pub(crate) fn settle_backend_tls_policies(
                 if let Some(closed) = closed {
                     reach(closed.by.as_slice(), gateway, true);
                 }
-                if let Some(stray) = strays.get(cluster_id) {
+                if let Some(stray) = strays.get(port_cluster) {
                     reach(stray.as_slice(), gateway, false);
                 }
-                let Some(&i) = route_at.get(&(namespace.clone(), name.clone())) else {
+                let Some(&i) = route_at.get(&(*kind, namespace.clone(), name.clone())) else {
                     continue;
                 };
                 let Some(pi) = routes[i].parents.iter().position(|p| {
@@ -815,7 +832,7 @@ pub(crate) fn settle_backend_tls_policies(
                     report(&mut parent.problems, problem(closed, false));
                     fail_resolved_refs(parent);
                 } else {
-                    open.entry((i, pi)).or_default().insert(cluster_id);
+                    open.entry((i, pi)).or_default().insert(port_cluster);
                 }
             }
         }
@@ -869,14 +886,16 @@ pub(crate) fn settle_backend_tls_policies(
     for (i, route) in routes.iter_mut().enumerate() {
         for (pi, parent) in route.parents.iter_mut().enumerate() {
             let open = open.get(&(i, pi));
-            let both = parent
+            let both = parent.problems.iter().any(|p| {
+                matches!(
+                    p,
+                    Problem::UnsupportedAppProtocol { .. }
+                        | Problem::UnsupportedGrpcAppProtocol { .. }
+                )
+            }) && parent
                 .problems
                 .iter()
-                .any(|p| matches!(p, Problem::UnsupportedAppProtocol { .. }))
-                && parent
-                    .problems
-                    .iter()
-                    .any(|p| matches!(p, Problem::BackendTlsPolicyUnsupported { .. }));
+                .any(|p| matches!(p, Problem::BackendTlsPolicyUnsupported { .. }));
             if !both {
                 continue;
             }

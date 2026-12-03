@@ -267,8 +267,8 @@ official **v1.7.0** suite: all five Gateway profiles with every non-mesh extende
 has a test declared, an exploratory map rather than a submittable report, then two focused runs
 ([record](conformance/gateway-http-tls-grpc-tcp-udp_crd-v1.7.0_2026-12-01.md)). Core:
 GATEWAY-HTTP **23 / 40**, TCP **18 / 20**, UDP **18 / 21**, and TLS 12 / 21 and GRPC 11 / 17 on
-Gateway-level tests only (TLSRoute and GRPCRoute are not implemented, and one TLS pass is
-vacuous); every profile's result is `failure`. On the v1.6.2 suite the same controller and Sōzu
+Gateway-level tests only (TLSRoute is not implemented, nor was GRPCRoute at that commit, and one
+TLS pass is vacuous); every profile's result is `failure`. On the v1.6.2 suite the same controller and Sōzu
 scored GATEWAY-HTTP **23 / 37** core and 2 / 3 extended, TCP 17 / 19 and UDP 19 / 20 on
 2026-11-27 ([report](conformance/gateway-http-tcp-udp_crd-v1.6.2_2026-11-27.yaml)), the failed set
 of the 2026-11-23 run on Sōzu 2.3.2

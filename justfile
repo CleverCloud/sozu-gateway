@@ -54,15 +54,19 @@ chart-lint:
     helm template {{HELM_RELEASE}} {{CHART}} > /dev/null
     helm template {{HELM_RELEASE}} {{CHART}} --set rbac.allowStatusWrites=true > /dev/null
     helm template {{HELM_RELEASE}} {{CHART}} --set replicaCount=1 > /dev/null
-    # The controller probes ListenerSet and BackendTLSPolicy at startup (the
-    # last even without the core kinds) and a 403 there is fatal, so the grants
-    # must ship with the watches; their status writes ride the status flag.
+    # The controller probes ListenerSet, GRPCRoute and BackendTLSPolicy at
+    # startup (the last even without the core kinds) and a 403 there is fatal,
+    # so the grants must ship with the watches; their status writes ride the
+    # status flag.
     helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/rbac.yaml | grep -qx '      - listenersets'
     helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/rbac.yaml | grep -qx '      - listenersets/status'
     out="$(helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/rbac.yaml --set rbac.allowGatewayStatusWrites=false)" && ! printf '%s\n' "$out" | grep -q 'listenersets/status'
     helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/rbac.yaml | grep -qx '      - backendtlspolicies'
     helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/rbac.yaml | grep -qx '      - backendtlspolicies/status'
     out="$(helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/rbac.yaml --set rbac.allowGatewayStatusWrites=false)" && ! printf '%s\n' "$out" | grep -q 'backendtlspolicies/status'
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/rbac.yaml | grep -qx '      - grpcroutes'
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/rbac.yaml | grep -qx '      - grpcroutes/status'
+    out="$(helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/rbac.yaml --set rbac.allowGatewayStatusWrites=false)" && ! printf '%s\n' "$out" | grep -q 'grpcroutes/status'
     # Timeouts: non-default values, and the HSTS sub-table they share a file with.
     helm template {{HELM_RELEASE}} {{CHART}} --set sozu.timeouts.front=45 --set sozu.timeouts.request=8 > /dev/null
     helm template {{HELM_RELEASE}} {{CHART}} --set sozu.hardening.hsts.enabled=true > /dev/null
@@ -143,8 +147,9 @@ chart-lint:
     helm template {{HELM_RELEASE}} {{CHART}} --set sozu.hardening.sozuIdHeader=X-Trace-Id | grep -A1 SOZU_GW_SOZU_ID_HEADER | grep -q '"X-Trace-Id"'
     helm template {{HELM_RELEASE}} {{CHART}} --set sozu.hardening.sendXRealIp=true | grep -q SOZU_GW_SOZU_X_REAL_IP
     helm template {{HELM_RELEASE}} {{CHART}} --set sozu.hardening.elideXRealIp=true | grep -q SOZU_GW_SOZU_X_REAL_IP
-    # GatewayClass status claims h2c only with prior knowledge on, so the
-    # controller hears the same value Sōzu's listeners are rendered from.
+    # GatewayClass status claims h2c, and HTTP listeners admit GRPCRoutes, only
+    # with prior knowledge on, so the controller hears the same value Sōzu's
+    # listeners are rendered from.
     ! helm template {{HELM_RELEASE}} {{CHART}} | grep -q SOZU_GW_SOZU_H2C_PRIOR_KNOWLEDGE
     ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.h2cPriorKnowledge=null | grep -q SOZU_GW_SOZU_H2C_PRIOR_KNOWLEDGE
     helm template {{HELM_RELEASE}} {{CHART}} --set sozu.h2cPriorKnowledge=true | grep -A1 SOZU_GW_SOZU_H2C_PRIOR_KNOWLEDGE | grep -q '"true"'

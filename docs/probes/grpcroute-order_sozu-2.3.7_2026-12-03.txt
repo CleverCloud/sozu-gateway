@@ -1,0 +1,143 @@
+# Provenance: the commit named below (ccb8927) is this change after its first review; it was amended since and is
+# not in the published history. The builder of the commit that adds this file emits the same frontends, clusters and
+# reports for every step below. "Before this change" and "the shape this controller emitted before" mean this
+# change's first revision, which compiled an Exact service and method without the method; master serves no GRPCRoute.
+# grpc_order_probe against the sozu 2.3.7 release binary, 2026-12-03
+# Questions: (1) does an Exact GRPCRoute service+method match keep its calls from a service-wide match of
+# the same service, to another backend, whichever of the two Sōzu learns first and after its workers are
+# forked again — as this controller now compiles it (an Exact path regex naming `POST`), and as it compiled it
+# before (the same regex, no method); (2) what a gRPC client gets from a rule this controller sends to the
+# cluster without backends (an ExtensionRef filter, a missing Service), beside a catch-all.
+# Sōzu: `sozu 2.3.7 () +jemallocator +crypto-ring`, run locally as `sozu start -c config.toml`: 2 workers,
+# worker_automatic_restart, buffer_size 16_393, connect_timeout 2; one listener, HTTP 0.0.0.0:28881 with
+# `h2c_prior_knowledge = true`. Sōzu was restarted (fresh state) between scenarios.
+# Probe: ad hoc, a Rust example (grpc_order_probe.rs, built on ccb8927, source not in this repository) that
+# builds GatewayClass + Gateway (listener `http` 80 → bind 28881) + the GRPCRoutes a step names + two
+# Services/EndpointSlices, with BuildConfig { h2c_prior_knowledge: true }, and applies
+# `translator::reconcile(IR of the previous step, IR of this step)` through `SozuAgent::apply`: each step is
+# an incremental add, in the order listed. `nopost` strips the method from every frontend before translating.
+# Routes (namespace demo, parentRef gw, hostnames [app.example.com]):
+#   exact     (2025-01-01) method {service: grpc.health.v1.Health, method: Check} -> svc-v1
+#   service   (2026-01-01) method {service: grpc.health.v1.Health}               -> svc-v2
+#   fallback  (2024-01-01) no matches                                            -> svc-v2
+#   extension (2026-02-01) method {service: pkg.Guarded, method: Check}, ExtensionRef filter -> svc-v1
+#   missing   (2026-03-01) method {service: pkg.Missing, method: Check}          -> Service `nope` (absent)
+#   svc-v1 = 127.0.0.1:28891, port without appProtocol; svc-v2 = 127.0.0.1:28892, appProtocol kubernetes.io/h2c
+# Backends and client: the grpc-go v1.84.0 program of grpcroute_sozu-2.3.7_2026-12-03.txt (`server` stamps
+# `backend: <name>` and answers an unknown method UNIMPLEMENTED itself); `client` dials 127.0.0.1:28881 by
+# prior knowledge, authority app.example.com, one fresh connection per call; `[fresh]` counts the calls after
+# the last step, `[reforked]` after both workers were killed (-9) and forked again by the main process, which
+# feeds a new worker its state in route-key order.
+
+== exact first, service-wide added later (this change, exact named POST)
+step - -> exact
+  GRPCRoute exact: accepted=true (Accepted) resolved=true (ResolvedRefs) problems=[]
+  frontend app.example.com Exact("/grpc.health.v1.Health/Check") method=Some("POST") -> Some("demo.svc-v1.8080.h2c")
+  cluster demo.svc-v1.8080.h2c http2=true backends=1
+  applied 3 requests
+step exact -> exact,service
+  GRPCRoute exact: accepted=true (Accepted) resolved=true (ResolvedRefs) problems=[]
+  GRPCRoute exact: accepted=true (Accepted) resolved=true (ResolvedRefs) problems=[]
+  GRPCRoute service: accepted=true (Accepted) resolved=true (ResolvedRefs) problems=[]
+  frontend app.example.com Exact("/grpc.health.v1.Health/Check") method=Some("POST") -> Some("demo.svc-v1.8080.h2c")
+  frontend app.example.com Prefix("/grpc.health.v1.Health") method=None -> Some("demo.svc-v2.8080")
+  cluster demo.svc-v1.8080.h2c http2=true backends=1
+  cluster demo.svc-v2.8080 http2=true backends=1
+  applied 3 requests
+  [fresh]      10 method=/grpc.health.v1.Health/Check code=OK backend="v1"
+  [fresh]       4 method=/grpc.health.v1.Health/Other code=Unimplemented backend="v2"
+  killing workers: 1122221 1122222
+  workers now: 1122375 1122376
+  [reforked]      10 method=/grpc.health.v1.Health/Check code=OK backend="v1"
+  [reforked]       4 method=/grpc.health.v1.Health/Other code=Unimplemented backend="v2"
+== service-wide first, exact added later (this change)
+step - -> service
+  GRPCRoute service: accepted=true (Accepted) resolved=true (ResolvedRefs) problems=[]
+  frontend app.example.com Prefix("/grpc.health.v1.Health") method=None -> Some("demo.svc-v2.8080")
+  cluster demo.svc-v2.8080 http2=true backends=1
+  applied 3 requests
+step service -> exact,service
+  GRPCRoute service: accepted=true (Accepted) resolved=true (ResolvedRefs) problems=[]
+  GRPCRoute exact: accepted=true (Accepted) resolved=true (ResolvedRefs) problems=[]
+  GRPCRoute service: accepted=true (Accepted) resolved=true (ResolvedRefs) problems=[]
+  frontend app.example.com Exact("/grpc.health.v1.Health/Check") method=Some("POST") -> Some("demo.svc-v1.8080.h2c")
+  frontend app.example.com Prefix("/grpc.health.v1.Health") method=None -> Some("demo.svc-v2.8080")
+  cluster demo.svc-v1.8080.h2c http2=true backends=1
+  cluster demo.svc-v2.8080 http2=true backends=1
+  applied 3 requests
+  [fresh]      10 method=/grpc.health.v1.Health/Check code=OK backend="v1"
+  [fresh]       4 method=/grpc.health.v1.Health/Other code=Unimplemented backend="v2"
+  killing workers: 1122577 1122578
+  workers now: 1122716 1122717
+  [reforked]      10 method=/grpc.health.v1.Health/Check code=OK backend="v1"
+  [reforked]       4 method=/grpc.health.v1.Health/Other code=Unimplemented backend="v2"
+== exact first, service-wide added later (method stripped: the shape before this change)
+step - -> exact (nopost)
+  GRPCRoute exact: accepted=true (Accepted) resolved=true (ResolvedRefs) problems=[]
+  frontend app.example.com Exact("/grpc.health.v1.Health/Check") method=None -> Some("demo.svc-v1.8080.h2c")
+  cluster demo.svc-v1.8080.h2c http2=true backends=1
+  applied 3 requests
+step exact -> exact,service (nopost)
+  GRPCRoute exact: accepted=true (Accepted) resolved=true (ResolvedRefs) problems=[]
+  GRPCRoute exact: accepted=true (Accepted) resolved=true (ResolvedRefs) problems=[]
+  GRPCRoute service: accepted=true (Accepted) resolved=true (ResolvedRefs) problems=[]
+  frontend app.example.com Exact("/grpc.health.v1.Health/Check") method=None -> Some("demo.svc-v1.8080.h2c")
+  frontend app.example.com Prefix("/grpc.health.v1.Health") method=None -> Some("demo.svc-v2.8080")
+  cluster demo.svc-v1.8080.h2c http2=true backends=1
+  cluster demo.svc-v2.8080 http2=true backends=1
+  applied 3 requests
+  [fresh]      10 method=/grpc.health.v1.Health/Check code=OK backend="v2"
+  [fresh]       4 method=/grpc.health.v1.Health/Other code=Unimplemented backend="v2"
+  killing workers: 1122929 1122930
+  workers now: 1123099 1123100
+  [reforked]      10 method=/grpc.health.v1.Health/Check code=OK backend="v1"
+  [reforked]       4 method=/grpc.health.v1.Health/Other code=Unimplemented backend="v2"
+== service-wide first, exact added later (method stripped)
+step - -> service (nopost)
+  GRPCRoute service: accepted=true (Accepted) resolved=true (ResolvedRefs) problems=[]
+  frontend app.example.com Prefix("/grpc.health.v1.Health") method=None -> Some("demo.svc-v2.8080")
+  cluster demo.svc-v2.8080 http2=true backends=1
+  applied 3 requests
+step service -> exact,service (nopost)
+  GRPCRoute service: accepted=true (Accepted) resolved=true (ResolvedRefs) problems=[]
+  GRPCRoute exact: accepted=true (Accepted) resolved=true (ResolvedRefs) problems=[]
+  GRPCRoute service: accepted=true (Accepted) resolved=true (ResolvedRefs) problems=[]
+  frontend app.example.com Exact("/grpc.health.v1.Health/Check") method=None -> Some("demo.svc-v1.8080.h2c")
+  frontend app.example.com Prefix("/grpc.health.v1.Health") method=None -> Some("demo.svc-v2.8080")
+  cluster demo.svc-v1.8080.h2c http2=true backends=1
+  cluster demo.svc-v2.8080 http2=true backends=1
+  applied 3 requests
+  [fresh]      10 method=/grpc.health.v1.Health/Check code=OK backend="v1"
+  [fresh]       4 method=/grpc.health.v1.Health/Other code=Unimplemented backend="v2"
+  killing workers: 1123280 1123281
+  workers now: 1123413 1123414
+  [reforked]      10 method=/grpc.health.v1.Health/Check code=OK backend="v1"
+  [reforked]       4 method=/grpc.health.v1.Health/Other code=Unimplemented backend="v2"
+== refused rules answered UNAVAILABLE beside a catch-all
+step - -> fallback,extension,missing
+  GRPCRoute fallback: accepted=true (Accepted) resolved=true (ResolvedRefs) problems=[]
+  GRPCRoute extension: accepted=true (Accepted) resolved=false (InvalidKind) problems=["unsupported filter: ExtensionRef", "the rule cannot be served as asked: it carries an ExtensionRef filter, which this controller does not resolve and the Gateway API forbids skipping; its matches are answered UNAVAILABLE (an HTTP 503 from Sōzu) rather than left to another rule"]
+  GRPCRoute missing: accepted=true (Accepted) resolved=false (BackendNotFound) problems=["backend Service \"nope\" not found", "the rule cannot be served as asked: none of its backendRefs can be served; its matches are answered UNAVAILABLE (an HTTP 503 from Sōzu) rather than left to another rule"]
+  frontend app.example.com Prefix("/") method=None -> Some("demo.svc-v2.8080")
+  frontend app.example.com Exact("/pkg.Guarded/Check") method=Some("POST") -> Some("sozu-gateway.unavailable")
+  frontend app.example.com Exact("/pkg.Missing/Check") method=Some("POST") -> Some("sozu-gateway.unavailable")
+  cluster demo.svc-v1.8080.h2c http2=true backends=1
+  cluster demo.svc-v2.8080 http2=true backends=1
+  cluster sozu-gateway.unavailable http2=false backends=0
+  applied 8 requests
+  [fresh]       3 method=/pkg.Guarded/Check code=Unavailable backend=""
+  [fresh]       3 method=/pkg.Missing/Check code=Unavailable backend=""
+  [fresh]       2 method=/pkg.Other/Check code=Unimplemented backend="v2"
+  method=/pkg.Guarded/Check code=Unavailable backend="" echo-x-tenant="" echo-version="" status=UNKNOWN
+    error: rpc error: code = Unavailable desc = unexpected HTTP status code received from server: 503 (Service Unavailable); malformed header: missing HTTP content-type
+  data: "<html><head><meta charset='utf-8'><head><body>\r\n<style>pre{background:#EEE;padding:10px;border:1px solid #AAA;border-radius: 5px;}</style>\r\n<h1>503 Service Unavailable</h1>\r\n<pre>\r\n{\r\n    \"status_code\": 503,\r\n    \"route\": \"POST app.example.com/pkg.Guarded/Check\",\r\n    \"request_id\": \"01M8YRP8ABHP5VQVA5D2CF5QWE\",\r\n    \"cluster_id\": \"sozu-gateway.unavailable\",\r\n    \"backend_id\": \"\"\r\n}\r\n</pre>\r\n<p></p>\r\n<footer>This is an automatic answer by Sōzu.</footer></body></html>"
+  log: 2026-12-03T20:14:17.876265Z 1796328857876265395 1123623 INFO  MAIN	[01M8YRP88K4H8037RNJDTM6BAS 01M8YRP88MXXHQ1PPGYRWDTF2P sozu-gateway.unavailable -]	AUDIT	Command(ts=2026-12-03T20:14:17.876262Z, verb=cluster_added, actor_uid=1000, actor_gid=1000, actor
+  log: 2026-12-03T20:14:17.876304Z 1796328857876304025 1123623 INFO  MAIN	[01M8YRP88K4H8037RNJDTM6BAS 01M8YRP88MN7M23R781SHCE3TB sozu-gateway.unavailable -]	AUDIT	Command(ts=2026-12-03T20:14:17.876300Z, verb=cluster_added, actor_uid=1000, actor_gid=1000, actor
+  log: 2026-12-03T20:14:17.876893Z 1796328857876893538 1123623 INFO  MAIN	[01M8YRP88K4H8037RNJDTM6BAS 01M8YRP88M6XV4SC1HF20C8BE4 sozu-gateway.unavailable -]	AUDIT	Command(ts=2026-12-03T20:14:17.876889Z, verb=http_frontend_added, actor_uid=1000, actor_gid=1000,
+
+# Reading: (1) named `POST`, the Exact match reached v1 in all four runs, both insertion orders, fresh and
+# re-forked workers. Without the method — the shape this controller emitted before — the service-wide match
+# added after the Exact one took its calls (Check → v2) until the workers were forked again (→ v1): the
+# selection followed the order Sōzu held the two method-less regexes in. (2) Both refused rules answered every
+# call with Sōzu's own 503 for cluster sozu-gateway.unavailable, which grpc-go reads as UNAVAILABLE; the older
+# catch-all kept the calls no rule of theirs matched (Other → v2), and did not take theirs.

@@ -54,7 +54,7 @@ use std::net::SocketAddr;
 use sozu_gw_ir as ir;
 
 use super::{
-    fail_ref, reference_granted, L4BackendRefView, L4RouteView, RouteKind, RouteResult, GW_GROUP,
+    fail_ref, reference_granted, BackendRefView, L4RouteView, RouteKind, RouteResult, GW_GROUP,
 };
 use crate::{
     cluster_settings, resolve_backends, service_asks_for_health_check, Index, Inputs, PortRef,
@@ -92,7 +92,7 @@ pub(super) fn cluster_id(kind: RouteKind, namespace: &str, name: &str) -> String
 }
 
 /// How a status message names a reference: `Service demo/db:5432`.
-fn describe(br: &L4BackendRefView, namespace: &str) -> String {
+fn describe(br: &BackendRefView, namespace: &str) -> String {
     let kind = br.kind.as_deref().unwrap_or("Service");
     let kind = match br.group.as_deref().unwrap_or("") {
         "" => kind.to_string(),
