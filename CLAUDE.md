@@ -447,8 +447,8 @@ changes.
   statically in Sōzu's `config.toml` ([deploy/sozu/config.toml](deploy/sozu/config.toml)) and
   activated at boot; their addresses come from the chart's `exposure` table and their options from
   chart values. A key an older Sōzu would refuse is rendered only when on: `sozu.h2cPriorKnowledge`
-  → `h2c_prior_knowledge` on HTTP listeners only, which Sōzu < 2.3.4 does not boot with, so the
-  chart also `fail`s on such an `image.sozu.tag`. **L4 (TCP/UDP)
+  → `h2c_prior_knowledge` on HTTP listeners only, which Sōzu < 2.3.4 does not boot with (the
+  chart refuses such an `image.sozu.tag` anyway, see the version pins). **L4 (TCP/UDP)
   listeners are the exception**: their ports are user-defined, so the IR carries
   `ir::L4Frontend`s and the translator adds + activates the listeners dynamically over the socket —
   `ConfigState::diff` emits `Add{Tcp,Udp}Listener` + `ActivateListener` (and the reverse on removal)
@@ -648,15 +648,18 @@ changes.
 rust-version 1.95.0 — a floor the dependency tree sets, not our own code.
 
 The library and data-plane image are aligned at 2.3.7 and move together (an `image.sozu.tag`
-below 2.3.4 is documented unsupported, not refused: 2.3.0–2.3.3 predate `REGEX_PATH` and
-refuse every frontend using it, so any non-root path fails every reconcile, and a fresh Pod
-never turns ready (refusal measured on 2.3.2, [docs/probes/](docs/probes/)
-`regex-path_sozu-2.3.2_*`); they also parse hostnames with Unicode 17 data, so the builder would
-admit a name they refuse (measured, `idna-hostnames_*`); the exception is
-`sozu.h2cPriorKnowledge` on, which the chart refuses below 2.3.4, see the HTTP/HTTPS listeners
-bullet). The ICU4X data (2.4.0, Unicode 18), rustls 0.23.46, rustls-webpki 0.103.17 and
-rustls-pki-types 1.16.0 are held at Sōzu 2.3.7's versions by the lock (see the tenant-input
-bullet). The library redacts certificate and key material from `Debug`. The proto adds fields we
+naming a release below 2.3.4 **fails the chart's render**, `validateSozuImage`, whatever else is
+set: 2.3.0–2.3.3 predate `REGEX_PATH` and refuse every frontend using it (which paths do: the
+pathType bullet; an `Exact` `/` does), so one such path fails every reconcile, and a fresh Pod
+never turns ready (refusal measured on 2.3.2,
+[docs/probes/](docs/probes/) `regex-path_sozu-2.3.2_*`; a 2.2.x worker refuses the kind too, read in
+its source); they also parse hostnames with Unicode 17 data, so the builder would admit a name they
+refuse (measured, `idna-hostnames_*`). It is what `helm upgrade --reuse-values` from a chart up to
+v0.5.0 replays: their default was 2.1 or 2.2. The tag is read before a `@sha256:` digest, without a
+leading `v` and up to its third number; one that names no version, `latest` or a commit SHA, is
+taken on trust). The ICU4X data (2.4.0, Unicode 18), rustls 0.23.46, rustls-webpki 0.103.17 and
+rustls-pki-types 1.16.0 are held at Sōzu 2.3.7's versions by the lock (see the tenant-input bullet).
+The library redacts certificate and key material from `Debug`. The proto adds fields we
 leave unset (listener `interface`, `HttpListenerConfig.h2c_prior_knowledge` (2.3.4; its TOML key
 is chart-rendered, never sent over the socket), `AddBackend.unix_path`, `Cluster` fields 17–23)
 and verbs 60–75 we never send, but for frontend `header_predicates` and their verbs 66–69

@@ -340,21 +340,11 @@ by the validator below.
 {{- end -}}
 
 {{/*
-Reject, while rendering, an `h2cPriorKnowledge` the data plane cannot boot with.
-
-The key lands in Sōzu's config file, whose listener table denies unknown
-fields: a Sōzu older than 2.3.4 does not know it and exits at startup ("failed
-to load config: toml decoding error", measured on 2.3.2 in
-docs/probes/h2c-prior-knowledge_sozu-2.3.2_2026-11-23.txt; 2.3.3 has the same
-listener table, read in the upstream source), so the new gateway Pods would
-crash-loop. Only a tag that reads as a plain MAJOR.MINOR.PATCH version is
-compared, after dropping an `@sha256:…` suffix: the image renders as
-`repository:tag`, so a tag carrying a digest is the only way to pin Sōzu by
-digest here, and the version in front of it is the operator's own statement of
-what the digest holds. `latest`, a floating `2.3` or a pre-release are taken on
-trust. A string "true" is refused rather than read as on: `--set-string` or a
-quoted value in a values file is a mistake worth a message, as for
-`gatewayProvisioning.enabled`.
+Reject, while rendering, an `h2cPriorKnowledge` that is not a boolean. A
+string "true" is refused rather than read as on: `--set-string` or a quoted
+value in a values file is a mistake worth a message, as for
+`gatewayProvisioning.enabled`. The Sōzu release the key needs is
+`validateSozuImage`'s floor, below: one check for the whole chart.
 */}}
 {{- define "sozu-gateway.validateH2cPriorKnowledge" -}}
 {{- $sozu := .Values.sozu | default dict -}}
@@ -362,15 +352,77 @@ quoted value in a values file is a mistake worth a message, as for
 {{- if and (hasKey $sozu "h2cPriorKnowledge") (not (kindIs "invalid" $value)) (not (kindIs "bool" $value)) -}}
   {{- fail (printf "sozu.h2cPriorKnowledge must be true or false, got %v (%s)" $value (kindOf $value)) -}}
 {{- end -}}
-{{- if eq (include "sozu-gateway.h2cPriorKnowledge" .) "true" -}}
-  {{- $tag := toString ((.Values.image | default dict).sozu | default dict).tag -}}
-  {{- $version := regexReplaceAll "@.*$" $tag "" -}}
-  {{- /* Nested, not `and`: semverCompare fails the render on a tag that is
-       not a version, so it must not be reached for one. */ -}}
-  {{- if regexMatch "^v?[0-9]+\\.[0-9]+\\.[0-9]+$" $version -}}
-    {{- if semverCompare "<2.3.4" $version -}}
-      {{- fail (printf "sozu.h2cPriorKnowledge needs Sōzu 2.3.4 or later, and image.sozu.tag is %s: an older Sōzu does not know the h2c_prior_knowledge listener key and refuses to start with it in its config, so the new gateway Pods would crash-loop. Move image.sozu.tag to 2.3.4 or later, or leave sozu.h2cPriorKnowledge off" $tag) -}}
+{{- end -}}
+
+{{/*
+The oldest Sōzu this chart's controller can drive. It sends every `Exact`
+path, every `Prefix` path but the root `/`, and every HTTPRoute
+`RegularExpression` path as `REGEX_PATH`, a rule kind Sōzu added in 2.3.4;
+only an Ingress `ImplementationSpecific` regex and a literal holding a `?` stay
+`REGEX` (`path_only` in the builder). The main process of 2.3.0–2.3.3 refuses
+each `REGEX_PATH` frontend (measured on 2.3.2,
+docs/probes/regex-path_sozu-2.3.2_2026-11-23.txt), and a 2.2.x worker does not
+know the kind either (`InvalidPathRule`, read in the 2.2.1 source).
+`sozu.h2cPriorKnowledge` needs the same release: an older one exits at startup
+on its key, as its listener table denies unknown fields (measured on 2.3.2,
+docs/probes/h2c-prior-knowledge_sozu-2.3.2_2026-11-23.txt; 2.3.3 has the same
+table, read in the upstream source).
+*/}}
+{{- define "sozu-gateway.sozuFloor" -}}2.3.4{{- end -}}
+
+{{/*
+The release `image.sozu.tag` names, as MAJOR.MINOR.PATCH, or nothing.
+
+The image renders as `repository:tag`, so a tag carrying a digest
+(`2.3.7@sha256:…`) is the only way to pin Sōzu by digest here: the digest is
+dropped, and the version in front of it is the operator's own statement of what
+the digest holds. A leading `v` is dropped too, and whatever follows the three
+numbers (`-debug`, `-rc.1`) is ignored: the release a tag starts with decides,
+so `2.3.4-rc.1` reads as 2.3.4 although SemVer orders it before (Sōzu's release
+workflow pushes no image for a release candidate). A number too large for SemVer
+fails the render with SemVer's own error. A tag that does not start with one —
+`latest`, a commit SHA, a floating `2.3`, a build of your own — yields nothing
+and is taken on trust: the chart cannot tell what it holds, and every released
+chart that `--reuse-values` can replay defaulted to a plain version.
+*/}}
+{{- define "sozu-gateway.sozuImageVersion" -}}
+{{- $tag := toString ((.Values.image | default dict).sozu | default dict).tag -}}
+{{- regexReplaceAll "@.*$" $tag "" | trimPrefix "v" | regexFind "^[0-9]+\\.[0-9]+\\.[0-9]+" -}}
+{{- end -}}
+
+{{/*
+Reject, while rendering, a Sōzu image older than the floor above, whatever
+else is set.
+
+The trap this closes: `helm upgrade --reuse-values` replays the previous
+release's values in place of this chart's, `image.sozu.tag` included, and the
+charts released up to v0.5.0 defaulted to Sōzu 2.1 or 2.2. The new controller
+then drives an old data plane that refuses its routes: once one is a
+`REGEX_PATH` rule (above), every reconcile fails, so new gateway Pods never
+turn Ready and the rollout stalls, or, if none was then, the first one added
+later fails every reconcile. `--reset-then-reuse-values` takes this
+chart's default instead, unless the operator's own values pin the tag, which
+earlier upgrade notes told `--reuse-values` users to do: hence both in the
+message. It cannot name the release this chart ships: under `--reuse-values`
+`.Values` holds the previous release's values, this chart's default gone, so it
+points at `helm show values` and keeps the floor as the lower bound. Helm
+ignores `--reset-then-reuse-values` beside `--reuse-values`, so it says to
+replace the flag, not add one. A tag that names no version is let through
+(`sozuImageVersion`).
+*/}}
+{{- define "sozu-gateway.validateSozuImage" -}}
+{{- $floor := include "sozu-gateway.sozuFloor" . -}}
+{{- $version := include "sozu-gateway.sozuImageVersion" . -}}
+{{- /* Nested, not `and`: semverCompare fails the render on a string that is
+     not a version, so it must not be reached for an empty one. */ -}}
+{{- if $version -}}
+  {{- if semverCompare (printf "<%s" $floor) $version -}}
+    {{- $tag := toString .Values.image.sozu.tag -}}
+    {{- $h2c := "" -}}
+    {{- if eq (include "sozu-gateway.h2cPriorKnowledge" .) "true" -}}
+      {{- $h2c = " With sozu.h2cPriorKnowledge on, an older Sōzu does not even start: it refuses that key in its config." -}}
     {{- end -}}
+    {{- fail (printf "image.sozu.tag is %q, but this chart needs Sōzu %s or later. Its controller sends Exact paths, Prefix paths other than the root / and HTTPRoute RegularExpression paths as REGEX_PATH rules, which an older Sōzu refuses, so from the first such path on every reconcile fails and new gateway Pods never turn Ready.%s If this is a helm upgrade --reuse-values, that flag replayed the previous release's tag over this chart's default: upgrade with --reset-then-reuse-values (Helm 3.14+) in its place, as Helm ignores it beside --reuse-values. If your own values pin image.sozu.tag, drop the pin or move it to the release this chart ships (image.sozu.tag in helm show values for this chart version), never below %s" $tag $floor $h2c $floor) -}}
   {{- end -}}
 {{- end -}}
 {{- end -}}
