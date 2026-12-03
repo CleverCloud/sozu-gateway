@@ -211,6 +211,8 @@ rbac:
 # Multiple HTTP/HTTPS entries are supported. Each is declared in Sōzu at boot;
 # changing the table rolls the Pods. Gateway API selects (protocol, port), while
 # Ingress uses the first entry of each protocol. Keep those first entries stable.
+# HTTP entries advertising 8080 and 8090 also let GatewayClass status claim
+# `HTTPRouteParentRefPort`: its conformance test declares listeners there.
 #
 # `bind` values must be unique — two entries on one socket cannot both be added,
 # and the failure takes the whole reconcile with it.
@@ -398,6 +400,9 @@ sozu:
   # at least 16 393 on such a listener, which the chart renders. The key is
   # rendered only when on, so the default config is the one an older Sōzu
   # boots with. Changing it rolls the Pods. A true/false, not a string.
+  # The controller is told too, and only with it on lists
+  # `HTTPRouteBackendProtocolH2C` in GatewayClass status: that feature's
+  # conformance test reaches the gateway by prior knowledge.
   h2cPriorKnowledge: false
 
   # Timeouts, in whole seconds. Like `hardening` above, an empty entry is

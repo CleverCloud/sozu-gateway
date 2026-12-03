@@ -1,0 +1,33 @@
+# HTTP/1.1 features on an HTTP listener with and without `h2c_prior_knowledge`, local Sōzu 2.3.7, 2026-12-03
+# Question: whether the HTTP/1.1 behaviours behind the GatewayClass claims that the 2026-12-01 conformance run recorded
+# with the option off only (WebSocket upgrade, response header edit, scheme redirect, host rewrite) are the same on a
+# listener that also takes cleartext HTTP/2 by prior knowledge. With the option, a session first peeks for the HTTP/2
+# preface and hands any other byte stream to the HTTP/1 mux (lib/src/http.rs `upgrade_sniff`); this checks the result.
+# Sōzu: the 2.3.7 release binary (`sozu 2.3.7 ()`, +jemallocator +crypto-ring, sha256
+# 6140fb39763c4dd92dea0ffe8051900c2524c7e38b83c1b9f7bf7fa69499185a), `sozu start -c config.toml`, no container.
+# Out of tree: no example under crates/; routes come from the TOML below, the client and backend are Python 3 raw
+# sockets. Backend 127.0.0.1:35290: answers a `Upgrade: websocket` request with `101` (computed Sec-WebSocket-Accept)
+# and then echoes every byte; any other request with `200` and a body naming its request line and `Host` lines.
+# Client: per listener, one raw HTTP/1.1 request per hostname; for the WebSocket, the upgrade request then one masked
+# text frame ("hello"), "echoed through" meaning the same bytes came back through Sōzu.
+# Sōzu log: no ERROR and no WARN line during the run.
+# config.toml (socket and pid paths shortened to <run>):
+#   command_socket = "<run>/sozu.sock"   command_buffer_size = 163_840   max_command_buffer_size = 1_638_400
+#   worker_count = 1   worker_automatic_restart = false   buffer_size = 16_393   max_buffers = 1000
+#   activate_listeners = true   connect_timeout = 2
+#   [[listeners]] protocol = "http", address = "127.0.0.1:35280"                               ("pk off")
+#   [[listeners]] protocol = "http", address = "127.0.0.1:35281", h2c_prior_knowledge = true   ("pk on")
+#   [clusters.app] protocol = "http", backends = [ { address = "127.0.0.1:35290" } ], and on each listener:
+#     ws.example.com     (plain)
+#     hdr.example.com    headers = [ { position = "response", key = "X-Probe", value = "added" } ]
+#     redir.example.com  redirect = "permanent", redirect_scheme = "use-https"
+#     rw.example.com     rewrite_host = "rewritten.example.com"
+
+pk off websocket: HTTP/1.1 101 Switching Protocols | frame echoed through: True
+pk off response header edit: HTTP/1.1 200 OK | ['X-Probe: added']
+pk off scheme redirect: HTTP/1.1 301 Moved Permanently | ['Location: https://redir.example.com/p']
+pk off host rewrite: HTTP/1.1 200 OK | backend saw: line=GET /p HTTP/1.1 host=rewritten.example.com
+pk on  websocket: HTTP/1.1 101 Switching Protocols | frame echoed through: True
+pk on  response header edit: HTTP/1.1 200 OK | ['X-Probe: added']
+pk on  scheme redirect: HTTP/1.1 301 Moved Permanently | ['Location: https://redir.example.com/p']
+pk on  host rewrite: HTTP/1.1 200 OK | backend saw: line=GET /p HTTP/1.1 host=rewritten.example.com

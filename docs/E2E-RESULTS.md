@@ -464,22 +464,55 @@ base manifests add grpc/tls/tcp/coredns backends — so re-run once the images a
 
 ### `GatewayClass.status.supportedFeatures`
 
-Published, and **empty**. That is a result, not a stub.
+Published, and holding exactly the features whose **every** Gateway API v1.7.0 test passed in the
+run of **2026-12-01** (master 7edc47b, Sōzu 2.3.7:
+[record](conformance/gateway-http-tls-grpc-tcp-udp_crd-v1.7.0_2026-12-01.md), its
+[first recorded passes](conformance/gateway-http-tls-grpc-tcp-udp_crd-v1.7.0_2026-12-01.md#first-recorded-passes),
+[report](conformance/gateway-http-tls-grpc-tcp-udp_crd-v1.7.0_2026-12-01_all-features.yaml)), each
+only on a deployment that offers what its tests needed in that run:
+
+- `HTTPRouteBackendProtocolWebSocket`, `HTTPRouteHostRewrite`, `HTTPRouteNamedRouteRule`,
+  `HTTPRouteResponseHeaderModification` and `HTTPRouteSchemeRedirect`, always: their tests use
+  only the suite's base Gateways (HTTP on 80, HTTPS on 443, the chart's default `exposure`;
+  without those the suite stops in setup, whatever the list);
+- `HTTPRouteParentRefPort` only when `exposure` advertises HTTP on **8080 and 8090** too:
+  `HTTPRouteListenerPortMatching` declares HTTP listeners on 80, 8080 and 8090, and passed with
+  all three exposed. On the default exposure those listeners are refused (`PortUnavailable`), its
+  port-8080/8090 routes with them, and the test would fail, although `parentRef.port` is honoured
+  on any exposure;
+- `HTTPRouteBackendProtocolH2C` only when the chart's `sozu.h2cPriorKnowledge` is on, which the
+  chart tells the controller (`SOZU_GW_SOZU_H2C_PRIOR_KNOWLEDGE`): its test reaches the gateway
+  over cleartext HTTP/2 by prior knowledge, and it failed in that run with the option off (Sōzu
+  answers the preface `400`) and passed in its focused re-run with the option on
+  ([report](conformance/gateway-http-tls-grpc-tcp-udp_crd-v1.7.0_2026-12-01_focused-shared-h2c.yaml)).
+  That re-run ran no other claimed feature: with the option on, the other claims rest on the run
+  with it off and on a local check that their HTTP/1.1 behaviours (WebSocket upgrade, response
+  header edit, scheme redirect, host rewrite) answer alike on a prior-knowledge listener
+  ([probe](probes/h2c-prior-knowledge-http1_sozu-2.3.7_2026-12-03.txt)).
 
 `FeatureName` is an upstream, boolean-per-feature vocabulary, and the conformance tooling
-cross-checks what an implementation declares. The v1.6.2 rows select three
-extensions explicitly through `--supported-features`: scheme redirect passes, and so does
-response header modification since the 2026-11-23 rows, while method matching fails one case.
-The 2026-12-01 v1.7.0 row declared every non-mesh feature that has a test, to map what works. Neither selection changes
-the controller's empty published feature list.
+cross-checks what an implementation declares: GEP-2162 has reports generated from this list. The
+suite run without any feature flag (nor `--run-test`) infers its features from it and stops before
+any test when it is empty; given `--conformance-profiles` as well, it then runs every test of a
+listed feature, one failure failing the profile. (Without profiles it adds no core feature, so it
+applies no base manifest and skips every HTTPRoute test.)
+The v1.6.2 rows select three extensions explicitly through `--supported-features`: scheme redirect
+passes, and so does response header modification since the 2026-11-23 rows, while method matching
+fails one case. The 2026-12-01 v1.7.0 row declared every non-mesh feature that has a test, to map
+what works.
+Left out although their tests passed on 2026-12-01: `HTTPRouteDestinationPortMatching`, an
+experimental-channel feature; `GatewayAddressEmpty`, which passed only because `spec.addresses` is
+ignored; `HTTPRouteRetryConnectionError`, which passed on Sōzu's own failover after a refused
+connect while the rule's `retry` is reported but not applied. Core features (`Gateway`, `HTTPRoute`, …) are not
+listed: a conformance profile adds its own, and none passes in full.
 
-Publishing the field empty rather than leaving it absent is deliberate: "we claim nothing" is a
-statement, and it makes the first genuine entry visible as a change. The list lives in one constant
-in [`controller/src/status.rs`](../crates/controller/src/status.rs) whose rule is that an entry is
-added only when a **row in the log above** shows its tests passing — never because the code looks
-like it implements the feature. `write_gatewayclass` compares the published list as well as the
-conditions, because a list changed by a version bump travels with conditions that did not move, and
-a conditions-only guard would compute the new list and never write it.
+The list lives in [`controller/src/status.rs`](../crates/controller/src/status.rs) whose rule is
+that an entry is added only when a **recorded run** shows all its tests passing — never because the
+code looks like it implements the feature. A GatewayClass never written has no field at all, which
+matches no list, so the first pass writes it. `write_gatewayclass` compares the published list as
+well as the conditions, because a list changed by a version bump, by the exposure or by the h2c
+option travels with conditions that did not move, and a conditions-only guard would compute the
+new list and never write it.
 
 **Header replacement has a controller fix.** In the runs up to 2026-09-10, the compiler emitted
 one non-empty Sōzu `Header` for Gateway `set`, so an existing `X-Env: staging` survived alongside

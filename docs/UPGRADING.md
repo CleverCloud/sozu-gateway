@@ -504,6 +504,38 @@ those rules again on its first reconcile.
 
 ---
 
+## GatewayClass status lists the features measured passing
+
+`GatewayClass.status.supportedFeatures` used to be published empty. It now
+lists the features whose every Gateway API v1.7.0 conformance test passed in
+the recorded run of 2026-12-01 on Sōzu 2.3.7, each only where the deployment
+offers what its tests needed in that run:
+
+- always `HTTPRouteBackendProtocolWebSocket`, `HTTPRouteHostRewrite`,
+  `HTTPRouteNamedRouteRule`, `HTTPRouteResponseHeaderModification` and
+  `HTTPRouteSchemeRedirect`;
+- `HTTPRouteParentRefPort` when `exposure` advertises HTTP on 8080 and 8090
+  as well, the ports its test declares listeners on (it does not change how
+  `parentRef.port` is honoured, which is the same on any exposure);
+- `HTTPRouteBackendProtocolH2C` when `sozu.h2cPriorKnowledge` is on, which
+  the chart now also passes to the controller
+  (`SOZU_GW_SOZU_H2C_PRIOR_KNOWLEDGE`).
+
+Nothing to do. The list is written on the first reconcile, by the default
+instance only, and only with Gateway status writes on
+(`rbac.allowGatewayStatusWrites`, the default); with them off nothing is
+published, and a conformance run without feature flags still stops before
+its first test. Tools that read the field (that run infers its features from
+it, as GEP-2162 asks) now see these claims.
+
+While old and new Pods run side by side during the rollout, each writes back
+the list it knows, and each write wakes every replica's reconcile: a full
+rebuild (which changes nothing in Sōzu) and a status pass that reads every
+Gateway and route from the apiserver, as often as every debounce
+(`controller.debounceMs`, 500 ms by default). The GatewayClass status flips
+back and forth, and that load lasts until the last old Pod is gone. The same
+happens while `sozu.h2cPriorKnowledge` or `exposure` is being changed.
+
 ## Sōzu 2.3.7
 
 The chart deploys Sōzu 2.3.7 and the controller links the matching command library.

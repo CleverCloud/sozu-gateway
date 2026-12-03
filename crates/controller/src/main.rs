@@ -103,7 +103,8 @@ struct Args {
     ///
     /// `port` is advertised (what a listener declares, what clients dial),
     /// `bind` is where Sōzu listens in the Pod, and `owner` — optional, layer-4
-    /// only — names the namespace allowed to claim the port.
+    /// only — names the namespace allowed to claim the port. The HTTP ports
+    /// also decide a GatewayClass feature claim (`status::supported_features`).
     /// Defaults to the two ports a gateway has always served, so the binary
     /// stays runnable on its own; the chart always sets it.
     #[arg(
@@ -289,6 +290,20 @@ struct Args {
         action = clap::ArgAction::Set
     )]
     sozu_x_real_ip: bool,
+    /// Whether Sōzu's HTTP listeners serve cleartext HTTP/2 by prior
+    /// knowledge: its `h2c_prior_knowledge` listener option, which the chart
+    /// renders from the same value (`sozu.h2cPriorKnowledge`). Never sent over
+    /// the command socket. It decides only whether GatewayClass status claims
+    /// `HTTPRouteBackendProtocolH2C`, whose conformance test reaches the
+    /// gateway that way and passed only with the option on (see
+    /// `status::supported_features`).
+    #[arg(
+        long,
+        env = "SOZU_GW_SOZU_H2C_PRIOR_KNOWLEDGE",
+        default_value_t = false,
+        action = clap::ArgAction::Set
+    )]
+    sozu_h2c_prior_knowledge: bool,
 }
 
 /// `--default-health-check`.
@@ -1154,6 +1169,7 @@ async fn reconcile(
             &route_updates,
             &published,
             &args.gateway_scope,
+            &status::supported_features(exposure, args.sozu_h2c_prior_knowledge),
         )
         .await;
     } else {
@@ -1213,6 +1229,13 @@ async fn main() -> Result<()> {
     info!(
         ports = ?exposure.iter().map(|e| format!("{}={}->{}", e.name, e.port, e.bind)).collect::<Vec<_>>(),
         "exposed ports"
+    );
+    info!(
+        features = ?status::supported_features(&exposure, args.sozu_h2c_prior_knowledge)
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>(),
+        "GatewayClass supportedFeatures for this exposure and h2c setting"
     );
 
     if let Some(ps) = &args.publish_service {
@@ -1871,6 +1894,34 @@ mod tests {
                 .expect("the argument exists");
             assert_eq!(arg.get_env(), Some(std::ffi::OsStr::new(env)));
         }
+    }
+
+    /// GatewayClass status claims h2c only when the chart says Sōzu's HTTP
+    /// listeners take prior knowledge: off unless told, under the variable the
+    /// chart renders.
+    #[test]
+    fn h2c_prior_knowledge_is_off_unless_the_chart_says_so() {
+        use clap::CommandFactory;
+
+        assert!(
+            !Args::try_parse_from(["controller"])
+                .unwrap()
+                .sozu_h2c_prior_knowledge
+        );
+        assert!(
+            Args::try_parse_from(["controller", "--sozu-h2c-prior-knowledge", "true"])
+                .unwrap()
+                .sozu_h2c_prior_knowledge
+        );
+        let command = Args::command();
+        let arg = command
+            .get_arguments()
+            .find(|a| a.get_id() == "sozu_h2c_prior_knowledge")
+            .expect("the sozu_h2c_prior_knowledge argument exists");
+        assert_eq!(
+            arg.get_env(),
+            Some(std::ffi::OsStr::new("SOZU_GW_SOZU_H2C_PRIOR_KNOWLEDGE"))
+        );
     }
 
     /// What `main` starts the metrics server with, from parsed flags: the
