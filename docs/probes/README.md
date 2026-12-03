@@ -48,7 +48,8 @@ whose source is not in this repository — the first three and `redirect-templat
 did not use yet, `regex-path-live` the change that put one to use, `deep-sni` a limit a change had to keep within,
 `redirect-response-headers` a filter combination the controller then stopped programming, `redirect-status-only` a
 controller change that relies on what Sōzu already did, and `framing-headers` what the builder now refuses. The
-`idna-hostnames` record drives Sōzu's own CLI; its header holds the method.
+`idna-hostnames` record drives Sōzu's own CLI, and the `host-underscore` record that CLI, curl and small raw
+HTTP/1.1 and HTTP/2 Python clients; each header holds the method.
 
 | Probe | Question |
 | ----- | -------- |
@@ -101,3 +102,4 @@ run.
 | A `RequestRedirect` naming only its status (the HTTPRoute308Redirect manifest, 301, 302 and the refused 303) through the real builder, translator and agent: the `Location` Sōzu answers on HTTP and HTTPS, on a path-only prefix rule and on the root prefix, with a query, a sub-path, a port in `Host` and `POST`, and on listeners declared at 8080 and 8443 (ad hoc) | 2.3.7 | [redirect-status-only_sozu-2.3.7_2026-12-03.txt](redirect-status-only_sozu-2.3.7_2026-12-03.txt) |
 | What Sōzu does with a header edit of `Content-Length`, `Transfer-Encoding`, `Trailer`, `Connection`, `Upgrade` or `Expect`, on the request and on the response, seen from a strict backend and a raw client on one keep-alive connection (ad hoc) | 2.3.7 | [framing-headers_sozu-2.3.7_2026-12-03.txt](framing-headers_sozu-2.3.7_2026-12-03.txt) |
 | `l4_weights_probe` (local docker, deploy config, 2 workers) | 2.3.7 | [l4-weights_sozu-2.3.7_2026-12-03.txt](l4-weights_sozu-2.3.7_2026-12-03.txt) |
+| A `Host` or `:authority` holding `_` on the stock image, built without `tolerant-http1-parser`: HTTP/1.1, cleartext HTTP/2 by prior knowledge and HTTPS (with and without a certificate naming the SNI), against a catch-all, a named host and a `*.` host; a byte above `0x7F` in an HTTP/1.1 target and in an HTTP/2 `:path` as controls (Sōzu's own CLI, curl, raw Python clients) | 2.3.7 | [host-underscore_sozu-2.3.7_2026-12-03.txt](host-underscore_sozu-2.3.7_2026-12-03.txt) |

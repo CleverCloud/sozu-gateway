@@ -1740,13 +1740,16 @@ only — `^/foo(/|\?|$)` stops at the boundary — and would have matched neithe
 `/foo/bar` nor `/v1?x=1` on the new router: a data-plane bump would have turned
 most routes into 404s. They are now **full-span**, `^/foo(?:[/?](?-u:.*))?$` and
 `^/v1(?:\?(?-u:.*))?$`, which mean the same thing under both routers; the tail
-is raw bytes (`-u`) so a target Sōzu's tolerant HTTP/1 parser admits is not
-narrower than before. Routing on 2.2.1 is unchanged for every request one
-rule decides. Where a user regex overlaps a `Prefix` or `Exact` on the same
-host — both match `/foo` — 2.2.1 applies whichever rule was added last, the
-add order follows the rule text, and the text changed, so such a pair can swap
-winners. That precedence was never defined here; a configuration that leans on
-it should give one of the two a path the other does not match.
+is raw bytes (`-u`) so a target holding a byte that is not valid UTF-8 is not
+narrower than before (defensive on 2.3.7, which routes no such target; kawa's
+tolerant HTTP/1 parser, which admits such bytes, is Sōzu's opt-in
+`tolerant-http1-parser` build feature, off in the stock image). Routing on
+2.2.1 is unchanged for every request one rule decides. Where a user regex
+overlaps a `Prefix` or `Exact` on the same host — both match `/foo` — 2.2.1
+applies whichever rule was added last, the add order follows the rule text, and
+the text changed, so such a pair can swap winners. That precedence was never
+defined here; a configuration that leans on it should give one of the two a
+path the other does not match.
 
 **Roll the gateway Pods after upgrading**, for the reason the `Exact` entry
 below gives: the persisted state holds the Kubernetes path, not the compiled
