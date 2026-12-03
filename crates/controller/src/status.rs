@@ -925,13 +925,23 @@ fn route_parents(
                     type_: "Accepted",
                     status: parent.accepted,
                     reason: parent.accepted_reason,
+                    // What an accepted route asks for and does not get stays
+                    // in its status: the Warning Event is published once and
+                    // expires, after which the route would read plainly
+                    // accepted. Sorted and deduped, so the patch stays a no-op.
                     message: if parent.accepted {
-                        let conflicts: Vec<_> = parent_problems
+                        let caveats: Vec<_> = parent_problems
                             .iter()
                             .copied()
-                            .filter(|problem| matches!(problem, Problem::L4RouteConflict { .. }))
+                            .filter(|problem| {
+                                matches!(
+                                    problem,
+                                    Problem::L4RouteConflict { .. }
+                                        | Problem::RetryUnsupported { .. }
+                                )
+                            })
                             .collect();
-                        problems_message(&conflicts, "Route accepted by sozu-gateway")
+                        problems_message(&caveats, "Route accepted by sozu-gateway")
                     } else {
                         problems_message(&parent_problems, "Route does not bind to this parent")
                     },
@@ -1387,6 +1397,78 @@ mod tests {
             refs.message.contains("still sends it cleartext HTTP/1.1"),
             "{}",
             refs.message
+        );
+    }
+
+    /// A served `retry` gap stays in the `Accepted: True` message, where it
+    /// outlives the one-shot Warning Event, and the status is still a fixed
+    /// point. A skipping gap reads `Accepted: False` / `UnsupportedValue`.
+    #[test]
+    fn retry_gaps_stay_in_the_accepted_message() {
+        fn object<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> Arc<T> {
+            Arc::new(serde_json::from_value(v).unwrap())
+        }
+        let inputs = |retry: serde_json::Value| sozu_gw_builder::Inputs {
+            gateway_classes: vec![object(json!({
+                "metadata": { "name": "sozu" },
+                "spec": { "controllerName": "sozu.io/gateway-controller" }
+            }))],
+            gateways: vec![object(json!({
+                "metadata": { "name": "gw", "namespace": "demo" },
+                "spec": { "gatewayClassName": "sozu",
+                    "listeners": [{ "name": "http", "protocol": "HTTP", "port": 80 }] }
+            }))],
+            http_routes: vec![object(json!({
+                "metadata": { "name": "web", "namespace": "demo" },
+                "spec": { "parentRefs": [{ "name": "gw" }],
+                    "rules": [{ "retry": retry,
+                        "backendRefs": [{ "name": "web", "port": 80 }] }] }
+            }))],
+            services: vec![object(json!({
+                "metadata": { "name": "web", "namespace": "demo" },
+                "spec": { "ports": [{ "port": 80 }] }
+            }))],
+            ..Default::default()
+        };
+        let controller = "sozu.io/gateway-controller";
+        let status = |retry: serde_json::Value, current: &[RouteParentStatus]| {
+            let out =
+                sozu_gw_builder::build(&sozu_gw_builder::BuildConfig::default(), &inputs(retry));
+            route_parents(
+                controller,
+                &out.routes[0],
+                current,
+                Some(1),
+                &GatewayScope::default(),
+            )
+        };
+
+        let served = json!({ "attempts": 3, "codes": [503] });
+        let first = status(served.clone(), &[]);
+        let accepted = typed(&first[0].conditions[0]);
+        assert_eq!(
+            (accepted.status.as_str(), accepted.reason.as_str()),
+            ("True", "Accepted")
+        );
+        assert!(
+            accepted.message.contains("rule.retry.codes")
+                && accepted.message.contains("rule.retry.attempts 3"),
+            "{}",
+            accepted.message
+        );
+        assert_eq!(first[0].conditions[1]["reason"], "ResolvedRefs");
+        assert_eq!(status(served, &first), first, "a second pass is a no-op");
+
+        let skipped = status(json!({ "attempts": 2, "backoff": "1s" }), &[]);
+        let accepted = typed(&skipped[0].conditions[0]);
+        assert_eq!(
+            (accepted.status.as_str(), accepted.reason.as_str()),
+            ("False", "UnsupportedValue")
+        );
+        assert!(
+            accepted.message.contains("rule.retry.backoff"),
+            "{}",
+            accepted.message
         );
     }
 

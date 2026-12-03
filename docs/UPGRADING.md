@@ -168,6 +168,58 @@ it off, or rolling the chart back, leaves the addresses already written in
 place, as the controller never removes them: clear them by hand if nothing
 should read them any more.
 
+## Gateway API v1.7.0: HTTPRoute `retry` is read
+
+The controller's Gateway API types are generated from v1.7.0, whose standard channel adds
+`HTTPRoute.spec.rules[].retry` (`attempts`, `backoff`, `codes`). Standard-channel CRDs older than
+v1.7.0 drop the field. v1.7.0 CRDs store it, and so do the experimental channel's since v1.2; the
+previous controller ignored it while the route read `Accepted`. It is now read, and none of it is
+honoured: Sōzu retries on every route the same way, whatever the route says — at once, a refused
+or timed-out backend connection only (plus an idempotent request whose idle backend connection was
+closed), up to 5 attempts, the first included — and never on a response status.
+
+- **A rule with `backoff`, or with `attempts: 0`, is no longer programmed.** The route reads
+  `Accepted: False` / `UnsupportedValue` and gets a `RetryUnsupported` Warning Event. The Gateway
+  API asks for exactly this status from an implementation that retries with no backoff, and
+  `attempts: 0` must disable retries, which Sōzu cannot do for one route. The requests that rule
+  matched now go to whichever other rule matches them, or get Sōzu's `404`. To serve it again,
+  remove `backoff`, or remove the `retry` block that holds `attempts: 0` (Sōzu's own retries then
+  apply, as they did before). A `RequestRedirect` rule is the exception for all but `backoff`:
+  Sōzu answers it without a backend, so it makes no retry, stays served with `attempts: 0`, and
+  its `codes` and `attempts` are not reported.
+- **`codes`, and `attempts` of 1 or more, are reported**: a `RetryUnsupported` Warning Event, and
+  the same text in the route's `Accepted: True` message, which stays while the gap does (the Event
+  expires). The rule is served as before: no response status is retried, and the attempt budget is
+  Sōzu's.
+- An unset `attempts`, which only experimental-channel CRDs before v1.7.0 allow (they leave the
+  number of retries to the implementation), is not reported.
+- Nothing changes for a route without `retry`, nor on a cluster with standard-channel CRDs older
+  than v1.7.0. Under experimental-channel CRDs from v1.2 to v1.6, rules with `backoff` stop being
+  served and `codes` and `attempts` are reported, as above.
+
+Find the routes whose rules stop being served before upgrading:
+
+```sh
+kubectl get httproutes -A -o json | jq -r '.items[]
+  | select([.spec.rules[]? | select(.retry != null)
+      | (.retry | has("backoff"))
+        or (.retry.attempts == 0 and (.backendRefs // [] | length > 0)
+            and ([.filters[]? | select(.type == "RequestRedirect")] | length == 0))]
+    | any)
+  | "\(.metadata.namespace)/\(.metadata.name)"'
+```
+
+**Gateway API CRDs.** Upgrading them is optional: the controller works with an older standard bundle
+as it did. The install docs and the e2e scripts now apply v1.7.0. Since v1.5, every standard bundle
+installs or updates the `ValidatingAdmissionPolicy` `safe-upgrades.gateway.networking.k8s.io`,
+which refuses the CRDs of any bundle older than itself (v1.7.0's refuses v1.0 to v1.6; v1.6's,
+v1.0 to v1.5). Going back to an older bundle, or running the e2e scripts with an older
+`GWAPI_VERSION`, works only on a cluster that never had a newer bundle, or once the policy and its
+binding are deleted.
+
+Nothing is persisted differently: downgrading the controller needs no Sōzu restart, and the older
+build ignores `retry` again.
+
 ## Sōzu 2.3.7
 
 The chart deploys Sōzu 2.3.7 and the controller links the matching command library.

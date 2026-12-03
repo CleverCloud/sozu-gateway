@@ -82,11 +82,15 @@ ensure_addon() {
 
 # Install the Gateway API standard-channel CRDs (idempotent).
 #
-# v1.6.1 is the version the generated types in crates/gateway-api are built
-# from, and — since v1.6 — the version whose *standard* channel ships
-# tcproutes/udproutes/tlsroutes, which the layer-4 suites need. Override
-# GWAPI_VERSION to check the controller against an older bundle.
-GWAPI_VERSION="${GWAPI_VERSION:-v1.6.1}"
+# v1.7.0 is the version the generated types in crates/gateway-api are built
+# from; the *standard* channel ships tcproutes/udproutes/tlsroutes since v1.6,
+# which the layer-4 suites need. Override GWAPI_VERSION to check the controller
+# against an older bundle. Since v1.5 every standard bundle installs or updates
+# the ValidatingAdmissionPolicy safe-upgrades.gateway.networking.k8s.io, which
+# refuses the CRDs of any bundle older than itself: an older GWAPI_VERSION works
+# only on a cluster that never had a newer bundle, or once that policy and its
+# binding are deleted.
+GWAPI_VERSION="${GWAPI_VERSION:-v1.7.0}"
 
 ensure_gateway_api_crds() {
   echo "==> Gateway API CRDs ($GWAPI_VERSION standard channel)"
