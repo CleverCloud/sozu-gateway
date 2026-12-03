@@ -70,9 +70,11 @@ all socket/kube-client I/O lives in `sozu-agent` and `controller`.
 
 One **singleton, global** reconcile — not per-object. Reflector caches for Ingress, IngressClass,
 Service, EndpointSlice, Secret (field-selected to `type=kubernetes.io/tls`) — and, when the
-Gateway API CRDs are present, GatewayClass, Gateway, HTTPRoute, ReferenceGrant — each ping a
-single mpsc channel on any change (EndpointSlice pings are pre-filtered to services some route
-actually references); a debounced
+Gateway API CRDs are present, GatewayClass, Gateway, HTTPRoute, ReferenceGrant (and the optional
+TCPRoute, UDPRoute, ListenerSet, BackendTLSPolicy, with ConfigMaps trimmed to `ca.crt` beside the
+last; BackendTLSPolicy alone is watched without the rest too) — each
+ping a single mpsc channel on any change (EndpointSlice pings are pre-filtered to services some
+route actually references, ConfigMap pings to those a policy names); a debounced
 (`SOZU_GW_DEBOUNCE_MS`) reconcile rebuilds the *entire* desired IR from the caches, diffs it
 against an in-memory **shadow** (the last successfully-applied `Ir`), and applies only the delta.
 A periodic resync (`SOZU_GW_RESYNC_SECS`) re-runs that rebuild, so it heals drift between the
@@ -281,7 +283,8 @@ query matches, TLS passthrough) is reported as a `Problem` and skipped, never ap
 weighted `TCPRoute`/`UDPRoute` rule is programmed, as one route-owned cluster drawn by Sōzu's
 weighted `random` policy; a reference with a positive weight it cannot serve fails the whole rule
 closed. The one backend kept as it was is a `kubernetes.io/wss` port: reported, but still
-programmed (see Conventions), because skipping it would hand its requests to another rule.
+programmed (see Conventions), because skipping it would hand its requests to another rule — unless
+a `BackendTLSPolicy` targets the port, which keeps the rule and closes the port (below).
 
 **HTTPRoute `retry` (v1.7.0) is read, never honoured.** Sōzu retries on every route the same
 way — at once, a failed backend connection only (and an idempotent request on a closed idle
@@ -428,12 +431,15 @@ in (#80). The root `/` must stay Sōzu's native `Prefix "/"`: a root regex compe
 other regex and the last added wins (measured).
 
 The CRDs are **optional**, in two tiers: GatewayClass/Gateway/HTTPRoute/ReferenceGrant are
-*required* (any one missing ⇒ Ingress-only), TCPRoute/UDPRoute/ListenerSet are *optional*
-(missing ⇒ no layer-4 routing, no ListenerSet to answer; everything else unaffected). `crd_served`
-reads **only a 404** as absent, so the RBAC grant must cover every probed kind: the v1.6.1 standard
-channel ships tcproutes/udproutes/listenersets, and an ungranted probe answers **403**, which is
-fatal by design. **ListenerSets are never attached**: each one naming our Gateway is only refused
-in status ([`builder/src/listenerset.rs`](crates/builder/src/listenerset.rs)) — `NotAllowed` when
+*required* (any one missing ⇒ Ingress-only), TCPRoute/UDPRoute/ListenerSet/BackendTLSPolicy are
+*optional* (missing ⇒ no layer-4 routing, no ListenerSet to answer, or no policy to honour;
+everything else unaffected). BackendTLSPolicy is probed and watched **whatever the required tier
+says**, since it closes the ports an Ingress proxies to as well; its ConfigMaps only with the
+required tier, by an instance that serves Gateways, since only status towards a Gateway reads them.
+`crd_served` reads **only a 404** as absent, so the RBAC grant must cover every probed kind: the
+v1.6.1 standard channel ships tcproutes/udproutes/listenersets/backendtlspolicies, and an
+ungranted probe answers **403**, which is fatal by design. **ListenerSets are never attached**:
+each one naming our Gateway is only refused in status ([`builder/src/listenerset.rs`](crates/builder/src/listenerset.rs)) — `NotAllowed` when
 the Gateway's `allowedListeners` does not admit it, `ListenersNotValid` (listeners
 `TooManyListeners`) when it does — and never reaches the IR. ListenerSet status is written by the
 **default instance alone** (Ingress-only included, as with automatic provisioning), from every
@@ -447,7 +453,25 @@ name that the default instance no longer answers goes back to the CRD's `Pending
 another name (another sozu-gateway deployment writes the same words) is never touched, so two
 deployments never undo each other. Like a Gateway's, a ListenerSet's status is merged with what
 other controllers wrote (`LISTENER_SET_CONDITIONS`, and `LISTENER_SET_LISTENER_CONDITIONS` for its
-listener entries) and is written only by a result built from its live generation. Status
+listener entries) and is written only by a result built from its live generation. **A
+`BackendTLSPolicy` fails closed** ([`builder/src/backend_tls.rs`](crates/builder/src/backend_tls.rs)):
+Sōzu has no TLS to backends, so a targeted TCP Service port an Ingress or HTTPRoute proxies to
+keeps its frontends and loses its backends (Sōzu answers `503`, never cleartext). Closing goes by
+cluster: a single-backendRef TCPRoute sharing that port's cluster loses its backends too and is
+told, while a port only layer-4 routes reach, and a weighted TCPRoute/UDPRoute rule's own cluster
+(which pools the port's endpoints but is no port's cluster), are left alone — the client's TLS
+crosses them intact; a UDP port is never closed. The policy's `status.ancestors` (per Gateway,
+`Accepted: False` always; a target covering no TCP port, or naming no port, closes nothing and is
+reported to the Gateways reaching its Service, a weighted rule's through any reference with a
+positive weight, `L4Carrier::port_clusters`) comes from the same pass. Its CA ConfigMaps are read only for
+a policy with an ancestor, each parsed once per build — a tenant sets how many policies and
+references there are — and only status reads them, so neither startup nor `/readyz` waits for the
+cluster-wide ConfigMap list; policy status is written once it is in. The policy writer edits
+`status.ancestors` **in place** — never moves an entry, keeps every entry of another controller
+or instance exactly as read, matches its own on the defaulted ancestorRef, keeps in it every
+condition type outside `POLICY_ANCESTOR_CONDITIONS` as read, and leaves a condition of ours
+observed at a later generation alone — so scoped instances sharing a policy, or another
+controller with its own order, never undo each other's writes. Status
 (`Accepted`/`Programmed`/`ResolvedRefs`, and `PartiallyInvalid` on route parents) is written by [`controller/src/status.rs`](crates/controller/src/status.rs),
 which is **loop-safe** — it reuses `lastTransitionTime` for unchanged conditions and skips no-op
 patches, so the controller's own status writes never re-trigger it. Status writes are best-effort.
@@ -575,7 +599,9 @@ changes.
   Ingress get a Warning Event, but the rule is **still programmed as before** (cleartext
   HTTP/1.1) — dropping its match would let
   another rule answer it (`/ws` falling to `/`). No empty-cluster `503` either: every other invalid
-  backendRef drops its match today, and #78 tracks a native error answer. Every other value keeps
+  backendRef drops its match today, and #78 tracks a native error answer — except a port a
+  `BackendTLSPolicy` targets, which keeps its match and is programmed with no backends, so Sōzu
+  answers `503` (the policy forbids cleartext; Gateway API section). Every other value keeps
   HTTP/1.1.
   Sōzu 2.2.1 cannot serve HTTP/1.1 clients of an h2c cluster (`504`).
 - **`pathType: Prefix` is element-boundary matching, not a string prefix.** `/foo` covers `/foo`,
@@ -733,7 +759,8 @@ changes.
 
 `sozu-command-lib` **2.3.7** (LGPL-3.0, pinned exactly) against Sōzu **2.3.7**, `kube` **4**, `k8s-openapi`
 **0.28** with feature `v1_36` (the e2e cluster's version). Gateway API types are generated from the
-**v1.7.0** standard-channel CRDs with `kopium` **0.24** (the published `gateway-api` crate targets
+**v1.7.0** standard-channel CRDs (`BackendTLSPolicy` at `v1`, the version it serves) with `kopium`
+**0.24** (the published `gateway-api` crate targets
 `kube` 3 / `k8s-openapi` 0.27, so it can't be used here). Workspace is edition 2021,
 rust-version 1.95.0 — a floor the dependency tree sets, not our own code.
 

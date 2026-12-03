@@ -16,10 +16,16 @@
 //! schema is the same from there to v1.7.0: the v1.6.1 bundle generates the
 //! very same type.
 //!
+//! `BackendTLSPolicy` is pinned to `v1`, the only version the v1.7.0 bundle
+//! serves (`v1alpha3` is declared there, not served); the v1.6.1 bundle
+//! generates the very same type.
+//!
 //! The modules are generated code; lints are relaxed on them so the rest of the
 //! workspace can keep `clippy -D warnings`.
 #![forbid(unsafe_code)]
 
+#[allow(clippy::all, non_snake_case)]
+pub mod backendtlspolicy;
 #[allow(clippy::all, non_snake_case)]
 pub mod gateway;
 #[allow(clippy::all, non_snake_case)]
@@ -35,6 +41,7 @@ pub mod tcproute;
 #[allow(clippy::all, non_snake_case)]
 pub mod udproute;
 
+pub use backendtlspolicy::{BackendTlsPolicy, BackendTlsPolicySpec, BackendTlsPolicyStatus};
 pub use gateway::{Gateway, GatewaySpec, GatewayStatus};
 pub use gatewayclass::{GatewayClass, GatewayClassSpec, GatewayClassStatus};
 pub use httproute::{HttpRoute, HttpRouteSpec, HttpRouteStatus};

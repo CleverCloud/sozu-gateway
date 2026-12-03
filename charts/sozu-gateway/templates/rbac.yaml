@@ -26,21 +26,34 @@ rules:
   - apiGroups: ["discovery.k8s.io"]
     resources: ["endpointslices"]
     verbs: ["get", "list", "watch"]
+  # ConfigMaps are read for one key, `ca.crt`, the CA a BackendTLSPolicy may
+  # name: whether it holds one decides the policy's ResolvedRefs reason. The
+  # controller keeps nothing else of them, and watches them only where the
+  # BackendTLSPolicy CRD and the rest of the Gateway API are served (a policy's
+  # status names Gateways). Routing never reads them: without this grant the
+  # targeted ports are still closed, but no policy status is written.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch"]
   - apiGroups: ["networking.k8s.io"]
     resources: ["ingresses", "ingressclasses"]
     verbs: ["get", "list", "watch"]
   # Gateway API (Phase 2). Read the objects + report their status. The controller
   # tolerates these CRDs being absent (Ingress-only mode), so the grant is inert
-  # on clusters without Gateway API installed.
+  # on clusters without Gateway API installed. backendtlspolicies is read even
+  # in Ingress-only mode, wherever its CRD is served: a policy closes the Service
+  # ports an Ingress proxies to as well.
   #
-  # tcproutes/udproutes/listenersets are listed even though the controller
-  # treats them as optional, and that is not belt-and-braces: its CRD probe
-  # reads only a 404 as "not installed". The standard channel ships these
-  # kinds (listenersets since v1.5, tcproutes/udproutes since v1.6), so on a
-  # current cluster an ungranted probe answers 403 — which is fatal by design,
-  # because reading "forbidden" as "absent" would silently drop layer-4 routing
-  # wherever someone tightened this role. ListenerSets are only read and
-  # answered with their refusal: none is attached to a Gateway.
+  # tcproutes/udproutes/listenersets and backendtlspolicies are listed even
+  # though the controller treats them as optional, and that is not
+  # belt-and-braces: its CRD probe reads only a 404 as "not installed". The
+  # standard channel ships these kinds (backendtlspolicies since v1.4,
+  # listenersets since v1.5, tcproutes/udproutes since v1.6), so on a current
+  # cluster an ungranted probe answers 403 — which is fatal by design, because
+  # reading "forbidden" as "absent" would silently drop layer-4 routing wherever
+  # someone tightened this role, and send in cleartext the backends a
+  # BackendTLSPolicy closes. ListenerSets are only read and answered with their
+  # refusal: none is attached to a Gateway.
   - apiGroups: ["gateway.networking.k8s.io"]
     resources:
       - gatewayclasses
@@ -50,6 +63,7 @@ rules:
       - tcproutes
       - udproutes
       - listenersets
+      - backendtlspolicies
     verbs: ["get", "list", "watch"]
 {{- if .Values.rbac.allowGatewayStatusWrites }}
   # Gateway API status conditions — on by default, they are the API's UX
@@ -62,6 +76,7 @@ rules:
       - tcproutes/status
       - udproutes/status
       - listenersets/status
+      - backendtlspolicies/status
     verbs: ["update", "patch"]
 {{- end }}
   # Problem reporting as Events on the owning Ingress/Gateway/HTTPRoute

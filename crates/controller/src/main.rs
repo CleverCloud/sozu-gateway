@@ -11,7 +11,7 @@
 //! (IR → diff → commands), `sozu-agent` (socket I/O). This file is just the
 //! kube-rs wiring and the reconcile loop.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::Hash;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,7 +21,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::Parser;
 use futures::StreamExt;
-use k8s_openapi::api::core::v1::{Namespace, Secret, Service};
+use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Secret, Service};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use k8s_openapi::api::networking::v1::{Ingress, IngressClass};
 use kube::api::ListParams;
@@ -41,7 +41,8 @@ use sozu_gw_builder::{
     build, BuildConfig, ExposedPort, HealthCheckDefault, Inputs, SozuRequestHeaders,
 };
 use sozu_gw_gateway_api::{
-    Gateway, GatewayClass, HttpRoute, ListenerSet, ReferenceGrant, TcpRoute, UdpRoute,
+    BackendTlsPolicy, Gateway, GatewayClass, HttpRoute, ListenerSet, ReferenceGrant, TcpRoute,
+    UdpRoute,
 };
 use sozu_gw_translator as tr;
 
@@ -361,6 +362,9 @@ struct Stores {
     /// reports its Gateway's but does not watch the kind (only the default
     /// instance answers ListenerSets).
     listener_sets_served: bool,
+    backend_tls_policies: Store<BackendTlsPolicy>,
+    /// Trimmed to their `ca.crt` ([`trim_config_map`]).
+    config_maps: Store<ConfigMap>,
 }
 
 /// Spawn a watcher+reflector that keeps `writer`'s store fresh and pings `tx`
@@ -401,7 +405,46 @@ fn spawn_watch_notified<K, F>(
 {
     // Keep InitDone: a relist publishes its complete cache only at that
     // event, and an empty relist still has to withdraw the previous objects.
-    let stream = watcher(api, cfg).default_backoff().reflect(writer);
+    drive_watch(
+        watcher(api, cfg).default_backoff().reflect(writer),
+        kind,
+        notify,
+    );
+}
+
+/// [`spawn_watch_notified`] for a kind cached in part: `trim` runs on every
+/// object before it enters the cache, so what it drops is never held.
+fn spawn_watch_trimmed<K, T, F>(
+    api: Api<K>,
+    cfg: watcher::Config,
+    writer: Writer<K>,
+    kind: &'static str,
+    trim: T,
+    notify: F,
+) where
+    K: Resource + Clone + DeserializeOwned + std::fmt::Debug + Send + Sync + 'static,
+    K::DynamicType: Default + Eq + Hash + Clone + std::fmt::Debug + Unpin,
+    T: FnMut(&mut K) + Send + Unpin + 'static,
+    F: Fn(&watcher::Event<K>) + Send + 'static,
+{
+    drive_watch(
+        watcher(api, cfg)
+            .default_backoff()
+            .modify(trim)
+            .reflect(writer),
+        kind,
+        notify,
+    );
+}
+
+/// Run a reflecting watch stream for the life of the process, notifying on
+/// every event.
+fn drive_watch<K, S, F>(stream: S, kind: &'static str, notify: F)
+where
+    K: Send + 'static,
+    S: futures::Stream<Item = Result<watcher::Event<K>, watcher::Error>> + Send + 'static,
+    F: Fn(&watcher::Event<K>) + Send + 'static,
+{
     tokio::spawn(async move {
         futures::pin_mut!(stream);
         loop {
@@ -482,6 +525,60 @@ fn notify_slice_event(
         }
         watcher::Event::Init | watcher::Event::InitApply(_) => {}
     }
+}
+
+/// Keep of a ConfigMap only what the builder reads: its `ca.crt`, the CA a
+/// `BackendTLSPolicy` may name, under `data` or `binaryData` (the GEP names
+/// the key, not the field). Every ConfigMap in the cluster is watched, since
+/// any may be named; the rest of their data, and their annotations, would
+/// only cost memory.
+fn trim_config_map(config_map: &mut ConfigMap) {
+    fn keep_ca<V>(map: &mut Option<BTreeMap<String, V>>) {
+        if let Some(entries) = map.as_mut() {
+            entries.retain(|key, _| key == sozu_gw_builder::CA_CERTIFICATE_KEY);
+        }
+        if map.as_ref().is_some_and(BTreeMap::is_empty) {
+            *map = None;
+        }
+    }
+    config_map.metadata.annotations = None;
+    config_map.metadata.labels = None;
+    config_map.metadata.managed_fields = None;
+    keep_ca(&mut config_map.data);
+    keep_ca(&mut config_map.binary_data);
+}
+
+/// List pages of ConfigMaps are this small: every ConfigMap of the cluster is
+/// listed, up to 1 MiB each, and a page is held whole before it is trimmed,
+/// so kube-rs's default of 500 could hold half a gigabyte at once.
+const CONFIG_MAP_PAGE_SIZE: u32 = 50;
+
+/// Whether policy status can be written from the ConfigMaps cached now: only
+/// once their first list is in, or a CA a policy names would be reported
+/// missing for no better reason than an unfinished list. Read *before* the
+/// store is, so the state handed to the builder is at least that complete.
+/// A store whose watch never started (no BackendTLSPolicy CRD, or no Gateway
+/// this instance could name as an ancestor) has no policy status to write
+/// either.
+fn policy_status_ready(config_maps: &Store<ConfigMap>) -> bool {
+    use futures::FutureExt;
+    matches!(config_maps.wait_until_ready().now_or_never(), Some(Ok(())))
+}
+
+/// Should a ConfigMap event wake the reconcile loop? Only when a
+/// `BackendTLSPolicy` names it: a cluster-wide ConfigMap watch otherwise
+/// rebuilds on every unrelated write (a ConfigMap lease renewed every few
+/// seconds). A policy created after its ConfigMap wakes the loop itself.
+fn config_map_pings(policies: &[Arc<BackendTlsPolicy>], config_map: &ConfigMap) -> bool {
+    let namespace = config_map
+        .metadata
+        .namespace
+        .as_deref()
+        .unwrap_or("default");
+    let name = config_map.metadata.name.as_deref().unwrap_or_default();
+    policies
+        .iter()
+        .any(|policy| sozu_gw_builder::policy_names_config_map(policy, namespace, name))
 }
 
 /// Await a store's readiness only when its watcher was actually spawned.
@@ -699,11 +796,11 @@ async fn maybe_retry(timer: Option<&mut RetryTimer>) {
 const REQUIRED_GATEWAY_API_KINDS: [&str; 4] =
     ["GatewayClass", "Gateway", "HTTPRoute", "ReferenceGrant"];
 
-/// Route kinds that are genuinely optional: their absence costs layer-4
-/// routing and nothing else. Probed independently of the required set, so a
-/// cluster with "core yes, layer 4 no" does not read as "Gateway API not
-/// installed".
-const OPTIONAL_GATEWAY_API_KINDS: [&str; 2] = ["TCPRoute", "UDPRoute"];
+/// Kinds that are genuinely optional: their absence costs layer-4 routing, or
+/// the policies nobody can then write, and nothing else. Probed independently
+/// of the required set, so a cluster with "core yes, layer 4 no" does not read
+/// as "Gateway API not installed".
+const OPTIONAL_GATEWAY_API_KINDS: [&str; 3] = ["TCPRoute", "UDPRoute", "BackendTLSPolicy"];
 
 /// Which Gateway API kinds this cluster serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -717,6 +814,10 @@ struct GatewayApiSupport {
     /// naming our Gateways with its refusal. Absent, there is no ListenerSet
     /// to answer.
     listener_sets: bool,
+    /// Served at `v1` (Gateway API v1.4 and later). Probed whatever `core`
+    /// says: a policy closes the ports an Ingress proxies to as well, so a
+    /// partial install must not leave those in cleartext.
+    backend_tls_policies: bool,
 }
 
 impl GatewayApiSupport {
@@ -727,6 +828,7 @@ impl GatewayApiSupport {
             tcp_routes: true,
             udp_routes: true,
             listener_sets: true,
+            backend_tls_policies: true,
         }
     }
 }
@@ -743,11 +845,17 @@ impl GatewayApiSupport {
 /// Ingress-only mode for its lifetime.
 ///
 /// The optional kinds are probed too, and a **403 on them is fatal, not
-/// "absent"** — the v1.6.1 standard-channel bundle ships tcproutes/udproutes
-/// and listenersets, so a ClusterRole that predates this grant answers 403
-/// where the CRD is plainly installed. Reading that as absence would silently
-/// drop layer-4 routing on exactly the clusters that have it, and leave every
-/// ListenerSet without the answer the Gateway API requires.
+/// "absent"** — the v1.6.1 standard-channel bundle ships tcproutes/udproutes,
+/// listenersets and backendtlspolicies, so a ClusterRole that predates this
+/// grant answers 403 where the CRD is plainly installed. Reading that as
+/// absence would silently drop layer-4 routing on exactly the clusters that
+/// have it, leave every ListenerSet without the answer the Gateway API
+/// requires, and serve in cleartext the backends a BackendTLSPolicy closes.
+///
+/// `BackendTLSPolicy` is probed even when the required set is not served: it
+/// closes the Service ports an Ingress proxies to too, and a cluster with the
+/// policy CRD but, say, no ReferenceGrant still expects its Ingress backends
+/// kept out of cleartext.
 async fn gateway_api_available(client: &Client) -> Result<GatewayApiSupport> {
     let served = [
         crd_served::<GatewayClass>(client).await?,
@@ -755,10 +863,11 @@ async fn gateway_api_available(client: &Client) -> Result<GatewayApiSupport> {
         crd_served::<HttpRoute>(client).await?,
         crd_served::<ReferenceGrant>(client).await?,
     ];
+    let backend_tls_policies = crd_served::<BackendTlsPolicy>(client).await?;
     let missing = missing_gateway_crds(served);
     if !missing.is_empty() {
         if missing.len() == REQUIRED_GATEWAY_API_KINDS.len() {
-            // No Gateway API at all: the ordinary Ingress-only cluster.
+            // No Gateway API routing: the ordinary Ingress-only cluster.
             debug!("Gateway API CRDs not installed");
         } else {
             warn!(
@@ -767,24 +876,39 @@ async fn gateway_api_available(client: &Client) -> Result<GatewayApiSupport> {
                  running in Ingress-only mode until all of them are installed"
             );
         }
-        return Ok(GatewayApiSupport::default());
+        if backend_tls_policies {
+            info!(
+                "BackendTLSPolicy is served: watching it, so the Ingress backends a policy \
+                 targets are closed rather than sent cleartext"
+            );
+        }
+        return Ok(GatewayApiSupport {
+            backend_tls_policies,
+            ..GatewayApiSupport::default()
+        });
     }
     let support = GatewayApiSupport {
         core: true,
         tcp_routes: crd_served::<TcpRoute>(client).await?,
         udp_routes: crd_served::<UdpRoute>(client).await?,
         listener_sets: crd_served::<ListenerSet>(client).await?,
+        backend_tls_policies,
     };
     let absent: Vec<&str> = OPTIONAL_GATEWAY_API_KINDS
         .iter()
-        .zip([support.tcp_routes, support.udp_routes])
+        .zip([
+            support.tcp_routes,
+            support.udp_routes,
+            support.backend_tls_policies,
+        ])
         .filter_map(|(kind, served)| (!served).then_some(*kind))
         .collect();
     if !absent.is_empty() {
         info!(
             ?absent,
-            "Gateway API layer-4 route CRDs are not installed; TCP/UDP routing via the \
-             Gateway API is unavailable (the rest of the Gateway API is unaffected)"
+            "optional Gateway API CRDs are not installed; what they carry (TCP/UDP \
+             routing, BackendTLSPolicy) is unavailable, the rest of the Gateway API is \
+             unaffected"
         );
     }
     if !support.listener_sets {
@@ -1029,6 +1153,7 @@ async fn reconcile(
         health_check: health_check_default(args),
         sozu_request_headers: sozu_request_headers(args),
     };
+    let policy_status_ready = policy_status_ready(&stores.config_maps);
     // The stores hand out `Arc`s to the cached objects; the builder borrows
     // them as-is, so a reconcile never deep-clones the whole cluster state.
     let mut inputs = Inputs {
@@ -1044,6 +1169,8 @@ async fn reconcile(
         tcp_routes: stores.tcp_routes.state(),
         udp_routes: stores.udp_routes.state(),
         listener_sets: stores.listener_sets.state(),
+        backend_tls_policies: stores.backend_tls_policies.state(),
+        config_maps: stores.config_maps.state(),
     };
 
     // ListenerSets are answered from every Gateway of our class, before the
@@ -1199,6 +1326,27 @@ async fn reconcile(
         )
         .await;
         status::write_listener_set_status(client, &args.controller_name, &listener_sets).await;
+        if policy_status_ready {
+            let policy_updates = status::policy_updates(
+                &out.backend_tls_policies,
+                &inputs,
+                &args.controller_name,
+                &args.gateway_scope,
+            );
+            status::write_policy_status(
+                client,
+                &args.controller_name,
+                &policy_updates,
+                &args.gateway_scope,
+            )
+            .await;
+        } else if !inputs.backend_tls_policies.is_empty() {
+            // The ConfigMap watch pings the loop when its list completes.
+            debug!(
+                "BackendTLSPolicy status not written: the ConfigMap cache has not synced, or \
+                 is not watched (no Gateway to report towards)"
+            );
+        }
     } else {
         debug!("gateway status writes disabled");
     }
@@ -1417,6 +1565,8 @@ async fn main() -> Result<()> {
     let (tcp_routes, tcp_w) = reflector::store();
     let (udp_routes, udp_w) = reflector::store();
     let (listener_sets, ls_w) = reflector::store();
+    let (backend_tls_policies, btls_w) = reflector::store();
+    let (config_maps, cm_w) = reflector::store();
     let gw_api = gateway_api_available(&ops_client).await?;
     let gateway_api_enabled = gw_api.core;
     if gateway_api_enabled {
@@ -1487,6 +1637,51 @@ async fn main() -> Result<()> {
         info!("Gateway API CRDs not found; running in Ingress-only mode");
         drop((gc_w, gw_w, hr_w, rg_w, tcp_w, udp_w, ls_w));
     }
+    // A BackendTLSPolicy closes the ports it targets (Sōzu has no TLS to
+    // backends), so it must be watched wherever it is served, the rest of the
+    // Gateway API or not: unwatched, the ports an Ingress or a route proxies to
+    // would be served in cleartext.
+    if gw_api.backend_tls_policies {
+        spawn_watch::<BackendTlsPolicy>(
+            Api::all(client.clone()),
+            watch_all(),
+            btls_w,
+            tx.clone(),
+            "backendtlspolicy",
+        );
+    } else {
+        drop(btls_w);
+    }
+    // The ConfigMaps only decide which ResolvedRefs reason a policy reads
+    // towards a Gateway, so they are listed only by an instance that has
+    // Gateways to report towards, and the first reconcile does not wait for
+    // them (see `policy_status_ready`).
+    if gw_api.backend_tls_policies && gateway_api_enabled && !args.gateway_scope.ingress_only {
+        let policies = backend_tls_policies.clone();
+        let cm_tx = tx.clone();
+        spawn_watch_trimmed::<ConfigMap, _, _>(
+            Api::all(client.clone()),
+            watch_all().page_size(CONFIG_MAP_PAGE_SIZE),
+            cm_w,
+            "configmap",
+            trim_config_map,
+            move |event| {
+                let pings = match event {
+                    watcher::Event::Apply(cm) | watcher::Event::Delete(cm) => {
+                        config_map_pings(&policies.state(), cm)
+                    }
+                    // A relist may have changed any of them.
+                    watcher::Event::InitDone => true,
+                    watcher::Event::Init | watcher::Event::InitApply(_) => false,
+                };
+                if pings {
+                    let _ = cm_tx.try_send(());
+                }
+            },
+        );
+    } else {
+        drop(cm_w);
+    }
 
     let stores = Stores {
         ingresses,
@@ -1503,6 +1698,8 @@ async fn main() -> Result<()> {
         udp_routes,
         listener_sets,
         listener_sets_served: gateway_api_enabled && gw_api.listener_sets,
+        backend_tls_policies,
+        config_maps,
     };
 
     // Wait for the caches to fill so the first reconcile sees a complete picture.
@@ -1531,6 +1728,10 @@ async fn main() -> Result<()> {
                 gateway_api_enabled && gw_api.listener_sets && answers_listener_sets,
                 &stores.listener_sets
             ),
+            ready_when(gw_api.backend_tls_policies, &stores.backend_tls_policies),
+            // Not the ConfigMaps: routing never reads them, and listing every
+            // ConfigMap of a large cluster must not hold back the first apply
+            // or `/readyz`. Policy status waits for them instead.
         )
     };
     tokio::time::timeout(Duration::from_secs(120), sync)
@@ -1692,8 +1893,9 @@ async fn main() -> Result<()> {
                 // stream ending — fail fast rather than run blind.
                 //
                 // This covers the optional kinds as well as the core: installing
-                // TCPRoute or ListenerSet under a live controller must not leave
-                // it blind to the kind for the rest of the process's life either.
+                // TCPRoute, ListenerSet or BackendTLSPolicy under a live
+                // controller must not leave it blind to the kind for the rest of
+                // the process's life either.
                 if gw_api != GatewayApiSupport::full() {
                     match gateway_api_available(&ops_client).await {
                         Ok(now) if now != gw_api => {
@@ -1839,8 +2041,6 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    // Only as a stand-in resource type for the reflector-readiness tests.
-    use k8s_openapi::api::core::v1::ConfigMap;
 
     #[test]
     fn provisioning_and_worker_modes_cannot_be_combined() {
@@ -2115,6 +2315,69 @@ mod tests {
         assert!(slice_pings(&referenced, &slice(None, Some("web"))));
     }
 
+    fn config_map(namespace: &str, name: &str) -> ConfigMap {
+        serde_json::from_value(serde_json::json!({
+            "metadata": { "namespace": namespace, "name": name,
+                "labels": { "app": "x" },
+                "annotations": { "kubectl.kubernetes.io/last-applied-configuration": "{}" } },
+            "data": { "ca.crt": "PEM", "app.properties": "a=b" },
+            "binaryData": { "blob": "AAAA" }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_cached_config_map_keeps_its_ca_alone() {
+        let mut cm = config_map("demo", "ca");
+        trim_config_map(&mut cm);
+        assert_eq!(
+            serde_json::to_value(&cm).unwrap(),
+            serde_json::json!({
+                "apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": { "namespace": "demo", "name": "ca" },
+                "data": { "ca.crt": "PEM" }
+            })
+        );
+    }
+
+    #[test]
+    fn a_cached_config_map_keeps_a_ca_held_as_binary_data() {
+        // GEP-1897 names the key, not the field: a `ca.crt` under
+        // `binaryData` is the CA too, and must reach the builder.
+        let mut cm: ConfigMap = serde_json::from_value(serde_json::json!({
+            "metadata": { "namespace": "demo", "name": "ca" },
+            "data": { "app.properties": "a=b" },
+            "binaryData": { "ca.crt": "UEVN", "blob": "AAAA" }
+        }))
+        .unwrap();
+        trim_config_map(&mut cm);
+        assert_eq!(
+            serde_json::to_value(&cm).unwrap(),
+            serde_json::json!({
+                "apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": { "namespace": "demo", "name": "ca" },
+                "binaryData": { "ca.crt": "UEVN" }
+            })
+        );
+        assert_eq!(cm.binary_data.unwrap()["ca.crt"].0, b"PEM");
+    }
+
+    #[test]
+    fn only_a_config_map_a_policy_names_wakes_the_loop() {
+        let policy: BackendTlsPolicy = serde_json::from_value(serde_json::json!({
+            "metadata": { "namespace": "demo", "name": "btls" },
+            "spec": { "targetRefs": [{ "group": "", "kind": "Service", "name": "web" }],
+                "validation": { "hostname": "web.example.com", "caCertificateRefs": [
+                    { "group": "", "kind": "ConfigMap", "name": "ca" }] } }
+        }))
+        .unwrap();
+        let policies = [Arc::new(policy)];
+        assert!(config_map_pings(&policies, &config_map("demo", "ca")));
+        assert!(!config_map_pings(&policies, &config_map("demo", "lease")));
+        assert!(!config_map_pings(&policies, &config_map("other", "ca")));
+        assert!(!config_map_pings(&[], &config_map("demo", "ca")));
+    }
+
     #[test]
     fn empty_referenced_set_passes_every_slice() {
         // Before the first build populates the set, a missed wakeup is an
@@ -2236,6 +2499,21 @@ mod tests {
             .expect("gate must open once the initial LIST is applied");
     }
 
+    #[test]
+    fn policy_status_waits_for_the_config_map_list_without_blocking() {
+        let (store, mut writer) = reflector::store::<ConfigMap>();
+        assert!(!policy_status_ready(&store), "the list is not in yet");
+        writer.apply_watcher_event(&watcher::Event::Init);
+        writer.apply_watcher_event(&watcher::Event::InitApply(config_map("demo", "ca")));
+        assert!(!policy_status_ready(&store), "nor half of it");
+        writer.apply_watcher_event(&watcher::Event::InitDone);
+        assert!(policy_status_ready(&store));
+        // No watch (no BackendTLSPolicy CRD): never ready, nothing to write.
+        let (store, writer) = reflector::store::<ConfigMap>();
+        drop(writer);
+        assert!(!policy_status_ready(&store));
+    }
+
     #[tokio::test]
     async fn watched_store_with_dropped_writer_fails_fast() {
         // If a watched store's writer is gone the gate must error (fail fast),
@@ -2324,6 +2602,7 @@ mod tests {
             tcp_routes: false,
             udp_routes: false,
             listener_sets: false,
+            backend_tls_policies: false,
         };
         assert!(
             core_only.core,
@@ -2343,6 +2622,14 @@ mod tests {
             },
             GatewayApiSupport::full(),
         );
+        // Nor, before v1.4, a BackendTLSPolicy, whose watch closes ports.
+        assert_ne!(
+            GatewayApiSupport {
+                backend_tls_policies: false,
+                ..GatewayApiSupport::full()
+            },
+            GatewayApiSupport::full(),
+        );
         assert_eq!(
             GatewayApiSupport::default(),
             GatewayApiSupport {
@@ -2350,9 +2637,97 @@ mod tests {
                 tcp_routes: false,
                 udp_routes: false,
                 listener_sets: false,
+                backend_tls_policies: false,
             },
             "the Ingress-only default watches nothing"
         );
+    }
+
+    /// A client whose apiserver serves every kind but the plural resources in
+    /// `missing` (404) and `forbidden` (403), answering a probe's list with
+    /// an empty page.
+    fn probe_client(
+        missing: &'static [&'static str],
+        forbidden: &'static [&'static str],
+    ) -> Client {
+        use kube::client::Body;
+        let service = tower::service_fn(move |request: http::Request<Body>| async move {
+            let resource = request
+                .uri()
+                .path()
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            let failure = |code: u16, reason: &str| {
+                serde_json::json!({ "apiVersion": "v1", "kind": "Status", "status": "Failure",
+                    "reason": reason, "message": resource, "code": code })
+            };
+            let (status, body) = if missing.contains(&resource.as_str()) {
+                (404, failure(404, "NotFound"))
+            } else if forbidden.contains(&resource.as_str()) {
+                (403, failure(403, "Forbidden"))
+            } else {
+                (
+                    200,
+                    serde_json::json!({ "apiVersion": "v1", "kind": "List",
+                        "metadata": { "resourceVersion": "1" }, "items": [] }),
+                )
+            };
+            Ok::<_, std::convert::Infallible>(
+                http::Response::builder()
+                    .status(status)
+                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap(),
+            )
+        });
+        Client::new(service, "default")
+    }
+
+    /// BackendTLSPolicy closes Ingress backends too, so a cluster serving it
+    /// without the rest of the Gateway API still watches it.
+    #[tokio::test]
+    async fn backend_tls_policies_are_probed_without_the_core() {
+        let support = |missing, forbidden| async move {
+            gateway_api_available(&probe_client(missing, forbidden)).await
+        };
+        assert_eq!(support(&[], &[]).await.unwrap(), GatewayApiSupport::full());
+        // Partial install: Ingress-only routing, the policy still watched.
+        assert_eq!(
+            support(&["referencegrants"], &[]).await.unwrap(),
+            GatewayApiSupport {
+                backend_tls_policies: true,
+                ..GatewayApiSupport::default()
+            }
+        );
+        let nothing: &[&str] = &[
+            "gatewayclasses",
+            "gateways",
+            "httproutes",
+            "referencegrants",
+            "tcproutes",
+            "udproutes",
+            "listenersets",
+            "backendtlspolicies",
+        ];
+        assert_eq!(
+            support(nothing, &[]).await.unwrap(),
+            GatewayApiSupport::default()
+        );
+        assert_eq!(
+            support(&nothing[..7], &[]).await.unwrap(),
+            GatewayApiSupport {
+                backend_tls_policies: true,
+                ..GatewayApiSupport::default()
+            },
+            "the policy CRD alone"
+        );
+        // Forbidden is never "absent", with or without the core: read as
+        // absent, it would serve the targeted Ingress backends in cleartext.
+        assert!(support(&["referencegrants"], &["backendtlspolicies"])
+            .await
+            .is_err());
+        assert!(support(&[], &["backendtlspolicies"]).await.is_err());
     }
 
     #[test]

@@ -11,20 +11,25 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
-use k8s_openapi::api::core::v1::{Namespace, Secret, Service, ServicePort};
+use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Secret, Service, ServicePort};
 use k8s_openapi::api::discovery::v1::{EndpointPort, EndpointSlice};
 use k8s_openapi::api::networking::v1::Ingress;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::PrivateKeyDer;
 use serde::Serialize;
 use sozu_gw_gateway_api::{
-    Gateway, GatewayClass, HttpRoute, ListenerSet, ReferenceGrant, TcpRoute, UdpRoute,
+    BackendTlsPolicy, Gateway, GatewayClass, HttpRoute, ListenerSet, ReferenceGrant, TcpRoute,
+    UdpRoute,
 };
 use sozu_gw_ir as ir;
 
+mod backend_tls;
 mod gateway;
 mod listenerset;
 mod selector;
+pub use backend_tls::{
+    policy_names_config_map, BackendTlsPolicyResult, PolicyAncestorResult, CA_CERTIFICATE_KEY,
+};
 pub use gateway::{
     AddressType, DroppedRule, GatewayClassResult, GatewayResult, ListenerStatus, RequestedAddress,
     RouteKind, RouteParentResult, RouteResult,
@@ -401,6 +406,14 @@ pub struct Inputs {
     /// them. Read only by [`build_listener_sets`], to answer each ListenerSet
     /// naming one of our Gateways with its refusal.
     pub listener_sets: Vec<Arc<ListenerSet>>,
+    /// Optional like the layer-4 kinds. A Service port a policy targets is
+    /// closed to the HTTP routes reaching it (`backend_tls`): leaving these
+    /// out sends those routes' requests to it in cleartext.
+    pub backend_tls_policies: Vec<Arc<BackendTlsPolicy>>,
+    /// Read only for the `ca.crt` (under `data` or `binaryData`) a policy's
+    /// `caCertificateRefs` names, which decides its `ResolvedRefs` status; the
+    /// controller keeps that key alone.
+    pub config_maps: Vec<Arc<ConfigMap>>,
 }
 
 /// A problem found while building one Ingress. Surfaced for status + logging;
@@ -607,6 +620,20 @@ pub enum Problem {
         service: String,
         port: i32,
         app_protocol: String,
+    },
+    /// A `BackendTLSPolicy` asks for TLS to this route's backend Service port,
+    /// and Sōzu cannot open TLS to a backend. The port's cluster is programmed
+    /// with no backends, so Sōzu answers its HTTP requests `503` itself (and
+    /// closes a layer-4 connection) rather than send them in cleartext; see
+    /// `backend_tls`. `layer4` marks a TCPRoute that shares the port with an
+    /// HTTP route the policy closes: one Service port is one cluster.
+    BackendTlsPolicyUnsupported {
+        /// `namespace/name` of the oldest policy targeting the port.
+        policy: String,
+        /// `namespace/name` of the Service.
+        service: String,
+        port: i32,
+        layer4: bool,
     },
     /// A listener declares a `(port, protocol)` pair this gateway does not
     /// expose. The port is the client-visible one — the Service's port, not the
@@ -844,8 +871,9 @@ pub enum Problem {
         reason: &'static str,
     },
     /// A `spec.tls.frontend` `caCertificateRefs` entry naming a ConfigMap this
-    /// controller may read, for the HTTPS `listener` it covers: ConfigMaps
-    /// are not watched, so whether it exists and holds `ca.crt` is unknown.
+    /// controller may read, for the HTTPS `listener` it covers: this
+    /// controller validates no client certificate, so it never looks the
+    /// ConfigMap up or checks its `ca.crt`.
     /// It is never taken for a valid reference: the listener's `ResolvedRefs`
     /// is `False` / `CACertificateRefNotResolved` (a reason of this
     /// controller's, the Gateway API's own ones each saying the reference is
@@ -926,6 +954,7 @@ impl Problem {
             Problem::UnsupportedTlsMode { .. } => "UnsupportedTlsMode",
             Problem::UnsupportedProtocol { .. } => "UnsupportedProtocol",
             Problem::UnsupportedAppProtocol { .. } => "UnsupportedAppProtocol",
+            Problem::BackendTlsPolicyUnsupported { .. } => "BackendTlsPolicyUnsupported",
             Problem::PortNotExposed { .. } => "PortNotExposed",
             Problem::ListenerPortNotOwned { .. } => "ListenerPortNotOwned",
             Problem::L4RouteConflict { .. } => "L4RouteConflict",
@@ -1266,6 +1295,29 @@ impl std::fmt::Display for Problem {
                  needs TLS to the backend, and Sōzu cannot open TLS to a backend; the route \
                  still sends it cleartext HTTP/1.1"
             ),
+            Problem::BackendTlsPolicyUnsupported {
+                policy,
+                service,
+                port,
+                layer4: false,
+            } => write!(
+                f,
+                "BackendTLSPolicy {policy} asks for TLS to Service {service:?} port {port}, and \
+                 Sōzu cannot open TLS to a backend; the port is programmed with no backends, so \
+                 Sōzu answers its requests 503 rather than send them in cleartext"
+            ),
+            Problem::BackendTlsPolicyUnsupported {
+                policy,
+                service,
+                port,
+                layer4: true,
+            } => write!(
+                f,
+                "BackendTLSPolicy {policy} asks for TLS to Service {service:?} port {port}, which \
+                 an HTTP route also reaches, and Sōzu cannot open TLS to a backend; the port is \
+                 programmed with no backends rather than sent cleartext HTTP, and this route \
+                 shares it, so its connections are closed"
+            ),
             Problem::PortNotExposed {
                 listener,
                 declared,
@@ -1506,8 +1558,8 @@ impl std::fmt::Display for Problem {
             } => write!(
                 f,
                 "spec.tls.frontend caCertificateRef {} of HTTPS listener {:?} was not \
-                 resolved: this controller does not read ConfigMaps, so whether it exists and \
-                 holds ca.crt is unknown",
+                 resolved: this controller validates no client certificate, so it does not look \
+                 the ConfigMap up or check its ca.crt",
                 clip(reference, 400),
                 clip(listener, 200)
             ),
@@ -1596,6 +1648,9 @@ pub struct BuildOutput {
     pub gateway_classes: Vec<GatewayClassResult>,
     pub gateways: Vec<GatewayResult>,
     pub routes: Vec<RouteResult>,
+    /// One per `BackendTLSPolicy` in the inputs, with an ancestor per Gateway
+    /// whose HTTPRoutes reach a Service port the policy closes.
+    pub backend_tls_policies: Vec<BackendTlsPolicyResult>,
     /// `namespace/name` of every Service some route referenced — whether or not
     /// it resolved. Failed targets
     /// (`ServiceNotFound`, `NoReadyEndpoints`, …) are included on purpose: an
@@ -2119,7 +2174,7 @@ impl<'a> Index<'a> {
 }
 
 /// A Service port's protocol, `TCP` when unset (the apiserver's default).
-fn port_protocol(port: &ServicePort) -> &str {
+pub(crate) fn port_protocol(port: &ServicePort) -> &str {
     port.protocol.as_deref().unwrap_or("TCP")
 }
 
@@ -2198,9 +2253,21 @@ fn service_port<'a>(
             port: n.clone(),
         },
     })?;
+    Ok((port, port_cluster_id(namespace, service, ports, port)))
+}
+
+/// The id of the cluster one of a Service's port entries maps to; see
+/// [`service_port`].
+pub(crate) fn port_cluster_id(
+    namespace: &str,
+    service: &str,
+    ports: &[ServicePort],
+    port: &ServicePort,
+) -> String {
+    let first_with = ports.iter().find(|p| p.port == port.port);
     // `(port, protocol)` is unique within a Service, so comparing protocols
     // tells whether `port` is the first entry carrying its number.
-    let cluster_id = if first_with(port.port).map(port_protocol) == Some(port_protocol(port)) {
+    if first_with.map(port_protocol) == Some(port_protocol(port)) {
         format!("{namespace}.{service}.{}", port.port)
     } else {
         format!(
@@ -2208,15 +2275,14 @@ fn service_port<'a>(
             port.port,
             port_protocol(port).to_ascii_lowercase()
         )
-    };
-    Ok((port, cluster_id))
+    }
 }
 
 /// The Kubernetes standard application protocol (KEP-3726) for HTTP/2 over
 /// cleartext with prior knowledge.
 const APP_PROTOCOL_H2C: &str = "kubernetes.io/h2c";
 /// The Kubernetes standard application protocol for WebSocket over TLS.
-const APP_PROTOCOL_WSS: &str = "kubernetes.io/wss";
+pub(crate) const APP_PROTOCOL_WSS: &str = "kubernetes.io/wss";
 
 /// What a Service port's `appProtocol` asks of the connection an **HTTP**
 /// route (Ingress, HTTPRoute) opens to its backends — Gateway API GEP-1911,
@@ -2769,7 +2835,7 @@ fn same_match(a: &ir::Frontend, b: &ir::Frontend) -> bool {
 type OwnerClaim = (bool, Option<String>, String);
 
 /// The [`OwnerClaim`] of the object `meta` describes.
-fn owner_claim(
+pub(crate) fn owner_claim(
     namespace: &str,
     name: &str,
     meta: &k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta,
@@ -4749,6 +4815,18 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
         &mut results,
         &mut gw.routes,
     );
+    // Same moment, same reason: which Service ports a programmed HTTP(S)
+    // frontend proxies to is known only now.
+    let backend_tls_policies = backend_tls::settle_backend_tls_policies(
+        inputs,
+        &index,
+        &mut backends,
+        &frontends,
+        &folded,
+        &gw.l4_carriers,
+        &mut results,
+        &mut gw.routes,
+    );
     let frontends: Vec<ir::Frontend> = frontends
         .into_iter()
         .map(|sf| sf.frontend)
@@ -4777,6 +4855,7 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
         gateway_classes: gw.classes,
         gateways: gw.gateways,
         routes: gw.routes,
+        backend_tls_policies,
         referenced_services: referenced,
     }
 }

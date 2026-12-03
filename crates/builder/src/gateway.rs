@@ -1366,8 +1366,8 @@ fn selects_insecure_fallback(frontend: &GatewayTlsFrontend) -> bool {
 /// Gateway API names (`InvalidCACertificateKind`, `RefNotPermitted`; when every
 /// one is, the listener is refused `NoValidCACertificate` instead, as the API
 /// requires), and a ConfigMap that may resolve with `CACertificateRefNotResolved`:
-/// ConfigMaps are not watched, so whether it exists and holds `ca.crt` is
-/// unknown, and it is never taken for a valid one.
+/// this controller validates no client certificate, so it never looks the
+/// ConfigMap up, and never takes it for a valid one.
 ///
 /// A listener already refused for its port or its hostname goes through here
 /// too: its references are told all the same, and it keeps its own `Accepted`
@@ -3658,13 +3658,19 @@ struct L4Claim {
 }
 
 /// A layer-4 route parent whose claim ended up routing: its socket's winner,
-/// or a benign duplicate of the winner. Everything the health-check
-/// settlement needs, which runs after this module returns
-/// (`crate::settle_health_checks`): which cluster carries TCP or UDP, and
-/// where to report a check lost to UDP.
+/// or a benign duplicate of the winner. Everything the settlements that run
+/// after this module returns need (`crate::settle_health_checks`,
+/// `crate::backend_tls`): which cluster carries TCP or UDP, which Service
+/// ports it reaches, and where to report a check lost to UDP or a port a
+/// BackendTLSPolicy closes.
 pub(crate) struct L4Carrier {
     pub(crate) protocol: ir::L4Protocol,
     pub(crate) cluster_id: String,
+    /// The Service ports the carrier forwards to, as the ids of their own
+    /// clusters: `cluster_id` itself for a single reference; for a weighted
+    /// rule, whose cluster is the route's own, the ports of its references
+    /// with a positive weight ([`weighted::Plan::port_clusters()`]).
+    pub(crate) port_clusters: Vec<String>,
     /// `namespace/name` of the backend Service.
     pub(crate) service: String,
     /// The Service turns the check on itself (`sozu.io/health-check: tcp`).
@@ -4048,6 +4054,11 @@ fn attach_l4_routes(
         .iter()
         .filter_map(|i| claims[*i].cluster_id.as_deref())
         .collect();
+    // Read before `build_routed` takes the plans.
+    let pooled: BTreeMap<String, Vec<String>> = weighted_plans
+        .iter()
+        .map(|(id, plan)| (id.clone(), plan.port_clusters().iter().cloned().collect()))
+        .collect();
     weighted::build_routed(
         index,
         weighted_plans,
@@ -4061,9 +4072,15 @@ fn attach_l4_routes(
         .into_iter()
         .filter_map(|i| {
             let claim = &claims[i];
+            let cluster_id = claim.cluster_id.clone()?;
+            let port_clusters = pooled
+                .get(&cluster_id)
+                .cloned()
+                .unwrap_or_else(|| vec![cluster_id.clone()]);
             Some(L4Carrier {
                 protocol: claim.protocol,
-                cluster_id: claim.cluster_id.clone()?,
+                cluster_id,
+                port_clusters,
                 service: claim.service.clone(),
                 asks_for_health_check: claim.asks_for_health_check,
                 route: claim.route,

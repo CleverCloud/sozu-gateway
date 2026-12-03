@@ -225,6 +225,7 @@ mod tests {
             gateway_classes: vec![],
             gateways: vec![],
             routes: vec![],
+            backend_tls_policies: vec![],
             referenced_services: Default::default(),
         }
     }
