@@ -438,7 +438,9 @@ The 2026-12-01 v1.7.0 row and its focused runs used a modified copy of that wrap
 [record](conformance/gateway-http-tls-grpc-tcp-udp_crd-v1.7.0_2026-12-01.md#configuration-and-harness)
 lists every change. The commands above retain the historical v1.6.1 procedure.
 
-The gateway must be deployed with `rbac.allowStatusWrites=true` and a `sozu` GatewayClass present.
+The gateway must be deployed with a `sozu` GatewayClass present and must publish Gateway addresses:
+the chart's default does since they were [decoupled from Ingress status](UPGRADING.md#gateway-addresses-no-longer-need-rbacallowstatuswrites);
+before that it needed `rbac.allowStatusWrites=true`.
 For the historical HTTP-only command, name the report `gateway-http_crd-<bundle>_<YYYY-MM-DD>.yaml`;
 combined HTTP/TCP/UDP campaigns use `gateway-http-tcp-udp_crd-<bundle>_<YYYY-MM-DD>.yaml`, and
 five-profile ones `gateway-http-tls-grpc-tcp-udp_crd-<bundle>_<YYYY-MM-DD>.yaml`.

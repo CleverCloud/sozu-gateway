@@ -172,7 +172,9 @@ chart-lint:
     helm template {{HELM_RELEASE}} {{CHART}} --set image.controller.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000 > /dev/null
 
     # Provisioning renders, their inheritance and every rejected option (with
-    # the message the user sees) are asserted here rather than as bare renders.
+    # the message the user sees) are asserted here rather than as bare renders,
+    # and so is what each combination of the two rbac status switches publishes
+    # against what the ClusterRole grants.
     python3 scripts/test_gateway_instances.py
 
 # Package the Helm chart into dist/ (use TAG=v<semver>).

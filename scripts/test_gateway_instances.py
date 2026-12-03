@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check automatic Gateway infrastructure with Helm's own YAML parser."""
+"""Check automatic Gateway infrastructure and status publication with Helm's own YAML parser."""
 import json
 from pathlib import Path
 import shutil
@@ -42,7 +42,7 @@ def config(resources, name="sozu-gateway-template"):
     return json.loads(select(resources, "ConfigMap", name)["data"]["template.json"])
 
 
-class GatewayProvisioning(unittest.TestCase):
+class RenderedChart(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.temporary = tempfile.TemporaryDirectory()
@@ -66,6 +66,8 @@ class GatewayProvisioning(unittest.TestCase):
         ], text=True, capture_output=True, check=True).stdout
         return json.loads(next(line for line in output.splitlines() if line.startswith("{")))["items"]
 
+
+class GatewayProvisioning(RenderedChart):
     def test_disabled_preserves_default_routing_and_service_selectors(self):
         implicit = self.render()
         explicit = self.render(gatewayProvisioning={"enabled": False})
@@ -264,6 +266,49 @@ class GatewayProvisioning(unittest.TestCase):
             self.assertTrue(all(len(value) <= 63 for value in resource["metadata"].get("labels", {}).values()))
             if resource["kind"] == "Deployment":
                 self.assertTrue(all(len(value) <= 63 for value in resource["spec"]["selector"]["matchLabels"].values()))
+
+
+class StatusPublication(RenderedChart):
+    """Gateway addresses follow the Gateway status switch; Ingress status keeps its own."""
+
+    @staticmethod
+    def granted(resources, resource):
+        role = select(resources, "ClusterRole", "sozu")
+        return any(resource in rule["resources"] and "patch" in rule["verbs"] for rule in role["rules"])
+
+    def test_each_status_switch_writes_only_what_its_grant_covers(self):
+        # (rbac values, PUBLISH_SERVICE, INGRESS_STATUS_WRITES, GATEWAY_STATUS_WRITES);
+        # no rbac values = the chart's own defaults.
+        cases = [(None, "test/sozu", "false", None),
+                 ({"allowStatusWrites": True}, "test/sozu", None, None),
+                 ({"allowGatewayStatusWrites": False}, None, None, "false"),
+                 ({"allowStatusWrites": True, "allowGatewayStatusWrites": False}, "test/sozu", None, "false")]
+        for rbac, publish, ingress, gateway in cases:
+            with self.subTest(rbac=rbac):
+                resources = self.render(**({"rbac": rbac} if rbac else {}))
+                variables = env(select(resources, "Deployment", "sozu"))
+                self.assertEqual(variables.get("SOZU_GW_PUBLISH_SERVICE"), publish)
+                self.assertEqual(variables.get("SOZU_GW_INGRESS_STATUS_WRITES"), ingress)
+                self.assertEqual(variables.get("SOZU_GW_GATEWAY_STATUS_WRITES"), gateway)
+                # The binary writes each status by default once it has a Service
+                # to publish: a write the role does not grant would 403 on every pass.
+                writes_ingress = publish is not None and ingress != "false"
+                writes_gateways = gateway != "false"
+                self.assertEqual(self.granted(resources, "ingresses/status"), writes_ingress)
+                self.assertEqual(self.granted(resources, "gateways/status"), writes_gateways)
+                # Whoever writes Gateway status has the address to put in it.
+                if writes_gateways:
+                    self.assertIsNotNone(publish)
+
+    def test_ingress_only_instance_publishes_no_gateway_address(self):
+        # With provisioning, each Gateway gets its own instance and Service from
+        # the provisioner; the release's instance programs Ingress only.
+        for rbac, publish in [(None, None), ({"allowStatusWrites": True}, "test/sozu")]:
+            with self.subTest(rbac=rbac):
+                resources = self.render(gatewayProvisioning={"enabled": True}, **({"rbac": rbac} if rbac else {}))
+                variables = env(select(resources, "Deployment", "sozu"))
+                self.assertEqual(variables.get("SOZU_GW_PUBLISH_SERVICE"), publish)
+                self.assertNotIn("SOZU_GW_INGRESS_STATUS_WRITES", variables)
 
 
 if __name__ == "__main__":

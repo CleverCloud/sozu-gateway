@@ -131,9 +131,11 @@ struct Args {
     /// only on the next watch event or resync tick. `0` disables it.
     #[arg(long, env = "SOZU_GW_SOZU_PROBE_SECS", default_value = "2")]
     sozu_probe_secs: u64,
-    /// Publish this Service's LoadBalancer address into managed Ingresses'
-    /// `.status` (format `namespace/name`). Unset = don't write Ingress status.
-    /// Requires the `ingresses/status` RBAC (Helm `rbac.allowStatusWrites`).
+    /// Publish this Service's address (format `namespace/name`) into the
+    /// `.status.addresses` of the Gateways this instance programs, while
+    /// Gateway status writes are on, and into managed Ingresses' `.status`,
+    /// while Ingress status writes are on (`ingresses/status` RBAC, Helm
+    /// `rbac.allowStatusWrites`). Unset = publish no address anywhere.
     #[arg(long, env = "SOZU_GW_PUBLISH_SERVICE")]
     publish_service: Option<String>,
     /// Bind address for the health endpoints (`/healthz`, `/readyz`).
@@ -175,7 +177,9 @@ struct Args {
     )]
     gateway_status_writes: bool,
     /// Write Ingress status when publishing a Service address. Scoped Gateway
-    /// instances never write it; the default instance can disable it for RBAC.
+    /// instances never write it; the default instance disables it when it
+    /// lacks the `ingresses/status` grant but still publishes Gateway addresses
+    /// (the chart does so unless `rbac.allowStatusWrites`).
     #[arg(long, env = "SOZU_GW_INGRESS_STATUS_WRITES", default_value_t = true, action = clap::ArgAction::Set)]
     ingress_status_writes: bool,
     /// Server-side `timeoutSeconds` on every watch, which also sets kube-rs's
@@ -1131,10 +1135,7 @@ async fn reconcile(
             s.metadata.namespace.as_deref() == Some(ns) && s.metadata.name.as_deref() == Some(name)
         })
     });
-    let published = status::publication(
-        publish_reference.is_some(),
-        publish_svc.map(|svc| svc.as_ref()),
-    );
+    let published = status::publication(publish_reference, publish_svc.map(|svc| svc.as_ref()));
 
     // Skippable for least-privilege deployments running without the
     // gateways/status RBAC grants, where every write would 403.
@@ -1216,7 +1217,7 @@ async fn main() -> Result<()> {
 
     if let Some(ps) = &args.publish_service {
         if parse_publish_service(ps).is_none() {
-            warn!(publish_service = %ps, "--publish-service must be namespace/name; Ingress status will not be written");
+            warn!(publish_service = %ps, "--publish-service must be namespace/name; no address will be published into Ingress or Gateway status");
         }
     }
 

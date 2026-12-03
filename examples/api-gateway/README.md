@@ -12,7 +12,7 @@ installed in the cluster. Hosts are fictional — reach them with a `Host` heade
 | [header-filter.yaml](header-filter.yaml) | Request/response **header edits** | `RequestHeaderModifier` / `ResponseHeaderModifier` |
 | [redirect.yaml](redirect.yaml) | **Redirect** (scheme + status; hostname, path and port targets are supported too, a path target keeping the query), backend-less routes | `RequestRedirect` |
 | [url-rewrite.yaml](url-rewrite.yaml) | **Host and path rewrites**: the backend receives another `Host` (and `X-Forwarded-Host` with the original), or another path with the request's query, still from the route's own Service; and a `RegularExpression` match, read without the query | `URLRewrite` `hostname` / `path` `ReplaceFullPath` (Sōzu ≥ 2.3.4) |
-| [external-dns.yaml](external-dns.yaml) | **external-dns** integration | DNS from the HTTPRoute host + the controller-published `Gateway.status.addresses` (`rbac.allowStatusWrites=true`) |
+| [external-dns.yaml](external-dns.yaml) | **external-dns** integration | DNS from the HTTPRoute host + the controller-published `Gateway.status.addresses` (`rbac.allowGatewayStatusWrites`, on by default) |
 | [cert-manager.yaml](cert-manager.yaml) | **cert-manager** automatic TLS | `cert-manager.io/cluster-issuer` on the Gateway + listener `certificateRefs` |
 
 Honesty notes baked into the examples: a `RequestRedirect` rule carries no

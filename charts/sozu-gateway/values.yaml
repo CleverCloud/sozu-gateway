@@ -147,15 +147,23 @@ metrics:
 rbac:
   # Grant ingresses/status so the controller can publish the gateway's
   # LoadBalancer address into each Ingress's .status (the ADDRESS column, read by
-  # external-dns &co). When on, the chart also points the controller at its own
-  # Service via SOZU_GW_PUBLISH_SERVICE. Off by default for least-privilege.
+  # external-dns &co). Off by default for least-privilege; the chart then tells
+  # the controller not to write Ingress status. Gateway addresses do not depend
+  # on it: they follow allowGatewayStatusWrites below.
   allowStatusWrites: false
-  # Grant gatewayclasses/gateways/httproutes status writes. Unlike the optional
-  # Ingress LB-address write above, status conditions are integral to the
-  # Gateway API — they ARE its UX (Accepted/Programmed/ResolvedRefs) — so this
-  # defaults to on. Turn it off for least-privilege deployments that accept
-  # degraded status; the chart then also tells the controller to skip the
-  # writes (they are best-effort either way).
+  # Grant gatewayclasses/gateways/*routes status writes. Unlike the optional
+  # Ingress LB-address write above, status is integral to the Gateway API — it
+  # IS its UX (Accepted/Programmed/ResolvedRefs, and the address a Gateway is
+  # reached at) — so this defaults to on. Turn it off for least-privilege
+  # deployments that accept degraded status; the chart then also tells the
+  # controller to skip the writes (they are best-effort either way).
+  #
+  # With it on, each Gateway's status.addresses carries this release's Service
+  # address (what external-dns's gateway sources and the conformance suite
+  # read): a LoadBalancer's ingress IPs or hostnames, a ClusterIP's cluster IPs,
+  # nothing for a NodePort. While a LoadBalancer has no address yet, its
+  # Gateways read Programmed=False / AddressNotAssigned; routing is not held
+  # back. Gateways under gatewayProvisioning get their own Service's address.
   #
   # What "degraded status" means, spelled out: this switch covers EVERY route
   # kind, not just HTTPRoute. With it off, a route that this controller refuses

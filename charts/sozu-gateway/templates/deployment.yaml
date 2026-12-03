@@ -191,11 +191,23 @@ spec:
               value: "true"
             {{- end }}
             {{- end }}
-            {{- if .Values.rbac.allowStatusWrites }}
-            # Publish this gateway's LoadBalancer address into managed Ingresses'
-            # .status (needs the ingresses/status grant gated by the same flag).
+            {{- /* With provisioning on, this instance serves Ingress only and
+                   each Gateway instance gets its own Service from the
+                   provisioner, which writes the key itself. */}}
+            {{- $gatewayAddresses := and .Values.rbac.allowGatewayStatusWrites (ne (include "sozu-gateway.gatewayProvisioningEnabled" .) "true") }}
+            {{- if or .Values.rbac.allowStatusWrites $gatewayAddresses }}
+            # The Service whose address is published: into the .status.addresses
+            # of the Gateways this instance programs (none when it serves
+            # Ingress only) while Gateway status writes are on, and into managed
+            # Ingresses' .status only under rbac.allowStatusWrites, which gates
+            # the ingresses/status grant.
             - name: SOZU_GW_PUBLISH_SERVICE
               value: "{{ .Release.Namespace }}/{{ include "sozu-gateway.fullname" . }}"
+            {{- if not .Values.rbac.allowStatusWrites }}
+            # No ingresses/status grant: every Ingress write would 403.
+            - name: SOZU_GW_INGRESS_STATUS_WRITES
+              value: "false"
+            {{- end }}
             {{- end }}
             {{- if not .Values.rbac.allowGatewayStatusWrites }}
             # Without the */status grants every write would 403; tell the

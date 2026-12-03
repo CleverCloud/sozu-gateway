@@ -12,8 +12,9 @@ or in CI. `just conformance-image` builds it and tests the wrapper's selection v
 
 Requirements: Python 3, kubectl, an explicit context, standard Gateway API v1.6.2 CRDs,
 and a GatewayClass accepted by the controller. The controller's publish Service must have real
-LoadBalancer addresses reachable from a Pod and expose HTTP port 80. Install the gateway with
-`rbac.allowStatusWrites=true`; [values.yaml](values.yaml) lists the HTTP/TCP/UDP ports used by
+LoadBalancer addresses reachable from a Pod and expose HTTP port 80. The suite reads them from
+the Gateways' `status.addresses`, which the controller fills while `rbac.allowGatewayStatusWrites`
+is on (the chart's default); [values.yaml](values.yaml) lists the HTTP/TCP/UDP ports used by
 the suite. Review those values before applying them to an existing deployment.
 
 Use a dedicated test cluster. The official suite deletes entire fixture namespaces, including

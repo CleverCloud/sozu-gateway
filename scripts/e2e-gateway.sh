@@ -7,6 +7,9 @@
 # The query string is checked across a path target, redirect and rewrite: Sōzu
 # keeps it only on the path-only rules every match but the root prefix becomes
 # (REGEX_PATH, Sōzu >= 2.3.4; see PROTOCOL.md §13).
+#
+# The chart is installed with its default rbac values, so the example Gateway's
+# status.addresses is checked against the gateway Service too.
 set -euo pipefail
 source "$(dirname "$0")/e2e-lib.sh"
 
@@ -88,5 +91,32 @@ wait_for "200 GET /new?q=1&r=2 HTTP/1.1" "path-rewrite status and backend reques
 echo "==> HTTPRoute RegularExpression: matched against the path, not its query"
 wait_for "200 GET /api/v2?x=1 HTTP/1.1" "RegularExpression ^/api/v[0-9]+\$ on /api/v2?x=1" \
   request_line_seen "/api/v2?x=1"
+
+echo "==> Gateway status.addresses under the default rbac values"
+# Gateway addresses follow the Gateway status switch alone, not the Ingress one
+# this suite leaves off. Judged against the Service on every poll: its
+# load-balancer addresses with Programmed True or, while it has none (a cluster
+# without a load-balancer implementation), AddressNotAssigned.
+gateway_address_seen() {
+  local lb addresses programmed
+  # Each point as the controller publishes it: its IP, else its hostname.
+  lb="$(kubectl -n "$NS" get svc "$RELEASE" \
+    -o jsonpath='{range .status.loadBalancer.ingress[*]}{.ip}{","}{.hostname}{"\n"}{end}' \
+    | awk -F, 'NF { print ($1 != "" ? $1 : $2) }' | sort | paste -sd' ' -)" || return 1
+  addresses="$(kubectl -n "$DEMO_NS" get gateway examples-gw \
+    -o jsonpath='{range .status.addresses[*]}{.value}{"\n"}{end}' \
+    | sort | paste -sd' ' -)" || return 1
+  programmed="$(kubectl -n "$DEMO_NS" get gateway examples-gw \
+    -o jsonpath='{.status.conditions[?(@.type=="Programmed")].status}/{.status.conditions[?(@.type=="Programmed")].reason}')" \
+    || return 1
+  if [ -z "$lb" ] && [ "$programmed" = "False/AddressNotAssigned" ]; then
+    echo consistent
+  elif [ -n "$lb" ] && [ "$programmed" = "True/Programmed" ] && [ "$addresses" = "$lb" ]; then
+    echo consistent
+  else
+    echo "Service [$lb], Gateway $programmed [$addresses]"
+  fi
+}
+wait_for consistent "examples-gw status agrees with the gateway Service" gateway_address_seen
 
 echo "==> gateway e2e DONE"

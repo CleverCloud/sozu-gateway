@@ -2,13 +2,10 @@
 #
 # external-dns's gateway-httproute source turns an HTTPRoute's hostnames into DNS
 # records pointing at the parent Gateway's `.status.addresses` — which this
-# controller fills from the gateway's LoadBalancer. So you need status write-back
-# enabled:
-#
-#   helm upgrade ... --set rbac.allowStatusWrites=true
-#
-# and external-dns running with `--source=gateway-httproute`. Requires the
-# Gateway API CRDs.
+# controller fills from the gateway's LoadBalancer whenever Gateway status
+# writes are on (`rbac.allowGatewayStatusWrites`, the chart's default; the
+# Ingress switch `rbac.allowStatusWrites` is not needed). Run external-dns with
+# `--source=gateway-httproute`. Requires the Gateway API CRDs.
 #
 # Verify the prerequisite (this controller's side):
 #   kubectl -n sozu-demo get gateway gw-edns -o jsonpath='{.status.addresses}'
