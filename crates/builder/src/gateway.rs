@@ -711,6 +711,12 @@ pub(crate) fn build_gateway(
     });
     for route in http_routes {
         let (rns, rname) = meta_nn(&route.metadata.namespace, &route.metadata.name);
+        // `hostnames: []` specifies no hostname, exactly like an absent field:
+        // the Gateway API defines attachment for routes that "have not
+        // specified any hostnames", and the apiserver keeps an explicit empty
+        // array. Read once here, so the binding decision and the frontends
+        // every rule emits can never disagree on it.
+        let route_hostnames = route.spec.hostnames.as_deref().filter(|h| !h.is_empty());
         let mut parents = Vec::new();
 
         for pref in route.spec.parent_refs.iter().flatten() {
@@ -764,8 +770,7 @@ pub(crate) fn build_gateway(
                 .iter()
                 .copied()
                 .filter_map(|l| {
-                    let (served, withheld) =
-                        listener_hostnames(route.spec.hostnames.as_deref(), l, &registered);
+                    let (served, withheld) = listener_hostnames(route_hostnames, l, &registered);
                     any_withheld |= !withheld.is_empty();
                     // Each name once per listener already, so no search of
                     // `problems`: a route can withhold its 16 names on every
@@ -2442,12 +2447,12 @@ fn host_intersection(route: &str, listener: &str) -> Option<String> {
 
 /// The hostnames a route serves on a listener: the route's hostnames intersected
 /// with the listener's hostname constraint (a missing listener hostname matches
-/// any; a route with no hostnames inherits the listener's; both missing is a
-/// catch-all `*`, which Sōzu routes as `DomainRule::Any`). Several route
-/// hostnames can narrow to one name (`*.com` and `*.example.com` on a
-/// `*.example.com` listener), which is listed once.
+/// any; a route with no hostnames — an absent list or an empty one — inherits
+/// the listener's; both missing is a catch-all `*`, which Sōzu routes as
+/// `DomainRule::Any`). Several route hostnames can narrow to one name (`*.com`
+/// and `*.example.com` on a `*.example.com` listener), which is listed once.
 fn effective_hostnames(route: Option<&[String]>, listener: Option<&str>) -> Vec<String> {
-    match (route, listener) {
+    match (route.filter(|r| !r.is_empty()), listener) {
         (Some(routes), Some(l)) => {
             let mut hosts: Vec<String> = Vec::new();
             for host in routes.iter().filter_map(|h| host_intersection(h, l)) {
@@ -3158,6 +3163,25 @@ fn reference_granted(
 #[cfg(test)]
 mod tests {
     use super::{effective_hostnames, host_intersection, wildcard_covers};
+
+    #[test]
+    fn an_empty_route_hostname_list_reads_as_an_absent_one() {
+        // `hostnames: []` names no hostname: it inherits the listener's, or is
+        // the catch-all without one — never an empty intersection, which would
+        // leave the route attached to nothing.
+        for listener in [None, Some("app.example.com"), Some("*.example.com")] {
+            assert_eq!(
+                effective_hostnames(Some(&[]), listener),
+                effective_hostnames(None, listener),
+                "listener hostname {listener:?}"
+            );
+        }
+        assert_eq!(effective_hostnames(Some(&[]), None), ["*"]);
+        assert_eq!(
+            effective_hostnames(Some(&[]), Some("app.example.com")),
+            ["app.example.com"]
+        );
+    }
 
     #[test]
     fn wildcard_covers_one_or_more_labels() {
