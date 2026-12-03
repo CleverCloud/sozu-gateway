@@ -361,10 +361,27 @@ that is no RFC 9110 token (a `remove` name is never written, and the CRD leaves 
 writes the edit as given and keeps the framing it received, so a response `Content-Length`
 desynchronises the client connection and a request one smuggles the body to the backend as a
 request (measured, `framing-headers_sozu-2.3.7_*`). Unsupported
-sub-fields (`RequestMirror`, for example) are reported, never half-applied. A `RequestRedirect`
+sub-fields (`RequestMirror`, for example) are reported, never half-applied. The filters of a
+rule's **only `backendRef`** are that rule's, run after its own and checked with them
+(`gateway::parse_filters`, one `URLRewrite` across both levels, the same header checks): a
+header a later filter `set`s or `remove`s drops the values earlier ones appended
+(`drop_overwritten_values`), since Sōzu applies every deletion before any append. `Host` is the
+exception (Sōzu forwards the last value as the authority, a hostname rewrite above it, and never
+removes it): a `Host` edit after a `URLRewrite` hostname is refused, and a `remove` of `Host`
+does nothing, so it drops no earlier value either (the documented no-op). A redirect naming no
+hostname takes its `Location` host from the authority the client sent, before any request edit
+runs, so a `Host` edit (`set`, `add`, `remove`) ahead of one is refused, the rule's own list
+included. Refused here means a dropped rule, as for a rule's own filters; a filter type this
+build does not know rejects the route on either level. A rule dropped for its filters still has
+its backendRef looked up, for `ResolvedRefs`, but gets no cluster. Filters on one backendRef
+among several are reported with the split, which `ResolvedRefs` alone tells. A `RequestRedirect`
 rule has no `backendRef` (the API forbids it), so it becomes a **cluster-less frontend** — hence `ir::Frontend::cluster_id` is
-`Option<String>`. **`URLRewrite.hostname` and `path.replaceFullPath` are wired**, as
-`rewrite_host` and `rewrite_path`; `ReplacePrefixMatch` is not (it needs a capture the emitted
+`Option<String>`; one on a backendRef keeps that backend's cluster, which Sōzu never reaches
+(a `RouteCollision` it wins names `<redirect>`). Sōzu answers a redirect before it copies the
+frontend's response edits, so a `ResponseHeaderModifier` beside one refuses the rule, whichever
+of the rule and its backendRef carries each (measured on 2.3.7, `redirect-response-headers_*`).
+**`URLRewrite.hostname` and `path.replaceFullPath` are wired**, as `rewrite_host` and
+`rewrite_path`; `ReplacePrefixMatch` is not (it needs a capture the emitted
 rules lack, below): reported, and its rule served without the rewrite, hostname included, never
 half-applied. A path target, redirect or rewrite, keeps the request's query because every
 HTTPRoute match but the root prefix is path-only (`REGEX_PATH`, see the pathType bullet), on
@@ -384,7 +401,8 @@ hostname becomes `rewrite_host`, which changes only the
 forwarded host — the backend dialled stays the cluster's. Through 2.3.3 it sent **two** `Host:`
 lines to an HTTP/1 backend, which a Go backend answers `400`; since 2.3.4 (upstream 026a1fb8)
 one, `:authority` to an HTTP/2 backend, and the same Go backend answers `200`; it also wins over
-a request header edit of `Host` (measured on 2.3.2 and 2.3.6, `rewrite-host-go_*`). On a host
+a request header edit of `Host` (measured on 2.3.2 and 2.3.6, `rewrite-host-go_*`), so one that
+runs after the rewrite is refused. On a host
 rewrite Sōzu writes its own `X-Forwarded-Host`, the host the client sent, after the frontend's
 edits (read in the upstream source, under the default `forwarded_headers`), so a `set` or
 `remove` of that header beside the rewrite is refused. So are a hostname outside the CRD's
@@ -421,9 +439,10 @@ Every condition message of ours is held to `MAX_MESSAGE_BYTES` (8 KiB) in `build
 controller's is carried through as read), a problem list sharing it so each problem shown keeps its head: the CRDs refuse a message over 32768
 characters, and the whole status patch with it, and a tenant sets the length of some diagnostics.
 **A route is accepted as soon as one of its rules is implemented** (the Gateway API's rule): an
-HTTPRoute rule, or match, refused for what it asks for (a filter that cannot be honoured, a
-`retry` with `attempts: 0`, a query or refused header match, a regex Sōzu cannot compile) is a
-builder `DroppedRule`, written as `PartiallyInvalid: True` / `UnsupportedValue` (message starting
+HTTPRoute rule, or match, refused for what it asks for (a filter that cannot be honoured, whether
+on the rule or on its only backendRef; a `retry` with `attempts: 0`; a query or refused header
+match; a regex Sōzu cannot compile) is a builder `DroppedRule`, written as
+`PartiallyInvalid: True` / `UnsupportedValue` (message starting
 "Dropped Rule", bounded per rule shown) beside `Accepted: True`, and the route counts toward
 `attachedRoutes`; only a route whose every rule is dropped reads `Accepted: False` /
 `UnsupportedValue`. Matches are checked before the backend resolves, so a drop never depends on a
@@ -436,8 +455,9 @@ header, in any case) is not looked at; its rule or match is never guessed at (an
 used to be served as a prefix), the other rules stay programmed as before, and it is looked for
 before any other refusal of its filter or match, so the reason names it. A `retry.backoff` rejects
 the whole route the same way, its field saying so too (`DroppedRule::rejects_route`, which
-`build_gateway` reads; it is looked for on a rule a filter already drops). A backend reference is **never** a
-dropped rule: an invalid one the API keeps (it answers `500`) with the route accepted, which
+`build_gateway` reads; it is looked for on a rule a filter already drops). What a backend
+reference resolves to is **never** a dropped rule (the filters of a rule's only backendRef are
+the rule's, above): an invalid one the API keeps (it answers `500`) with the route accepted, which
 conformance checks, so it stays a `ResolvedRefs` matter even though Sōzu, with no native `500`
 (#78), programs nothing for it; a weighted split or a `weight: 0` is no invalid reference (the
 API wants `ResolvedRefs: True` and the split or the `500`), and its `ResolvedRefs: False` /

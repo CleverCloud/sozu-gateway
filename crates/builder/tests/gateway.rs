@@ -932,36 +932,6 @@ fn a_route_without_retry_reports_none() {
 }
 
 #[test]
-fn backend_ref_filters_are_reported_unsupported() {
-    // Filters scoped to a backendRef have no Sōzu equivalent (filters wire
-    // onto the frontend). They must be reported, not silently dropped — and
-    // never half-applied onto the frontend.
-    let route: HttpRoute = from_json(json!({
-        "metadata": { "name": "route", "namespace": "demo" },
-        "spec": {
-            "parentRefs": [{ "name": "gw" }],
-            "hostnames": ["app.example.com"],
-            "rules": [{
-                "backendRefs": [{ "name": "web", "port": 80, "filters": [
-                    { "type": "RequestHeaderModifier", "requestHeaderModifier": {
-                        "set": [{ "name": "X-Env", "value": "prod" }] } }
-                ]}]
-            }]
-        }
-    }));
-    let out = build(&BuildConfig::default(), &inputs_with(route));
-
-    assert_eq!(out.ir.frontends.len(), 1, "the backend still routes");
-    assert!(
-        out.ir.frontends[0].filters.header_mods.is_empty(),
-        "the backendRef filter must not leak onto the frontend"
-    );
-    assert!(out.routes[0].parents[0].problems.iter().any(
-        |p| matches!(p, Problem::FilterUnsupported { kind } if kind.contains("backendRef web"))
-    ));
-}
-
-#[test]
 fn http_route_filters_map_to_ir() {
     let route: HttpRoute = from_json(json!({
         "metadata": { "name": "route", "namespace": "demo" },
@@ -7923,5 +7893,1213 @@ mod partially_invalid {
         let parent = &out.routes[0].parents[0];
         assert!(parent.accepted);
         assert!(!parent.dropped_rules[0].unknown_value);
+    }
+}
+
+/// Filters on a backendRef run "if and only if the request is being forwarded
+/// to the backend defined here" (Gateway API v1.7.0 `httproute_types.go:1896`):
+/// on a rule with a single backendRef, every request the rule matches, after
+/// the rule's own filters (`:146-148`: matching, processing, forwarding).
+mod backend_ref_filters {
+    use super::*;
+
+    /// One rule matching `/filtered` with `rule_filters` and one backendRef to
+    /// `web:80` with `backend_filters` (either `null` for none), beside a
+    /// plain rule that must keep routing whatever happens to the first.
+    fn build_rule(
+        rule_filters: serde_json::Value,
+        backend_filters: serde_json::Value,
+    ) -> sozu_gw_builder::BuildOutput {
+        let mut backend = json!({ "name": "web", "port": 80 });
+        if !backend_filters.is_null() {
+            backend["filters"] = backend_filters;
+        }
+        let mut rule = json!({
+            "matches": [{ "path": { "type": "PathPrefix", "value": "/filtered" } }],
+            "backendRefs": [backend]
+        });
+        if !rule_filters.is_null() {
+            rule["filters"] = rule_filters;
+        }
+        let route: HttpRoute = from_json(json!({
+            "metadata": { "name": "route", "namespace": "demo" },
+            "spec": {
+                "parentRefs": [{ "name": "gw" }],
+                "hostnames": ["app.example.com"],
+                "rules": [rule, {
+                    "matches": [{ "path": { "type": "PathPrefix", "value": "/plain" } }],
+                    "backendRefs": [{ "name": "web", "port": 80 }]
+                }]
+            }
+        }));
+        build(&BuildConfig::default(), &inputs_with(route))
+    }
+
+    fn filtered(out: &sozu_gw_builder::BuildOutput) -> Option<&ir::Frontend> {
+        out.ir
+            .frontends
+            .iter()
+            .find(|f| f.path == ir::PathMatch::Prefix("/filtered".into()))
+    }
+
+    fn plain_routes(out: &sozu_gw_builder::BuildOutput) -> bool {
+        out.ir
+            .frontends
+            .iter()
+            .any(|f| f.path == ir::PathMatch::Prefix("/plain".into()))
+    }
+
+    fn reported(out: &sozu_gw_builder::BuildOutput, needle: &str) -> bool {
+        out.routes[0].parents[0]
+            .problems
+            .iter()
+            .any(|p| matches!(p, Problem::FilterUnsupported { kind } if kind.contains(needle)))
+    }
+
+    /// The rule is refused whole: not programmed, and dropped (rule 0, every
+    /// match) for a reason naming `needle`, which rejects nothing more. The
+    /// sibling rule still routes, so the route stays `Accepted` and the drop
+    /// is what `PartiallyInvalid` reports; its reasons reach the Events.
+    fn assert_refused(out: &sozu_gw_builder::BuildOutput, needle: &str) {
+        let parent = &out.routes[0].parents[0];
+        assert!(filtered(out).is_none(), "the rule must not be programmed");
+        assert!(plain_routes(out), "the sibling rule keeps routing");
+        assert!(parent.accepted, "{needle}: {:?}", parent.problems);
+        assert_eq!(parent.accepted_reason, "Accepted");
+        let [dropped] = parent.dropped_rules.as_slice() else {
+            panic!("one dropped rule: {:?}", parent.dropped_rules);
+        };
+        assert_eq!((dropped.index, dropped.matches.as_ref()), (0, None));
+        assert!(!dropped.rejects_route(), "{dropped:?}");
+        assert!(
+            dropped
+                .problems
+                .iter()
+                .any(|p| matches!(p, Problem::FilterUnsupported { kind } if kind.contains(needle))),
+            "expected the drop to name {needle:?}: {:?}",
+            dropped.problems
+        );
+        assert!(
+            dropped.problems.iter().all(|p| parent.problems.contains(p)),
+            "the drop's reasons reach the Events: {:?}",
+            dropped.problems
+        );
+        assert!(
+            reported(out, needle),
+            "expected a FilterUnsupported naming {needle:?}: {:?}",
+            parent.problems
+        );
+    }
+
+    type Edit<'a> = (ir::HeaderTarget, &'a str, Option<&'a str>);
+
+    /// The edits of the frontend serving `/filtered`.
+    fn mods(out: &sozu_gw_builder::BuildOutput) -> Vec<Edit<'_>> {
+        filtered(out)
+            .expect("the rule is programmed")
+            .filters
+            .header_mods
+            .iter()
+            .map(|m| (m.on, m.key.as_str(), m.value.as_deref()))
+            .collect()
+    }
+
+    /// One backendRef's filters are its rule's: programmed alike, refused
+    /// alike, reported alike — the backendRef's reports name it. Every filter
+    /// kind and every outcome: programmed, served without a part that is
+    /// reported, and refused.
+    #[test]
+    fn a_single_backend_refs_filters_are_handled_as_the_rules() {
+        let cases = [
+            // HTTPRouteBackendRequestHeaderModifier's `/multiple` rule.
+            json!([{ "type": "RequestHeaderModifier", "requestHeaderModifier": {
+                "set": [{ "name": "X-Header-Set-1", "value": "header-set-1" },
+                        { "name": "X-Header-Set-2", "value": "header-set-2" }],
+                "add": [{ "name": "X-Header-Add-1", "value": "header-add-1" },
+                        { "name": "X-Header-Add-2", "value": "header-add-2" },
+                        { "name": "X-Header-Add-3", "value": "header-add-3" }],
+                "remove": ["X-Header-Remove-1", "X-Header-Remove-2"] } }]),
+            json!([
+                { "type": "RequestHeaderModifier", "requestHeaderModifier": {
+                    "set": [{ "name": "X-Env", "value": "prod" }] } },
+                { "type": "ResponseHeaderModifier", "responseHeaderModifier": {
+                    "add": [{ "name": "X-Served-By", "value": "sozu" }],
+                    "remove": ["Server"] } }
+            ]),
+            json!([{ "type": "URLRewrite", "urlRewrite": {
+                "hostname": "internal.example.com",
+                "path": { "type": "ReplaceFullPath", "replaceFullPath": "/v2" } } }]),
+            // Served without the part, and reported.
+            json!([{ "type": "URLRewrite", "urlRewrite": {
+                "path": { "type": "ReplacePrefixMatch", "replacePrefixMatch": "/v2" } } }]),
+            json!([{ "type": "RequestMirror", "requestMirror": {
+                "backendRef": { "name": "mirror", "port": 80 } } }]),
+            json!([{ "type": "ExtensionRef", "extensionRef": {
+                "group": "example.com", "kind": "Filter", "name": "f" } }]),
+            // Refused.
+            json!([{ "type": "CORS", "cors": { "allowOrigins": ["https://a.example"] } }]),
+            json!([{ "type": "ExternalAuth" }]),
+            json!([{ "type": "RequestHeaderModifier", "requestHeaderModifier": {
+                "set": [{ "name": "X-Empty", "value": "" }] } }]),
+            json!([{ "type": "ResponseHeaderModifier", "responseHeaderModifier": {
+                "add": [{ "name": "X-Split", "value": "a\r\nX-Injected: 1" }] } }]),
+            json!([{ "type": "URLRewrite", "urlRewrite": {
+                "path": { "type": "ReplaceFullPath", "replaceFullPath": "/price$1" } } }]),
+            json!([{ "type": "URLRewrite", "urlRewrite": { "hostname": "Internal.example.com" } }]),
+            json!([{ "type": "RequestRedirect", "requestRedirect": {
+                "statusCode": 303, "scheme": "https" } }]),
+            json!([
+                { "type": "RequestHeaderModifier", "requestHeaderModifier": {
+                    "remove": ["X-Forwarded-Host"] } },
+                { "type": "URLRewrite", "urlRewrite": { "hostname": "internal.example.com" } }
+            ]),
+            json!([
+                { "type": "URLRewrite", "urlRewrite": { "hostname": "internal.example.com" } },
+                { "type": "RequestHeaderModifier", "requestHeaderModifier": {
+                    "set": [{ "name": "Host", "value": "other.example.com" }] } }
+            ]),
+            json!([
+                { "type": "RequestHeaderModifier", "requestHeaderModifier": {
+                    "set": [{ "name": "Host", "value": "other.example.com" }] } },
+                { "type": "RequestRedirect", "requestRedirect": { "scheme": "https" } }
+            ]),
+            // A RequestRedirect beside a ResponseHeaderModifier, refused on
+            // the rule's own list too (`response_edits_beside_a_redirect`).
+            json!([
+                { "type": "RequestRedirect", "requestRedirect": { "scheme": "https" } },
+                { "type": "ResponseHeaderModifier", "responseHeaderModifier": {
+                    "set": [{ "name": "Cache-Control", "value": "no-store" }] } }
+            ]),
+            // Framing and connection headers, `Expect` and a name that is no
+            // token: checked by the same calls on either level.
+            json!([{ "type": "RequestHeaderModifier", "requestHeaderModifier": {
+                "set": [{ "name": "Content-Length", "value": "0" }] } }]),
+            json!([{ "type": "ResponseHeaderModifier", "responseHeaderModifier": {
+                "set": [{ "name": "content-length", "value": "5" }] } }]),
+            json!([{ "type": "RequestHeaderModifier", "requestHeaderModifier": {
+                "remove": ["Transfer-Encoding"] } }]),
+            json!([{ "type": "RequestHeaderModifier", "requestHeaderModifier": {
+                "add": [{ "name": "Expect", "value": "100-continue" }] } }]),
+            json!([{ "type": "ResponseHeaderModifier", "responseHeaderModifier": {
+                "add": [{ "name": "X-Split:", "value": "1" }] } }]),
+            // Programmed: a redirect naming only its status, the request URL.
+            json!([{ "type": "RequestRedirect", "requestRedirect": { "statusCode": 301 } }]),
+        ];
+        for filters in cases {
+            let on_rule = build_rule(filters.clone(), json!(null));
+            let on_backend = build_rule(json!(null), filters.clone());
+            assert_eq!(filtered(&on_backend), filtered(&on_rule), "{filters}");
+            assert!(plain_routes(&on_backend), "{filters}");
+            let rule = &on_rule.routes[0].parents[0];
+            let backend = &on_backend.routes[0].parents[0];
+            assert_eq!(
+                (backend.accepted, backend.accepted_reason),
+                (rule.accepted, rule.accepted_reason),
+                "{filters}"
+            );
+            assert_eq!(
+                (backend.resolved_refs, backend.resolved_refs_reason),
+                (rule.resolved_refs, rule.resolved_refs_reason),
+                "{filters}"
+            );
+            let named = |problems: &[Problem]| -> Vec<Problem> {
+                problems
+                    .iter()
+                    .map(|p| match p {
+                        Problem::FilterUnsupported { kind } => Problem::FilterUnsupported {
+                            kind: format!("on backendRef web, {kind}"),
+                        },
+                        other => other.clone(),
+                    })
+                    .collect()
+            };
+            assert_eq!(backend.problems, named(&rule.problems), "{filters}");
+            // Dropped alike, for the same reasons: `PartiallyInvalid` and the
+            // route's acceptance read the same whichever level carries them.
+            let dropped: Vec<_> = rule
+                .dropped_rules
+                .iter()
+                .map(|d| sozu_gw_builder::DroppedRule {
+                    problems: named(&d.problems),
+                    ..d.clone()
+                })
+                .collect();
+            assert_eq!(backend.dropped_rules, dropped, "{filters}");
+        }
+    }
+
+    /// HTTPRouteBackendRequestHeaderModifier: the backendRef's edits reach
+    /// the frontend, and the route reads healthy.
+    #[test]
+    fn a_backend_ref_header_modifier_is_programmed() {
+        let out = build_rule(
+            json!(null),
+            json!([{ "type": "RequestHeaderModifier", "requestHeaderModifier": {
+                "set": [{ "name": "X-Header-Set", "value": "header-set" }],
+                "add": [{ "name": "X-Header-Add", "value": "header-add" }],
+                "remove": ["X-Header-Remove"] } }]),
+        );
+        let parent = &out.routes[0].parents[0];
+        assert!(parent.accepted && parent.resolved_refs, "{parent:?}");
+        assert!(parent.problems.is_empty(), "{:?}", parent.problems);
+        assert_eq!(
+            mods(&out),
+            vec![
+                (ir::HeaderTarget::Request, "X-Header-Set", None),
+                (
+                    ir::HeaderTarget::Request,
+                    "X-Header-Set",
+                    Some("header-set")
+                ),
+                (
+                    ir::HeaderTarget::Request,
+                    "X-Header-Add",
+                    Some("header-add")
+                ),
+                (ir::HeaderTarget::Request, "X-Header-Remove", None),
+            ]
+        );
+        assert_eq!(
+            filtered(&out).unwrap().cluster_id.as_deref(),
+            Some("demo.web.80")
+        );
+    }
+
+    /// HTTPRouteBackendURLRewrite: a `ReplaceFullPath` on the backendRef is
+    /// programmed; a `ReplacePrefixMatch` is reported and its rule served
+    /// without it, as on a rule, and neither touches `ResolvedRefs`.
+    #[test]
+    fn a_backend_ref_url_rewrite_is_programmed_as_a_rules() {
+        let out = build_rule(
+            json!(null),
+            json!([{ "type": "URLRewrite", "urlRewrite": {
+                "path": { "type": "ReplaceFullPath", "replaceFullPath": "/rewritten-full" } } }]),
+        );
+        let parent = &out.routes[0].parents[0];
+        assert!(parent.accepted && parent.resolved_refs, "{parent:?}");
+        assert!(parent.problems.is_empty(), "{:?}", parent.problems);
+        let front = filtered(&out).expect("the rule is programmed");
+        assert!(front.path_only, "the rewrite keeps the query");
+        assert_eq!(
+            front.filters.rewrite,
+            Some(ir::Rewrite {
+                hostname: None,
+                path: Some("/rewritten-full".into()),
+            })
+        );
+
+        let out = build_rule(
+            json!(null),
+            json!([{ "type": "URLRewrite", "urlRewrite": { "path": {
+                "type": "ReplacePrefixMatch", "replacePrefixMatch": "/rewritten-prefix" } } }]),
+        );
+        let parent = &out.routes[0].parents[0];
+        assert!(parent.accepted && parent.resolved_refs, "{parent:?}");
+        assert!(reported(
+            &out,
+            "on backendRef web, URLRewrite path ReplacePrefixMatch"
+        ));
+        let front = filtered(&out).expect("served without the rewrite");
+        assert_eq!(front.filters, ir::FrontendFilters::default());
+    }
+
+    /// The rule's filters run first, then the backendRef's: a header the
+    /// backendRef's filter deletes (`set`, `remove`) loses what the rule's
+    /// appended, which Sōzu, deleting before it appends, would otherwise keep.
+    /// Names compare case-insensitively, and the two sides stay apart.
+    #[test]
+    fn backend_ref_header_edits_run_after_the_rules() {
+        use ir::HeaderTarget::{Request, Response};
+        let request = |modifier: serde_json::Value| json!([{ "type": "RequestHeaderModifier", "requestHeaderModifier": modifier }]);
+        let response = |modifier: serde_json::Value| json!([{ "type": "ResponseHeaderModifier", "responseHeaderModifier": modifier }]);
+        let cases: Vec<(serde_json::Value, serde_json::Value, Vec<Edit>)> = vec![
+            // set, then set: the backendRef's value alone.
+            (
+                request(json!({ "set": [{ "name": "X-Env", "value": "rule" }] })),
+                request(json!({ "set": [{ "name": "X-Env", "value": "backend" }] })),
+                vec![
+                    (Request, "X-Env", None),
+                    (Request, "X-Env", None),
+                    (Request, "X-Env", Some("backend")),
+                ],
+            ),
+            // set, then add: both values, the rule's first.
+            (
+                request(json!({ "set": [{ "name": "X-Env", "value": "rule" }] })),
+                request(json!({ "add": [{ "name": "X-Env", "value": "backend" }] })),
+                vec![
+                    (Request, "X-Env", None),
+                    (Request, "X-Env", Some("rule")),
+                    (Request, "X-Env", Some("backend")),
+                ],
+            ),
+            // add, then add.
+            (
+                request(json!({ "add": [{ "name": "X-Env", "value": "rule" }] })),
+                request(json!({ "add": [{ "name": "X-Env", "value": "backend" }] })),
+                vec![
+                    (Request, "X-Env", Some("rule")),
+                    (Request, "X-Env", Some("backend")),
+                ],
+            ),
+            // add, then remove under another case: nothing is left.
+            (
+                request(json!({ "add": [{ "name": "x-env", "value": "rule" }] })),
+                request(json!({ "remove": ["X-ENV"] })),
+                vec![(Request, "X-ENV", None)],
+            ),
+            // remove, then add: the backendRef's value alone.
+            (
+                request(json!({ "remove": ["X-Env"] })),
+                request(json!({ "add": [{ "name": "X-Env", "value": "backend" }] })),
+                vec![
+                    (Request, "X-Env", None),
+                    (Request, "X-Env", Some("backend")),
+                ],
+            ),
+            // Other names are left alone.
+            (
+                request(json!({ "add": [{ "name": "X-Rule", "value": "rule" }] })),
+                request(json!({ "set": [{ "name": "X-Backend", "value": "backend" }] })),
+                vec![
+                    (Request, "X-Rule", Some("rule")),
+                    (Request, "X-Backend", None),
+                    (Request, "X-Backend", Some("backend")),
+                ],
+            ),
+            // A request edit leaves the response alone.
+            (
+                response(json!({ "add": [{ "name": "X-Env", "value": "rule" }] })),
+                request(json!({ "remove": ["X-Env"] })),
+                vec![(Response, "X-Env", Some("rule")), (Request, "X-Env", None)],
+            ),
+            // The same order on the response side.
+            (
+                response(json!({ "add": [{ "name": "X-Env", "value": "rule" }] })),
+                response(json!({ "set": [{ "name": "X-Env", "value": "backend" }] })),
+                vec![
+                    (Response, "X-Env", None),
+                    (Response, "X-Env", Some("backend")),
+                ],
+            ),
+        ];
+        for (rule, backend, expected) in cases {
+            let out = build_rule(rule.clone(), backend.clone());
+            let parent = &out.routes[0].parents[0];
+            assert!(parent.accepted, "{rule} {backend}");
+            assert!(
+                parent.problems.is_empty(),
+                "{rule} {backend}: {:?}",
+                parent.problems
+            );
+            assert_eq!(mods(&out), expected, "{rule} {backend}");
+        }
+    }
+
+    /// A rule takes one URLRewrite, never beside a RequestRedirect, and its
+    /// backendRef's filters count: the CRD checks each list alone, so the
+    /// pair reaches the builder, which refuses it whatever the level.
+    #[test]
+    fn a_rewrite_or_redirect_on_both_levels_is_refused() {
+        let rewrite = |hostname: &str| json!([{ "type": "URLRewrite", "urlRewrite": { "hostname": hostname } }]);
+        let redirect =
+            json!([{ "type": "RequestRedirect", "requestRedirect": { "scheme": "https" } }]);
+
+        let out = build_rule(rewrite("one.example.com"), rewrite("two.example.com"));
+        assert_refused(
+            &out,
+            "across the rule and backendRef web, URLRewrite repeated in one rule",
+        );
+
+        for (rule, backend) in [
+            (rewrite("one.example.com"), redirect.clone()),
+            (redirect.clone(), rewrite("one.example.com")),
+        ] {
+            let out = build_rule(rule, backend);
+            assert_refused(
+                &out,
+                "across the rule and backendRef web, URLRewrite combined with RequestRedirect",
+            );
+        }
+
+        // The CRD refuses a redirect on a rule with backendRefs; past it, one
+        // on each level would let the order pick the target.
+        let out = build_rule(redirect.clone(), redirect);
+        assert_refused(
+            &out,
+            "across the rule and backendRef web, RequestRedirect repeated in one rule",
+        );
+    }
+
+    /// A hostname rewrite on one level beside a deletion of
+    /// `X-Forwarded-Host` on the other is refused as on one level: Sōzu writes
+    /// its own after the edits.
+    #[test]
+    fn x_forwarded_host_is_checked_across_levels() {
+        let out = build_rule(
+            json!([{ "type": "RequestHeaderModifier", "requestHeaderModifier": {
+                "remove": ["X-Forwarded-Host"] } }]),
+            json!([{ "type": "URLRewrite", "urlRewrite": { "hostname": "internal.example.com" } }]),
+        );
+        assert_refused(
+            &out,
+            "across the rule and backendRef web, URLRewrite hostname with a \
+             RequestHeaderModifier that sets or removes X-Forwarded-Host",
+        );
+    }
+
+    /// A redirect on the backendRef answers every request of the rule. Its
+    /// frontend keeps the cluster: Sōzu answers the redirect before it looks
+    /// at one, the shape of every redirect case `rewrite_redirect_probe`
+    /// records.
+    #[test]
+    fn a_backend_ref_redirect_is_programmed() {
+        let out = build_rule(
+            json!(null),
+            json!([{ "type": "RequestRedirect", "requestRedirect": {
+                "scheme": "https", "statusCode": 301 } }]),
+        );
+        let parent = &out.routes[0].parents[0];
+        assert!(parent.accepted && parent.resolved_refs, "{parent:?}");
+        assert!(parent.problems.is_empty(), "{:?}", parent.problems);
+        let front = filtered(&out).expect("the redirect is programmed");
+        assert_eq!(front.cluster_id.as_deref(), Some("demo.web.80"));
+        assert_eq!(
+            front.filters.redirect,
+            Some(ir::Redirect {
+                scheme: Some(ir::Scheme::Https),
+                status: ir::RedirectStatus::MovedPermanently,
+                hostname: None,
+                path: None,
+                port: None,
+            })
+        );
+    }
+
+    /// Filters on one backendRef among several run only on the requests sent
+    /// to it, which no frontend filter can say: the rule is not served, and
+    /// the filters are reported on their own, not only the split.
+    #[test]
+    fn filters_on_one_backend_ref_among_several_are_refused() {
+        let route: HttpRoute = from_json(json!({
+            "metadata": { "name": "route", "namespace": "demo" },
+            "spec": {
+                "parentRefs": [{ "name": "gw" }],
+                "hostnames": ["app.example.com"],
+                "rules": [{
+                    "backendRefs": [
+                        { "name": "web", "port": 80, "weight": 10, "filters": [
+                            { "type": "RequestHeaderModifier", "requestHeaderModifier": {
+                                "set": [{ "name": "Backend", "value": "web" }] } }
+                        ] },
+                        { "name": "web2", "port": 80, "weight": 10 }
+                    ]
+                }]
+            }
+        }));
+        let out = build(&BuildConfig::default(), &inputs_with(route));
+        assert!(out.ir.frontends.is_empty(), "{:?}", out.ir.frontends);
+        let parent = &out.routes[0].parents[0];
+        assert!(!parent.resolved_refs);
+        assert!(parent
+            .problems
+            .contains(&Problem::WeightedBackendsUnsupported));
+        let filter_reports: Vec<&str> = parent
+            .problems
+            .iter()
+            .filter_map(|p| match p {
+                Problem::FilterUnsupported { kind } => Some(kind.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(filter_reports.len(), 1, "{filter_reports:?}");
+        assert!(
+            filter_reports[0]
+                .starts_with("on backendRef web, filters of one backendRef among several"),
+            "{filter_reports:?}"
+        );
+        // A split is a backend reference the rule cannot serve, told in
+        // `ResolvedRefs` alone like any other: no dropped rule, and the route
+        // stays accepted.
+        assert!(
+            parent.dropped_rules.is_empty(),
+            "{:?}",
+            parent.dropped_rules
+        );
+        assert!(parent.accepted, "{:?}", parent.problems);
+    }
+
+    /// The kinds of the `FilterUnsupported` reports on the route.
+    fn filter_reports(out: &sozu_gw_builder::BuildOutput) -> Vec<&str> {
+        out.routes[0].parents[0]
+            .problems
+            .iter()
+            .filter_map(|p| match p {
+                Problem::FilterUnsupported { kind } => Some(kind.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Sōzu forwards a request's last `Host` value as its authority, a
+    /// hostname rewrite above any of them, and never removes it. So the
+    /// order filters run in, the rule's then the backendRef's, is kept where
+    /// those rules give the same result, and the rule is refused where a
+    /// later value would be lost: a `Host` edit after a hostname rewrite. A
+    /// removal of `Host` does nothing, as documented for a lone one: the
+    /// value an earlier filter gave it is kept, never dropped for the
+    /// client's.
+    #[test]
+    fn host_edits_keep_their_order_or_refuse_the_rule() {
+        use ir::HeaderTarget::Request;
+        let rewrite =
+            json!({ "type": "URLRewrite", "urlRewrite": { "hostname": "a.example.com" } });
+        let modifier = |m: serde_json::Value| json!({ "type": "RequestHeaderModifier", "requestHeaderModifier": m });
+        let set_host =
+            |value: &str| modifier(json!({ "set": [{ "name": "Host", "value": value }] }));
+
+        for (rule, backend, needle) in [
+            (
+                json!([rewrite.clone()]),
+                json!([set_host("b.example.com")]),
+                "across the rule and backendRef web, RequestHeaderModifier setting Host after a \
+                 URLRewrite hostname",
+            ),
+            (
+                json!([rewrite.clone()]),
+                json!([modifier(
+                    json!({ "add": [{ "name": "host", "value": "b.example.com" }] })
+                )]),
+                "across the rule and backendRef web, RequestHeaderModifier setting Host after a \
+                 URLRewrite hostname",
+            ),
+        ] {
+            let out = build_rule(rule.clone(), backend.clone());
+            assert_refused(&out, needle);
+            assert_eq!(filter_reports(&out).len(), 1, "{rule} {backend}");
+        }
+
+        // The same order in the rule's own list.
+        let out = build_rule(
+            json!([rewrite.clone(), set_host("b.example.com")]),
+            json!(null),
+        );
+        assert_refused(
+            &out,
+            "RequestHeaderModifier setting Host after a URLRewrite hostname",
+        );
+        assert!(filter_reports(&out)[0].starts_with("RequestHeaderModifier"));
+
+        // Programmed: the edit runs first and the rewrite wins, the last
+        // value wins, a removal is overridden, a removal alone removes
+        // nothing in Sōzu (as on a rule), and a removal after a value keeps
+        // it: Sōzu forwards `b.example.com` (or the rewritten host), not the
+        // host the client sent, `app.example.com`.
+        for (rule, backend, expected) in [
+            (
+                json!([set_host("b.example.com")]),
+                json!([modifier(json!({ "remove": ["Host"] }))]),
+                vec![
+                    (Request, "Host", None),
+                    (Request, "Host", Some("b.example.com")),
+                    (Request, "Host", None),
+                ],
+            ),
+            (
+                json!([modifier(
+                    json!({ "add": [{ "name": "host", "value": "b.example.com" }] })
+                )]),
+                json!([modifier(json!({ "remove": ["HOST"] }))]),
+                vec![
+                    (Request, "host", Some("b.example.com")),
+                    (Request, "HOST", None),
+                ],
+            ),
+            (
+                json!([rewrite.clone()]),
+                json!([modifier(json!({ "remove": ["HOST"] }))]),
+                vec![(Request, "HOST", None)],
+            ),
+            (
+                json!([set_host("b.example.com")]),
+                json!([rewrite.clone()]),
+                vec![
+                    (Request, "Host", None),
+                    (Request, "Host", Some("b.example.com")),
+                ],
+            ),
+            (
+                json!([set_host("b.example.com"), rewrite.clone()]),
+                json!(null),
+                vec![
+                    (Request, "Host", None),
+                    (Request, "Host", Some("b.example.com")),
+                ],
+            ),
+            (
+                json!([set_host("b.example.com")]),
+                json!([set_host("c.example.com")]),
+                vec![
+                    (Request, "Host", None),
+                    (Request, "Host", None),
+                    (Request, "Host", Some("c.example.com")),
+                ],
+            ),
+            (
+                json!([modifier(json!({ "remove": ["Host"] }))]),
+                json!([set_host("c.example.com")]),
+                vec![
+                    (Request, "Host", None),
+                    (Request, "Host", None),
+                    (Request, "Host", Some("c.example.com")),
+                ],
+            ),
+            (
+                json!(null),
+                json!([modifier(json!({ "remove": ["Host"] }))]),
+                vec![(Request, "Host", None)],
+            ),
+        ] {
+            let out = build_rule(rule.clone(), backend.clone());
+            let parent = &out.routes[0].parents[0];
+            assert!(parent.accepted, "{rule} {backend}: {:?}", parent.problems);
+            assert!(
+                parent.problems.is_empty(),
+                "{rule} {backend}: {:?}",
+                parent.problems
+            );
+            assert_eq!(mods(&out), expected, "{rule} {backend}");
+            let rewritten = filtered(&out)
+                .unwrap()
+                .filters
+                .rewrite
+                .as_ref()
+                .and_then(|r| r.hostname.as_deref());
+            let rewrites = rule.to_string().contains("URLRewrite")
+                || backend.to_string().contains("URLRewrite");
+            assert_eq!(
+                rewritten,
+                rewrites.then_some("a.example.com"),
+                "{rule} {backend}"
+            );
+        }
+    }
+
+    /// A rule refused for its filters, on either level, still has its
+    /// backendRef checked, so `ResolvedRefs` says what it resolves to
+    /// ("In all cases", v1.7.0 `httproute_types.go:1855-1858`); nothing is
+    /// programmed for it, not even its Service's cluster.
+    #[test]
+    fn a_refused_rules_backend_ref_is_still_resolved() {
+        let cors = json!([{ "type": "CORS", "cors": { "allowOrigins": ["https://a.example"] } }]);
+        // The refused rule alone, or beside a `/plain` rule to `web:80`.
+        let route = |backend: serde_json::Value, rule_filters: serde_json::Value, sibling: bool| {
+            let mut rule = json!({ "backendRefs": [backend] });
+            if !rule_filters.is_null() {
+                rule["filters"] = rule_filters;
+            }
+            let mut rules = vec![rule];
+            if sibling {
+                rules.push(json!({
+                    "matches": [{ "path": { "type": "PathPrefix", "value": "/plain" } }],
+                    "backendRefs": [{ "name": "web", "port": 80 }]
+                }));
+            }
+            let route: HttpRoute = from_json(json!({
+                "metadata": { "name": "route", "namespace": "demo" },
+                "spec": {
+                    "parentRefs": [{ "name": "gw" }],
+                    "hostnames": ["app.example.com"],
+                    "rules": rules
+                }
+            }));
+            build(&BuildConfig::default(), &inputs_with(route))
+        };
+        for (backend, reason, problem) in [
+            (
+                json!({ "name": "missing", "port": 80 }),
+                "BackendNotFound",
+                Some(Problem::ServiceNotFound {
+                    service: "missing".into(),
+                }),
+            ),
+            (
+                json!({ "name": "web", "namespace": "other", "port": 80 }),
+                "RefNotPermitted",
+                Some(Problem::BackendRefNotPermitted {
+                    reference: "Service other/web".into(),
+                }),
+            ),
+            (
+                json!({ "name": "web", "kind": "Bucket", "group": "example.com" }),
+                "InvalidKind",
+                Some(Problem::NonServiceBackend),
+            ),
+            (json!({ "name": "web", "port": 80 }), "ResolvedRefs", None),
+        ] {
+            let mut on_backend = backend.clone();
+            on_backend["filters"] = cors.clone();
+            for sibling in [false, true] {
+                for out in [
+                    route(on_backend.clone(), json!(null), sibling),
+                    route(backend.clone(), cors.clone(), sibling),
+                ] {
+                    let parent = &out.routes[0].parents[0];
+                    let case = format!("{backend}, sibling {sibling}");
+                    if sibling {
+                        // The sibling keeps the route accepted; the refused
+                        // rule is what `PartiallyInvalid` lists.
+                        assert_eq!(
+                            (parent.accepted, parent.accepted_reason),
+                            (true, "Accepted"),
+                            "{case}"
+                        );
+                        let paths: Vec<_> = out.ir.frontends.iter().map(|f| &f.path).collect();
+                        assert_eq!(
+                            paths,
+                            vec![&ir::PathMatch::Prefix("/plain".into())],
+                            "{case}"
+                        );
+                    } else {
+                        assert!(out.ir.frontends.is_empty(), "{case}");
+                        assert!(out.ir.clusters.is_empty(), "{case}: {:?}", out.ir.clusters);
+                        assert_eq!(
+                            (parent.accepted, parent.accepted_reason),
+                            (false, "UnsupportedValue"),
+                            "{case}"
+                        );
+                    }
+                    let [dropped] = parent.dropped_rules.as_slice() else {
+                        panic!("{case}: one dropped rule: {:?}", parent.dropped_rules);
+                    };
+                    assert_eq!(
+                        (dropped.index, dropped.matches.as_ref()),
+                        (0, None),
+                        "{case}"
+                    );
+                    assert!(!dropped.rejects_route(), "{case}");
+                    assert_eq!(
+                        (parent.resolved_refs, parent.resolved_refs_reason),
+                        (problem.is_none(), reason),
+                        "{case}"
+                    );
+                    if let Some(problem) = &problem {
+                        assert!(parent.problems.contains(problem), "{:?}", parent.problems);
+                        // What the reference resolves to is no reason the
+                        // rule was dropped.
+                        assert!(!dropped.problems.contains(problem), "{case}");
+                    }
+                    assert!(filter_reports(&out).iter().any(|k| k.ends_with("CORS")));
+                }
+            }
+        }
+    }
+
+    /// Sōzu answers a redirect itself, without the frontend's response edits
+    /// (measured on 2.3.7, `redirect_beside_header_modifiers`), so a rule
+    /// pairing the two is refused, whichever level carries each: the refusal
+    /// a rule's own list gets, worded the same, naming where the filters sit.
+    #[test]
+    fn response_edits_beside_a_redirect() {
+        let reason = "ResponseHeaderModifier beside a RequestRedirect (Sōzu answers the redirect \
+                      without the rule's response header edits)";
+        let response = json!([{ "type": "ResponseHeaderModifier", "responseHeaderModifier": {
+            "set": [{ "name": "X-Policy", "value": "enforced" }] } }]);
+        let redirect = json!([{ "type": "RequestRedirect", "requestRedirect": {
+            "scheme": "https", "statusCode": 301 } }]);
+        let both = json!([redirect[0].clone(), response[0].clone()]);
+        let reversed = json!([response[0].clone(), redirect[0].clone()]);
+        for (rule, backend, origin) in [
+            (
+                response.clone(),
+                redirect.clone(),
+                "across the rule and backendRef web, ",
+            ),
+            (json!(null), both.clone(), "on backendRef web, "),
+            // Whatever the order.
+            (json!(null), reversed, "on backendRef web, "),
+            // A rule-level redirect beside a backendRef, past the CRD.
+            (
+                redirect.clone(),
+                response.clone(),
+                "across the rule and backendRef web, ",
+            ),
+            // Both on the rule's own list, as `redirect_beside_header_modifiers`
+            // refuses them: no level named.
+            (both.clone(), json!(null), ""),
+        ] {
+            let out = build_rule(rule.clone(), backend.clone());
+            assert_refused(&out, "ResponseHeaderModifier beside a RequestRedirect");
+            assert!(out.routes[0].parents[0].resolved_refs);
+            assert_eq!(
+                filter_reports(&out),
+                vec![format!("{origin}{reason}")],
+                "{rule} {backend}"
+            );
+        }
+
+        // A redirect rule's own list, no backendRef: the report names no
+        // level, and the route, left with no rule, is rejected.
+        let route: HttpRoute = from_json(json!({
+            "metadata": { "name": "route", "namespace": "demo" },
+            "spec": {
+                "parentRefs": [{ "name": "gw" }],
+                "hostnames": ["app.example.com"],
+                "rules": [{ "filters": both }]
+            }
+        }));
+        let out = build(&BuildConfig::default(), &inputs_with(route));
+        let parent = &out.routes[0].parents[0];
+        assert_eq!(
+            (parent.accepted, parent.accepted_reason),
+            (false, "UnsupportedValue")
+        );
+        assert!(out.ir.frontends.is_empty(), "{:?}", out.ir.frontends);
+        assert_eq!(filter_reports(&out), vec![reason]);
+
+        // No response edit, nothing to report.
+        let out = build_rule(json!(null), redirect);
+        assert!(out.routes[0].parents[0].problems.is_empty());
+    }
+
+    /// Sōzu builds a redirect's `Location` from the host the client sent, or
+    /// from the redirect's own hostname, and answers it before any request
+    /// header edit runs (the 2.3.7 router returns the redirect before it
+    /// applies them). A `Host` edit that runs before a redirect naming no
+    /// hostname would be lost, where the Gateway API takes the host of the
+    /// request as edited: the rule is refused, on either level and in a
+    /// redirect rule's own list alike.
+    #[test]
+    fn a_host_edit_before_a_redirect_without_a_hostname_is_refused() {
+        let modifier = |m: serde_json::Value| json!({ "type": "RequestHeaderModifier", "requestHeaderModifier": m });
+        let set_host = modifier(json!({ "set": [{ "name": "Host", "value": "b.example.com" }] }));
+        let add_host = modifier(json!({ "add": [{ "name": "host", "value": "b.example.com" }] }));
+        let remove_host = modifier(json!({ "remove": ["HOST"] }));
+        let redirect = json!({ "type": "RequestRedirect", "requestRedirect": {
+            "scheme": "https", "statusCode": 301 } });
+        let reason = "RequestHeaderModifier editing Host before a RequestRedirect without a \
+                      hostname (Sōzu builds the Location from the host the client sent)";
+        for (rule, backend, origin) in [
+            (
+                json!([set_host.clone()]),
+                json!([redirect.clone()]),
+                "across the rule and backendRef web, ",
+            ),
+            (
+                json!(null),
+                json!([add_host.clone(), redirect.clone()]),
+                "on backendRef web, ",
+            ),
+            (
+                json!(null),
+                json!([remove_host.clone(), redirect.clone()]),
+                "on backendRef web, ",
+            ),
+        ] {
+            let out = build_rule(rule.clone(), backend.clone());
+            assert_refused(&out, reason);
+            assert_eq!(
+                filter_reports(&out),
+                vec![format!("{origin}{reason}")],
+                "{rule} {backend}"
+            );
+        }
+
+        // A redirect rule's own list, no backendRef: the report names no level.
+        let redirect_rule = |filters: serde_json::Value| {
+            let route: HttpRoute = from_json(json!({
+                "metadata": { "name": "route", "namespace": "demo" },
+                "spec": {
+                    "parentRefs": [{ "name": "gw" }],
+                    "hostnames": ["app.example.com"],
+                    "rules": [{ "filters": filters }]
+                }
+            }));
+            build(&BuildConfig::default(), &inputs_with(route))
+        };
+        let out = redirect_rule(json!([set_host.clone(), redirect.clone()]));
+        assert!(out.ir.frontends.is_empty(), "{:?}", out.ir.frontends);
+        let parent = &out.routes[0].parents[0];
+        assert_eq!(
+            (parent.accepted, parent.accepted_reason),
+            (false, "UnsupportedValue")
+        );
+        assert_eq!(filter_reports(&out), vec![reason]);
+
+        // Programmed: a redirect naming its own hostname, which the `Host`
+        // edit could not change; a `Host` edit after the redirect, which
+        // never runs on a request Sōzu answers itself; another header before
+        // it.
+        let to_c = json!({ "type": "RequestRedirect", "requestRedirect": {
+            "hostname": "c.example.com" } });
+        for (rule, backend) in [
+            (json!([set_host.clone()]), json!([to_c.clone()])),
+            (json!(null), json!([redirect.clone(), set_host.clone()])),
+            (
+                json!([modifier(
+                    json!({ "set": [{ "name": "X-Env", "value": "prod" }] })
+                )]),
+                json!([redirect.clone()]),
+            ),
+        ] {
+            let out = build_rule(rule.clone(), backend.clone());
+            let parent = &out.routes[0].parents[0];
+            assert!(parent.accepted, "{rule} {backend}: {:?}", parent.problems);
+            assert!(
+                parent.problems.is_empty(),
+                "{rule} {backend}: {:?}",
+                parent.problems
+            );
+            assert!(
+                filtered(&out).unwrap().filters.redirect.is_some(),
+                "{rule} {backend}"
+            );
+        }
+        let out = redirect_rule(json!([redirect.clone(), set_host.clone()]));
+        assert!(out.routes[0].parents[0].accepted);
+        assert_eq!(out.ir.frontends.len(), 1);
+    }
+
+    /// A backendRef's redirect keeps its cluster but answers every request
+    /// itself, so a route it outranks on a key reads it as a redirect.
+    #[test]
+    fn a_backend_ref_redirect_wins_a_key_as_a_redirect() {
+        let older: HttpRoute = from_json(json!({
+            "metadata": { "namespace": "demo", "name": "z-redirect",
+                "creationTimestamp": "2026-01-01T00:00:00Z" },
+            "spec": {
+                "parentRefs": [{ "name": "gw", "namespace": "demo" }],
+                "hostnames": ["app.example.com"],
+                "rules": [{ "backendRefs": [{ "name": "z", "port": 80, "filters": [
+                    { "type": "RequestRedirect", "requestRedirect": { "scheme": "https" } }
+                ] }] }]
+            }
+        }));
+        let newer = collision_route("demo", "a-plain", Some("2026-01-01T00:00:01Z"), Some("a"));
+        let out = build(
+            &BuildConfig::default(),
+            &colliding_routes(vec![newer, older]),
+        );
+        assert_eq!(out.ir.frontends.len(), 1);
+        assert!(out.ir.frontends[0].filters.redirect.is_some());
+        assert_eq!(out.ir.frontends[0].cluster_id.as_deref(), Some("demo.z.80"));
+        let loser = out
+            .routes
+            .iter()
+            .find(|r| r.name == "a-plain")
+            .expect("the losing route");
+        assert!(
+            loser.parents[0].problems.iter().any(|p| matches!(
+                p,
+                Problem::RouteCollision { winner, .. } if winner == "<redirect>"
+            )),
+            "{:?}",
+            loser.parents[0].problems
+        );
+    }
+
+    /// A backendRef's header edits go through the checks a rule's do: a
+    /// header that frames the message or governs the connection is Sōzu's to
+    /// write, whichever level asks for the edit, and the refusal names the
+    /// backendRef (measured on 2.3.7,
+    /// `docs/probes/framing-headers_sozu-2.3.7_2026-12-03.txt`, where a
+    /// request `set Content-Length: 0` hands the body to the backend as a
+    /// request of its own).
+    #[test]
+    fn a_backend_ref_edit_of_a_framing_header_drops_the_rule() {
+        let why = ": a header that frames the message or governs the connection, which only \
+                   Sōzu may write";
+        for (filter, field, operation, name) in [
+            (
+                "RequestHeaderModifier",
+                "requestHeaderModifier",
+                "set",
+                "Content-Length",
+            ),
+            (
+                "ResponseHeaderModifier",
+                "responseHeaderModifier",
+                "set",
+                "Content-Length",
+            ),
+            (
+                "RequestHeaderModifier",
+                "requestHeaderModifier",
+                "add",
+                "Transfer-Encoding",
+            ),
+            (
+                "RequestHeaderModifier",
+                "requestHeaderModifier",
+                "remove",
+                "Content-Length",
+            ),
+        ] {
+            let edit = if operation == "remove" {
+                json!([name])
+            } else {
+                json!([{ "name": name, "value": "0" }])
+            };
+            let out = build_rule(
+                json!(null),
+                json!([{ "type": filter, (field): { (operation): edit } }]),
+            );
+            let needle = format!("on backendRef web, {filter}.{operation} {name}{why}");
+            assert_refused(&out, &needle);
+            assert_eq!(filter_reports(&out).len(), 1, "{needle}");
+            // Nothing of the edit reaches a frontend.
+            assert!(
+                out.ir
+                    .frontends
+                    .iter()
+                    .all(|f| f.filters.header_mods.is_empty()),
+                "{needle}"
+            );
+        }
+    }
+
+    /// The backendRef's name goes in front of a report that quotes a header
+    /// name, which [`header_modifiers`]' budget already holds to 900 bytes:
+    /// the prefixed report stays within it too, so its Event note fits the
+    /// apiserver's 1 kB, and the reason survives.
+    #[test]
+    fn a_backend_ref_refusal_quoting_a_long_header_name_stays_publishable() {
+        let backend = "w".repeat(253);
+        let why = ": not an RFC 9110 header name (Sōzu would write it unchecked into the message)";
+        let route: HttpRoute = from_json(json!({
+            "metadata": { "name": "route", "namespace": "demo" },
+            "spec": {
+                "parentRefs": [{ "name": "gw" }],
+                "hostnames": ["app.example.com"],
+                "rules": [{ "backendRefs": [{ "name": backend, "port": 80, "filters": [
+                    { "type": "RequestHeaderModifier", "requestHeaderModifier": {
+                        "set": [{ "name": format!("{}:", "X".repeat(40_000)), "value": "1" }] } }
+                ] }] }]
+            }
+        }));
+        let out = build(&BuildConfig::default(), &inputs_with(route));
+        let reports: Vec<&Problem> = out.routes[0].parents[0]
+            .problems
+            .iter()
+            .filter(|p| matches!(p, Problem::FilterUnsupported { .. }))
+            .collect();
+        let [problem] = reports.as_slice() else {
+            panic!("one report: {reports:?}");
+        };
+        let Problem::FilterUnsupported { kind } = problem else {
+            unreachable!()
+        };
+        assert!(kind.len() <= 900, "{} bytes", kind.len());
+        assert!(problem.to_string().len() <= 1024, "{problem}");
+        assert!(
+            kind.starts_with(&format!("on backendRef {}…, ", "w".repeat(197))),
+            "{kind}"
+        );
+        assert!(kind.ends_with(why), "{kind}");
+        assert!(out.ir.frontends.is_empty());
+    }
+
+    /// A filter type this build does not know, or a redirect scheme, is the
+    /// route's business on a backendRef as on the rule: the Gateway API asks
+    /// for `Accepted: False` / `UnsupportedValue` on the route whatever its
+    /// other rules, which keep routing.
+    #[test]
+    fn a_value_this_build_does_not_know_on_a_backend_ref_rejects_the_route() {
+        for filters in [
+            json!([{ "type": "ExternalAuth" }]),
+            json!([{ "type": "RequestRedirect", "requestRedirect": { "scheme": "ftp" } }]),
+        ] {
+            let out = build_rule(json!(null), filters.clone());
+            let parent = &out.routes[0].parents[0];
+            assert_eq!(
+                (parent.accepted, parent.accepted_reason),
+                (false, "UnsupportedValue"),
+                "{filters}"
+            );
+            let [dropped] = parent.dropped_rules.as_slice() else {
+                panic!("{filters}: one dropped rule: {:?}", parent.dropped_rules);
+            };
+            assert!(
+                dropped.unknown_value && dropped.rejects_route(),
+                "{filters}"
+            );
+            assert!(filtered(&out).is_none(), "{filters}");
+            assert!(plain_routes(&out), "{filters}");
+            assert!(
+                filter_reports(&out)
+                    .iter()
+                    .all(|k| k.starts_with("on backendRef web, ")),
+                "{filters}"
+            );
+        }
+    }
+
+    /// A backendRef's redirect is the rule's: one naming only its status is
+    /// served as the request URL, and one naming neither `scheme` nor `port`
+    /// keeps the port of the listener the request came in on, the advertised
+    /// one, where Sōzu would drop it.
+    #[test]
+    fn a_backend_ref_redirect_keeps_its_listener_port() {
+        let exposed = |name: &str, port: u16, bind: u16| ExposedPort {
+            name: name.to_string(),
+            port,
+            bind,
+            protocol: ExposedProtocol::Http,
+            transport: Some("TCP".to_string()),
+            owner: None,
+        };
+        let cfg = BuildConfig {
+            exposure: vec![exposed("http", 80, 8080), exposed("http-8080", 8080, 18080)],
+            ..Default::default()
+        };
+        let gw: Gateway = from_json(json!({
+            "metadata": { "name": "gw", "namespace": "demo" },
+            "spec": { "gatewayClassName": "sozu", "listeners": [
+                { "name": "http", "protocol": "HTTP", "port": 80 },
+                { "name": "http-8080", "protocol": "HTTP", "port": 8080 }
+            ]}
+        }));
+        let route: HttpRoute = from_json(json!({
+            "metadata": { "name": "route", "namespace": "demo" },
+            "spec": {
+                "parentRefs": [{ "name": "gw" }],
+                "hostnames": ["app.example.com"],
+                "rules": [{
+                    "matches": [{ "path": { "type": "PathPrefix", "value": "/filtered" } }],
+                    "backendRefs": [{ "name": "web", "port": 80, "filters": [
+                        { "type": "RequestRedirect", "requestRedirect": { "statusCode": 301 } }
+                    ] }]
+                }]
+            }
+        }));
+        let inputs = Inputs {
+            gateways: arcs(vec![gw]),
+            ..inputs_with(route)
+        };
+        let out = build(&cfg, &inputs);
+        let parent = &out.routes[0].parents[0];
+        assert!(parent.accepted && parent.resolved_refs, "{parent:?}");
+        assert!(parent.problems.is_empty(), "{:?}", parent.problems);
+        let mut ports: Vec<_> = out
+            .ir
+            .frontends
+            .iter()
+            .map(|f| {
+                assert_eq!(f.cluster_id.as_deref(), Some("demo.web.80"));
+                let redirect = f.filters.redirect.as_ref().expect("a redirect");
+                assert_eq!(
+                    (
+                        redirect.scheme,
+                        redirect.status,
+                        redirect.hostname.as_deref(),
+                        redirect.path.as_deref()
+                    ),
+                    (None, ir::RedirectStatus::MovedPermanently, None, None)
+                );
+                (f.listener.port(), redirect.port)
+            })
+            .collect();
+        ports.sort();
+        assert_eq!(ports, vec![(8080, None), (18080, Some(8080))]);
     }
 }
