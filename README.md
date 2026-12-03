@@ -38,7 +38,7 @@ still contribute to convergence time.
 ## Features
 
 **Ingress** and **Gateway API** (`GatewayClass` / `Gateway` / `HTTPRoute` / `TCPRoute` / `UDPRoute` /
-`ReferenceGrant`, with `Accepted` / `Programmed` / `ResolvedRefs` status) routing through one shared
+`ReferenceGrant`, with `Accepted` / `Programmed` / `ResolvedRefs` / `PartiallyInvalid` status) routing through one shared
 IR; exact + wildcard hosts; `Prefix` / `Exact` / regex paths; TLS termination from Secrets with SNI
 and zero-gap rotation; pod-IP backends from `EndpointSlice`s; HTTPRoute filters (header edits,
 redirects, and host and full-path rewrites); raw TCP / UDP (L4) forwarding; Prometheus `/metrics`; and idempotent

@@ -3,7 +3,8 @@
 //! Writes Accepted/Programmed (Gateway, GatewayClass; on a Gateway whose
 //! `spec.tls.frontend` selects `AllowInsecureFallback`, also
 //! InsecureFrontendValidationMode) and Accepted/ResolvedRefs (routes, per
-//! parent) conditions back to the objects.
+//! parent) conditions back to the objects, plus PartiallyInvalid on a route
+//! parent that stays accepted while some of its rules are dropped.
 //!
 //! **Loop-safe:** it reads the current status, reuses `lastTransitionTime` for
 //! conditions whose (status, reason, message) are unchanged, and skips the PATCH
@@ -43,14 +44,23 @@ use serde_json::{json, Value};
 use tracing::{debug, warn};
 
 use sozu_gw_builder::{
-    AddressType, ExposedPort, ExposedProtocol, GatewayClassResult, GatewayResult, IngressResult,
-    Inputs, Problem, RequestedAddress, RouteKind, RouteResult,
+    AddressType, DroppedRule, ExposedPort, ExposedProtocol, GatewayClassResult, GatewayResult,
+    IngressResult, Inputs, Problem, RequestedAddress, RouteKind, RouteResult,
 };
 use sozu_gw_gateway_api::gateway::{GatewayStatusAddresses, GatewayStatusListenersSupportedKinds};
 use sozu_gw_gateway_api::gatewayclass::GatewayClassStatusSupportedFeatures;
 use sozu_gw_gateway_api::{Gateway, GatewayClass, HttpRoute, TcpRoute, UdpRoute};
 
 const GW_GROUP: &str = "gateway.networking.k8s.io";
+
+/// The most bytes a condition message is given. The CRDs refuse a message
+/// over 32768 characters, and with it the whole status patch, which would
+/// leave the object's previous status standing; a byte never counts for less
+/// than a character, so a message held to this many bytes always fits. The
+/// margin is wide on purpose: a route has up to 32 parents of ours, each with
+/// up to three conditions, and the object as a whole must stay under etcd's
+/// object size limit (1.5 MiB by default) beside its spec.
+const MAX_MESSAGE_BYTES: usize = 8 * 1024;
 
 /// One desired condition before timestamping.
 struct Desired {
@@ -65,7 +75,11 @@ struct Desired {
 /// (the detail otherwise only reaches controller logs). Sorted and deduped —
 /// the message participates in `lastTransitionTime` reuse, so it must be
 /// deterministic across reconciles — and capped so a pathological object
-/// cannot bloat its own status.
+/// cannot bloat its own status: five problems shown, the others counted,
+/// within [`MAX_MESSAGE_BYTES`] shared out among them ([`share_out`]). A
+/// tenant sets the length of some details (a regex diagnostic quotes its
+/// pattern), so each problem shown is clipped rather than left to push the
+/// message past what the CRDs accept.
 fn problems_message(problems: &[&Problem], fallback: &str) -> String {
     if problems.is_empty() {
         return fallback.to_string();
@@ -75,11 +89,105 @@ fn problems_message(problems: &[&Problem], fallback: &str) -> String {
     lines.dedup();
     const MAX_SHOWN: usize = 5;
     let extra = lines.len().saturating_sub(MAX_SHOWN);
-    let mut msg = lines[..lines.len().min(MAX_SHOWN)].join("; ");
+    lines.truncate(MAX_SHOWN);
+    share_out(&lines, &more_suffix(extra), MAX_MESSAGE_BYTES)
+}
+
+/// " (+N more)", or nothing when nothing is left out.
+fn more_suffix(extra: usize) -> String {
     if extra > 0 {
-        msg.push_str(&format!(" (+{extra} more)"));
+        format!(" (+{extra} more)")
+    } else {
+        String::new()
     }
+}
+
+/// `entries` joined by "; ", then `suffix`, in at most `max` bytes. The budget
+/// is shared out among the entries, so long text in one entry clips that
+/// entry and never pushes a later one out of the message: shortest first,
+/// each taking at most an even share of what is left, so what a short entry
+/// does not use goes to the longer ones. A cut is on a character boundary and
+/// marked `…`.
+fn share_out(entries: &[String], suffix: &str, max: usize) -> String {
+    const SEPARATOR: &str = "; ";
+    let mut left = max
+        .saturating_sub(suffix.len())
+        .saturating_sub(SEPARATOR.len() * entries.len().saturating_sub(1));
+    let mut by_length: Vec<usize> = (0..entries.len()).collect();
+    by_length.sort_by_key(|&at| entries[at].len());
+    let mut shares = vec![0; entries.len()];
+    for (settled, &at) in by_length.iter().enumerate() {
+        shares[at] = entries[at].len().min(left / (entries.len() - settled));
+        left -= shares[at];
+    }
+    let mut msg = entries
+        .iter()
+        .zip(shares)
+        .map(|(entry, share)| clip(entry, share))
+        .collect::<Vec<_>>()
+        .join(SEPARATOR);
+    msg.push_str(suffix);
     msg
+}
+
+/// The `PartiallyInvalid` message of a route parent. The Gateway API wants it
+/// to start with "Dropped Rule" and say which rules were dropped, so it gives
+/// one entry per rule, in rule order: its index, its name when it has one, the
+/// matches dropped when the rule's other matches are kept, and why.
+/// Deterministic, since it takes part in `lastTransitionTime` reuse, and
+/// bounded, so a route cannot bloat its own status: in entries like
+/// [`problems_message`], the others counted, then in bytes. The byte budget
+/// is shared out among the entries shown ([`share_out`]), so long reasons in
+/// one entry clip that entry and never push a later one out of the message:
+/// every rule shown keeps its index, and every rule not shown is counted.
+fn dropped_rules_message(dropped: &[DroppedRule]) -> String {
+    const MAX_SHOWN: usize = 5;
+    // Its own, smaller budget: each reason is also a Warning Event on the
+    // route, and a rule's index and name are what this message must hold.
+    // The smallest share, a fifth, holds both (a rule name is at most 253
+    // bytes).
+    const MAX_BYTES: usize = 2048;
+    let entry = |rule: &DroppedRule| {
+        let mut entry = format!("Dropped Rule {}", rule.index);
+        if let Some(name) = &rule.name {
+            entry.push_str(&format!(" {name:?}"));
+        }
+        if let Some(matches) = &rule.matches {
+            let matches: Vec<String> = matches.iter().map(usize::to_string).collect();
+            entry.push_str(&format!(
+                " matches {} (the rule's other matches are kept)",
+                matches.join(", ")
+            ));
+        }
+        let mut reasons: Vec<String> = Vec::new();
+        for problem in &rule.problems {
+            let reason = problem.to_string();
+            if !reasons.contains(&reason) {
+                reasons.push(reason);
+            }
+        }
+        if !reasons.is_empty() {
+            entry.push_str(": ");
+            entry.push_str(&reasons.join("; "));
+        }
+        entry
+    };
+    let entries: Vec<String> = dropped.iter().take(MAX_SHOWN).map(entry).collect();
+    let extra = dropped.len().saturating_sub(MAX_SHOWN);
+    share_out(&entries, &more_suffix(extra), MAX_BYTES)
+}
+
+/// `s` cut to at most `max` bytes on a character boundary, `…` marking a cut.
+fn clip(s: &str, max: usize) -> String {
+    const CUT: char = '…';
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max.saturating_sub(CUT.len_utf8());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{CUT}", &s[..end])
 }
 
 /// `features` is the GatewayClass feature list, from [`supported_features`].
@@ -229,6 +337,11 @@ where
 /// replaces an array whole, which is why the merged list, not ours alone, is
 /// what gets sent.
 ///
+/// Every message of ours is held to [`MAX_MESSAGE_BYTES`] here, whatever
+/// composed it, so no condition this controller writes can get its status
+/// patch refused; the clipped message is the one compared, or the reuse would
+/// never hold. A foreign condition is carried through as read, never clipped.
+///
 /// `observed_generation` must be a `metadata.generation` the desired conditions
 /// hold for: the Gateway API requires every condition to carry it, and
 /// conformance checks that it tracks the latest generation. The Gateway and
@@ -246,12 +359,11 @@ fn build_conditions(
     let current = current.unwrap_or_default();
     let ours = |d: &Desired| {
         let status = if d.status { "True" } else { "False" };
+        let message = clip(&d.message, MAX_MESSAGE_BYTES);
         let last_transition_time = current
             .iter()
             .find(|c| condition_type(c) == Some(d.type_))
-            .filter(|p| {
-                p["status"] == status && p["reason"] == d.reason && p["message"] == d.message
-            })
+            .filter(|p| p["status"] == status && p["reason"] == d.reason && p["message"] == message)
             .and_then(|p| p.get("lastTransitionTime"))
             .cloned()
             .unwrap_or_else(|| json!(now()));
@@ -259,7 +371,7 @@ fn build_conditions(
             "type": d.type_,
             "status": status,
             "reason": d.reason,
-            "message": d.message,
+            "message": message,
             "lastTransitionTime": last_transition_time,
         });
         if let Some(generation) = generation {
@@ -1264,48 +1376,63 @@ fn route_parents(
                 && p.parent_ref.same_parent(&parent_ref, &route.namespace)
         });
         let parent_problems: Vec<&Problem> = parent.problems.iter().collect();
+        let mut desired = vec![
+            Desired {
+                type_: "Accepted",
+                status: parent.accepted,
+                reason: parent.accepted_reason,
+                // What an accepted route asks for and does not get stays in
+                // its status: the Warning Event is published once and
+                // expires, after which the route would read plainly
+                // accepted. Sorted and deduped, so the patch stays a no-op.
+                // A retry gap that took its rule out is told with that rule
+                // in `PartiallyInvalid` instead.
+                message: if parent.accepted {
+                    let caveats: Vec<_> = parent_problems
+                        .iter()
+                        .copied()
+                        .filter(|problem| match problem {
+                            Problem::L4RouteConflict { .. } => true,
+                            Problem::RetryUnsupported { gap } => !gap.skips_rule(),
+                            _ => false,
+                        })
+                        .collect();
+                    problems_message(&caveats, "Route accepted by sozu-gateway")
+                } else {
+                    problems_message(&parent_problems, "Route does not bind to this parent")
+                },
+            },
+            Desired {
+                type_: "ResolvedRefs",
+                status: parent.resolved_refs,
+                reason: parent.resolved_refs_reason,
+                message: if parent.resolved_refs {
+                    "All backend references resolved".to_string()
+                } else {
+                    problems_message(
+                        &parent_problems,
+                        "One or more backend references could not be resolved",
+                    )
+                },
+            },
+        ];
+        // Only ever `True`, and only beside `Accepted: True`: the Gateway API
+        // forbids it on a route that is fully valid, fully invalid or not
+        // accepted. Left out of `desired`, the `PartiallyInvalid` our entry
+        // holds is removed once the dropped rules are fixed: the type is one
+        // of `ROUTE_PARENT_CONDITIONS`, ours whether or not this pass writes
+        // it. Another controller's entry, and its own, are left as read.
+        if parent.accepted && !parent.dropped_rules.is_empty() {
+            desired.push(Desired {
+                type_: "PartiallyInvalid",
+                status: true,
+                reason: "UnsupportedValue",
+                message: dropped_rules_message(&parent.dropped_rules),
+            });
+        }
         let conditions = build_conditions(
             ROUTE_PARENT_CONDITIONS,
-            &[
-                Desired {
-                    type_: "Accepted",
-                    status: parent.accepted,
-                    reason: parent.accepted_reason,
-                    // What an accepted route asks for and does not get stays
-                    // in its status: the Warning Event is published once and
-                    // expires, after which the route would read plainly
-                    // accepted. Sorted and deduped, so the patch stays a no-op.
-                    message: if parent.accepted {
-                        let caveats: Vec<_> = parent_problems
-                            .iter()
-                            .copied()
-                            .filter(|problem| {
-                                matches!(
-                                    problem,
-                                    Problem::L4RouteConflict { .. }
-                                        | Problem::RetryUnsupported { .. }
-                                )
-                            })
-                            .collect();
-                        problems_message(&caveats, "Route accepted by sozu-gateway")
-                    } else {
-                        problems_message(&parent_problems, "Route does not bind to this parent")
-                    },
-                },
-                Desired {
-                    type_: "ResolvedRefs",
-                    status: parent.resolved_refs,
-                    reason: parent.resolved_refs_reason,
-                    message: if parent.resolved_refs {
-                        "All backend references resolved".to_string()
-                    } else {
-                        problems_message(
-                            &parent_problems,
-                            "One or more backend references could not be resolved",
-                        )
-                    },
-                },
-            ],
+            &desired,
             existing.map(|p| p.conditions.as_slice()),
             generation,
         );
@@ -1582,6 +1709,7 @@ mod tests {
             resolved_refs: true,
             resolved_refs_reason: "ResolvedRefs",
             problems: vec![],
+            dropped_rules: vec![],
         }
     }
 
@@ -1748,7 +1876,10 @@ mod tests {
 
     /// A served `retry` gap stays in the `Accepted: True` message, where it
     /// outlives the one-shot Warning Event, and the status is still a fixed
-    /// point. A skipping gap reads `Accepted: False` / `UnsupportedValue`.
+    /// point. A skipping gap takes its rule out: on the route's only rule it
+    /// reads `Accepted: False` / `UnsupportedValue` (see
+    /// `a_skipping_retry_gap_beside_a_served_rule` for a route that keeps
+    /// one).
     #[test]
     fn retry_gaps_stay_in_the_accepted_message() {
         fn object<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> Arc<T> {
@@ -1815,6 +1946,100 @@ mod tests {
             accepted.message.contains("rule.retry.backoff"),
             "{}",
             accepted.message
+        );
+        assert!(raw_condition(&skipped[0], "PartiallyInvalid").is_none());
+    }
+
+    /// Beside a rule still served, `attempts: 0` drops its rule and leaves the
+    /// route accepted: the rule is told in `PartiallyInvalid`, never in the
+    /// `Accepted` message, which keeps the gaps of the rules it serves. A
+    /// `backoff` rejects the route whatever its other rules, as the Gateway
+    /// API asks, with no `PartiallyInvalid` beside it.
+    #[test]
+    fn a_skipping_retry_gap_beside_a_served_rule() {
+        fn object<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> Arc<T> {
+            Arc::new(serde_json::from_value(v).unwrap())
+        }
+        let inputs = |skipping: serde_json::Value| sozu_gw_builder::Inputs {
+            gateway_classes: vec![object(json!({
+                "metadata": { "name": "sozu" },
+                "spec": { "controllerName": "sozu.io/gateway-controller" }
+            }))],
+            gateways: vec![object(json!({
+                "metadata": { "name": "gw", "namespace": "demo" },
+                "spec": { "gatewayClassName": "sozu",
+                    "listeners": [{ "name": "http", "protocol": "HTTP", "port": 80 }] }
+            }))],
+            http_routes: vec![object(json!({
+                "metadata": { "name": "web", "namespace": "demo" },
+                "spec": { "parentRefs": [{ "name": "gw" }], "rules": [
+                    { "name": "skipped",
+                      "matches": [{ "path": { "type": "PathPrefix", "value": "/a" } }],
+                      "retry": skipping, "backendRefs": [{ "name": "web", "port": 80 }] },
+                    { "matches": [{ "path": { "type": "PathPrefix", "value": "/b" } }],
+                      "retry": { "attempts": 3 }, "backendRefs": [{ "name": "web", "port": 80 }] }
+                ] }
+            }))],
+            services: vec![object(json!({
+                "metadata": { "name": "web", "namespace": "demo" },
+                "spec": { "ports": [{ "port": 80 }] }
+            }))],
+            ..Default::default()
+        };
+        let controller = "sozu.io/gateway-controller";
+        let status = |skipping: serde_json::Value, current: &[RouteParentStatus]| {
+            let out =
+                sozu_gw_builder::build(&sozu_gw_builder::BuildConfig::default(), &inputs(skipping));
+            route_parents(
+                controller,
+                &out.routes[0],
+                current,
+                Some(1),
+                &GatewayScope::default(),
+            )
+        };
+
+        let disabled = json!({ "attempts": 0 });
+        let first = status(disabled.clone(), &[]);
+        let accepted = condition(&first[0], "Accepted").unwrap();
+        assert_eq!(
+            (accepted.status.as_str(), accepted.reason.as_str()),
+            ("True", "Accepted")
+        );
+        assert!(
+            accepted.message.contains("rule.retry.attempts 3")
+                && !accepted.message.contains("rule.retry.attempts 0"),
+            "{}",
+            accepted.message
+        );
+        let invalid = condition(&first[0], "PartiallyInvalid").expect("rule 0 is dropped");
+        assert_eq!(
+            (invalid.status.as_str(), invalid.reason.as_str()),
+            ("True", "UnsupportedValue")
+        );
+        assert!(
+            invalid.message.starts_with(
+                "Dropped Rule 0 \"skipped\": rule.retry.attempts 0 asks for no retries"
+            ),
+            "{}",
+            invalid.message
+        );
+        assert_eq!(status(disabled, &first), first, "a second pass is a no-op");
+
+        let backoff = status(json!({ "attempts": 2, "backoff": "1s" }), &first);
+        let accepted = condition(&backoff[0], "Accepted").unwrap();
+        assert_eq!(
+            (accepted.status.as_str(), accepted.reason.as_str()),
+            ("False", "UnsupportedValue")
+        );
+        assert!(
+            accepted.message.contains("rule.retry.backoff"),
+            "{}",
+            accepted.message
+        );
+        assert!(
+            condition(&backoff[0], "PartiallyInvalid").is_none(),
+            "never beside Accepted: False, and the one written before is gone"
         );
     }
 
@@ -1933,6 +2158,436 @@ mod tests {
         );
         assert_eq!(parents.len(), 2);
         assert!(parents.contains(&theirs));
+    }
+
+    fn dropped(index: usize, matches: Option<Vec<usize>>) -> DroppedRule {
+        DroppedRule {
+            index,
+            name: None,
+            matches,
+            problems: vec![Problem::FilterUnsupported {
+                kind: "CORS".into(),
+            }],
+            unknown_value: false,
+        }
+    }
+
+    /// The condition of `type_` in a route parent entry, as written.
+    fn raw_condition<'a>(entry: &'a RouteParentStatus, type_: &str) -> Option<&'a RawCondition> {
+        entry
+            .conditions
+            .iter()
+            .find(|c| condition_type(c) == Some(type_))
+    }
+
+    /// The condition of `type_` in a route parent entry, typed to read its
+    /// fields.
+    fn condition(entry: &RouteParentStatus, type_: &str) -> Option<Condition> {
+        raw_condition(entry, type_).map(typed)
+    }
+
+    /// `PartiallyInvalid` is written only while the parent stays accepted
+    /// with rules dropped: never on a fully valid route, nor beside
+    /// `Accepted: False` (the Gateway API forbids it on a route that is fully
+    /// invalid or not accepted).
+    #[test]
+    fn partially_invalid_is_written_only_beside_accepted_with_dropped_rules() {
+        let controller = "sozu.io/gateway-controller";
+        let status = |p: RouteParentResult| {
+            route_parents(
+                controller,
+                &route(vec![p]),
+                &[],
+                Some(4),
+                &GatewayScope::default(),
+            )
+            .remove(0)
+        };
+
+        let valid = status(parent(None, true));
+        assert!(condition(&valid, "PartiallyInvalid").is_none());
+        assert_eq!(valid.conditions.len(), 2);
+
+        let mut partly = parent(None, true);
+        partly.dropped_rules = vec![dropped(1, None)];
+        let partly = status(partly);
+        assert_eq!(condition(&partly, "Accepted").unwrap().status, "True");
+        let invalid = condition(&partly, "PartiallyInvalid").expect("written");
+        assert_eq!(invalid.status, "True");
+        assert_eq!(invalid.reason, "UnsupportedValue");
+        assert_eq!(
+            invalid.message, "Dropped Rule 1: unsupported filter: CORS",
+            "the Gateway API wants the \"Dropped Rule\" prefix"
+        );
+        assert_eq!(invalid.observed_generation, Some(4));
+
+        let mut rejected = parent(None, false);
+        rejected.accepted_reason = "UnsupportedValue";
+        rejected.dropped_rules = vec![dropped(0, None)];
+        let rejected = status(rejected);
+        assert_eq!(condition(&rejected, "Accepted").unwrap().status, "False");
+        assert!(condition(&rejected, "PartiallyInvalid").is_none());
+    }
+
+    /// Loop safety holds with the condition present, and fixing the rules
+    /// removes it without moving the other conditions' `lastTransitionTime`;
+    /// another controller's own `PartiallyInvalid` is never touched, nor is a
+    /// condition of another controller's type held in our own entry.
+    #[test]
+    fn partially_invalid_is_stable_and_removed_once_the_rules_are_fixed() {
+        let controller = "sozu.io/gateway-controller";
+        let mut theirs = RouteParentStatus {
+            conditions: vec![],
+            controller_name: "example.net/other".to_string(),
+            parent_ref: RouteParentRef {
+                group: Some(GW_GROUP.to_string()),
+                kind: Some("Gateway".to_string()),
+                name: "other-gw".to_string(),
+                namespace: Some("demo".to_string()),
+                port: None,
+                section_name: None,
+            },
+        };
+        theirs.conditions = vec![json!({
+            "type": "PartiallyInvalid", "status": "True", "reason": "UnsupportedValue",
+            "message": "Dropped Rule 0: theirs", "observedGeneration": 1,
+            "lastTransitionTime": "2026-01-01T01:00:00.123456+01:00"
+        })];
+        let mut partly = parent(None, true);
+        partly.dropped_rules = vec![dropped(0, Some(vec![2]))];
+        let r = route(vec![partly]);
+        let scope = GatewayScope::default();
+        let first = route_parents(
+            controller,
+            &r,
+            std::slice::from_ref(&theirs),
+            Some(3),
+            &scope,
+        );
+        let second = route_parents(controller, &r, &first, Some(3), &scope);
+        assert_eq!(first, second, "a second pass must be a no-op");
+        let ours = first
+            .iter()
+            .find(|p| p.controller_name == controller)
+            .unwrap();
+        assert!(condition(ours, "PartiallyInvalid")
+            .unwrap()
+            .message
+            .starts_with("Dropped Rule 0 matches 2 (the rule's other matches are kept): "));
+
+        // Another controller's condition in our entry, between ours.
+        let foreign = foreign_condition("example.net/Policy", 3);
+        let mut seeded = second.clone();
+        seeded
+            .iter_mut()
+            .find(|p| p.controller_name == controller)
+            .unwrap()
+            .conditions
+            .insert(1, foreign.clone());
+        assert_eq!(
+            route_parents(controller, &r, &seeded, Some(3), &scope),
+            seeded,
+            "a foreign condition must not make us patch"
+        );
+
+        let fixed = route(vec![parent(None, true)]);
+        let cleared = route_parents(controller, &fixed, &seeded, Some(4), &scope);
+        let cleared_ours = cleared
+            .iter()
+            .find(|p| p.controller_name == controller)
+            .unwrap();
+        assert!(condition(cleared_ours, "PartiallyInvalid").is_none());
+        let types: Vec<&str> = cleared_ours
+            .conditions
+            .iter()
+            .filter_map(condition_type)
+            .collect();
+        assert_eq!(types, ["Accepted", "example.net/Policy", "ResolvedRefs"]);
+        assert_eq!(cleared_ours.conditions[1], foreign, "kept byte for byte");
+        for type_ in ["Accepted", "ResolvedRefs"] {
+            assert_eq!(
+                raw_condition(cleared_ours, type_).unwrap()["lastTransitionTime"],
+                raw_condition(ours, type_).unwrap()["lastTransitionTime"],
+                "{type_} did not change"
+            );
+        }
+        assert!(cleared.contains(&theirs), "theirs is kept verbatim");
+        assert_eq!(
+            route_parents(controller, &fixed, &cleared, Some(4), &scope),
+            cleared
+        );
+    }
+
+    /// A `PartiallyInvalid` in our entry that no pass of this build wrote
+    /// (left by an older build, or by hand) is ours all the same: a route
+    /// with nothing dropped clears it, a route still dropping rules
+    /// rewrites it, and neither leaves a second entry of the type.
+    #[test]
+    fn a_stale_partially_invalid_in_our_entry_is_cleared_or_rewritten() {
+        let controller = "sozu.io/gateway-controller";
+        let scope = GatewayScope::default();
+        let stale = json!({
+            "type": "PartiallyInvalid", "status": "True", "reason": "UnsupportedValue",
+            "message": "Dropped Rule 7: stale", "observedGeneration": 1,
+            "lastTransitionTime": "2026-01-01T01:00:00Z"
+        });
+        let mut current = route_parents(
+            controller,
+            &route(vec![parent(None, true)]),
+            &[],
+            Some(1),
+            &scope,
+        );
+        current[0].conditions.push(stale.clone());
+
+        let valid = route_parents(
+            controller,
+            &route(vec![parent(None, true)]),
+            &current,
+            Some(2),
+            &scope,
+        );
+        assert!(condition(&valid[0], "PartiallyInvalid").is_none());
+        assert_eq!(valid[0].conditions.len(), 2);
+
+        let mut partly = parent(None, true);
+        partly.dropped_rules = vec![dropped(1, None)];
+        let rewritten = route_parents(controller, &route(vec![partly]), &current, Some(2), &scope);
+        let invalid: Vec<&RawCondition> = rewritten[0]
+            .conditions
+            .iter()
+            .filter(|c| condition_type(c) == Some("PartiallyInvalid"))
+            .collect();
+        assert_eq!(invalid.len(), 1);
+        assert_eq!(
+            invalid[0]["message"],
+            "Dropped Rule 1: unsupported filter: CORS"
+        );
+        assert_ne!(
+            invalid[0]["lastTransitionTime"],
+            stale["lastTransitionTime"]
+        );
+
+        let mut rejected = parent(None, false);
+        rejected.accepted_reason = "UnsupportedValue";
+        rejected.dropped_rules = vec![dropped(0, None)];
+        let rejected = route_parents(
+            controller,
+            &route(vec![rejected]),
+            &current,
+            Some(2),
+            &scope,
+        );
+        assert!(condition(&rejected[0], "PartiallyInvalid").is_none());
+    }
+
+    #[test]
+    fn dropped_rules_message_names_each_rule_and_is_bounded() {
+        let mut named = dropped(3, Some(vec![0, 4]));
+        named.name = Some("api".into());
+        named.problems.push(named.problems[0].clone());
+        named.problems.push(Problem::QueryMatchUnsupported);
+        assert_eq!(
+            dropped_rules_message(&[dropped(1, None), named]),
+            "Dropped Rule 1: unsupported filter: CORS; Dropped Rule 3 \"api\" matches 0, 4 \
+             (the rule's other matches are kept): unsupported filter: CORS; query \
+             parameter matches are not supported by Sōzu; the match was skipped",
+            "rule order, duplicates once"
+        );
+
+        let many: Vec<DroppedRule> = (0..16).map(|i| dropped(i, None)).collect();
+        let message = dropped_rules_message(&many);
+        assert!(message.starts_with("Dropped Rule 0: "));
+        assert!(message.ends_with(" (+11 more)"), "{message}");
+        assert_eq!(message.matches("Dropped Rule").count(), 5);
+
+        // A tenant sets the reasons' length: the message stays bounded, cut
+        // on a character boundary, the count of what is not shown kept.
+        let long: Vec<DroppedRule> = (0..16)
+            .map(|i| DroppedRule {
+                problems: vec![Problem::FilterUnsupported {
+                    kind: "é".repeat(1000),
+                }],
+                ..dropped(i, None)
+            })
+            .collect();
+        let message = dropped_rules_message(&long);
+        assert!(message.len() <= 2048, "{}", message.len());
+        assert!(message.starts_with("Dropped Rule 0: "));
+        assert!(message.ends_with("… (+11 more)"), "{message}");
+        for index in 0..5 {
+            assert!(
+                message.contains(&format!("Dropped Rule {index}: unsupported filter: é")),
+                "each entry shown keeps its index: {message}"
+            );
+        }
+
+        // Long reasons in one entry clip that entry alone: a later, short
+        // one is still there whole, with fewer than five rules dropped.
+        let mut verbose = dropped(0, None);
+        verbose.problems = (0..40)
+            .map(|i| Problem::HeaderMatchRefused {
+                header: format!("x-{i}"),
+                reason: "r".repeat(200),
+            })
+            .collect();
+        let named = DroppedRule {
+            name: Some("last".into()),
+            ..dropped(1, None)
+        };
+        let message = dropped_rules_message(&[verbose, named]);
+        assert!(message.len() <= 2048, "{}", message.len());
+        assert!(message.starts_with("Dropped Rule 0: header match on \"x-0\""));
+        assert!(
+            message.ends_with("…; Dropped Rule 1 \"last\": unsupported filter: CORS"),
+            "{message}"
+        );
+    }
+
+    /// The CRDs refuse a condition message over 32768 characters, and the
+    /// whole status patch with it, which leaves the route's previous status
+    /// in place: `Accepted: True` on a route no longer served. A tenant sets
+    /// the diagnostics' length: here five matches, each refused for a header
+    /// regex Sōzu cannot compile, whose diagnostic quotes the 4 KiB pattern
+    /// and underlines it. Every match refused rejects the route with the five
+    /// in `Accepted`; beside a rule to a missing Service the route stays
+    /// accepted with them in `ResolvedRefs`, and rule 0 in `PartiallyInvalid`.
+    #[test]
+    fn route_condition_messages_stay_bounded_whatever_the_diagnostics() {
+        fn object<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> Arc<T> {
+            Arc::new(serde_json::from_value(v).unwrap())
+        }
+        let controller = "sozu.io/gateway-controller";
+        // 4094 bytes, within the CRD's 4096 for a header value.
+        let group = "a".repeat(2040);
+        let pattern = format!("(?P<{group}>a)(?P<{group}>a)");
+        let refused: Vec<serde_json::Value> = (0..5)
+            .map(|i| {
+                json!({ "headers": [{ "name": format!("x-{i}"),
+                    "type": "RegularExpression", "value": pattern }] })
+            })
+            .collect();
+        let refused_rule =
+            json!({ "matches": refused, "backendRefs": [{ "name": "web", "port": 80 }] });
+        let missing_rule = json!({ "backendRefs": [{ "name": "missing", "port": 80 }] });
+        let refusal = |i: usize| format!("header match on \"x-{i}\"");
+        for (rules, accepted, carrying, shown, more) in [
+            (
+                json!([refused_rule]),
+                "False",
+                "Accepted",
+                (0..5).map(refusal).collect::<Vec<_>>(),
+                "",
+            ),
+            (
+                json!([refused_rule, missing_rule]),
+                "True",
+                "ResolvedRefs",
+                std::iter::once("backend Service \"missing\" not found".to_string())
+                    .chain((0..4).map(refusal))
+                    .collect(),
+                " (+1 more)",
+            ),
+        ] {
+            let inputs = sozu_gw_builder::Inputs {
+                gateway_classes: vec![object(json!({
+                    "metadata": { "name": "sozu" },
+                    "spec": { "controllerName": controller }
+                }))],
+                gateways: vec![object(json!({
+                    "metadata": { "name": "gw", "namespace": "demo" },
+                    "spec": { "gatewayClassName": "sozu",
+                        "listeners": [{ "name": "http", "protocol": "HTTP", "port": 80 }] }
+                }))],
+                http_routes: vec![object(json!({
+                    "metadata": { "name": "web", "namespace": "demo" },
+                    "spec": { "parentRefs": [{ "name": "gw" }], "rules": rules }
+                }))],
+                services: vec![object(json!({
+                    "metadata": { "name": "web", "namespace": "demo" },
+                    "spec": { "ports": [{ "port": 80 }] }
+                }))],
+                endpointslices: vec![object(json!({
+                    "metadata": { "name": "web-1", "namespace": "demo",
+                        "labels": { "kubernetes.io/service-name": "web" } },
+                    "addressType": "IPv4",
+                    "ports": [{ "port": 80 }],
+                    "endpoints": [{ "addresses": ["10.244.0.1"], "conditions": { "ready": true } }]
+                }))],
+                ..Default::default()
+            };
+            let out = sozu_gw_builder::build(&sozu_gw_builder::BuildConfig::default(), &inputs);
+            let problems = &out.routes[0].parents[0].problems;
+            let diagnostics: usize = problems.iter().map(|p| p.to_string().chars().count()).sum();
+            assert!(diagnostics > 32_768, "past the CRD's limit: {diagnostics}");
+            let scope = GatewayScope::default();
+            let parents = route_parents(controller, &out.routes[0], &[], Some(1), &scope);
+            let entry = &parents[0];
+            assert_eq!(condition(entry, "Accepted").unwrap().status, accepted);
+            for c in entry.conditions.iter().map(typed) {
+                assert!(
+                    c.message.chars().count() <= 32_768,
+                    "{}: refused by the CRD",
+                    c.type_
+                );
+                assert!(
+                    c.message.len() <= MAX_MESSAGE_BYTES,
+                    "{}: {} bytes",
+                    c.type_,
+                    c.message.len()
+                );
+            }
+            // Every problem shown keeps its head, so the message still says
+            // which headers were refused; the cut is marked, and what is not
+            // shown is counted.
+            let message = condition(entry, carrying).unwrap().message;
+            for head in &shown {
+                assert!(message.contains(head.as_str()), "{carrying}: {head}");
+            }
+            assert!(message.ends_with(&format!("…{more}")), "{carrying}");
+            assert_eq!(
+                condition(entry, "PartiallyInvalid").is_some(),
+                accepted == "True"
+            );
+            assert_eq!(
+                route_parents(controller, &out.routes[0], &parents, Some(1), &scope),
+                parents,
+                "a second pass must be a no-op"
+            );
+        }
+    }
+
+    /// Whatever composed it, no message of ours leaves [`build_conditions`]
+    /// longer than [`MAX_MESSAGE_BYTES`], and the clipped one is what is
+    /// compared on the next pass, so its `lastTransitionTime` holds. Another
+    /// controller's condition goes back as read, its message never clipped.
+    #[test]
+    fn every_condition_message_is_held_to_the_byte_budget() {
+        let desired = [Desired {
+            type_: "Accepted",
+            status: false,
+            reason: "UnsupportedValue",
+            message: "é".repeat(MAX_MESSAGE_BYTES),
+        }];
+        let first = build_conditions(ROUTE_PARENT_CONDITIONS, &desired, None, Some(1));
+        let message = first[0]["message"].as_str().unwrap();
+        assert!(message.len() <= MAX_MESSAGE_BYTES);
+        assert!(message.ends_with("é…"), "cut on a character");
+        let mut stamped = first.clone();
+        stamped[0]["lastTransitionTime"] = json!("2026-01-01T00:00:00Z");
+        assert_eq!(
+            build_conditions(ROUTE_PARENT_CONDITIONS, &desired, Some(&stamped), Some(1)),
+            stamped
+        );
+
+        let mut theirs = foreign_condition("example.net/Verbose", 1);
+        theirs["message"] = json!("é".repeat(MAX_MESSAGE_BYTES));
+        stamped.insert(0, theirs.clone());
+        assert_eq!(
+            build_conditions(ROUTE_PARENT_CONDITIONS, &desired, Some(&stamped), Some(1)),
+            stamped,
+            "theirs is kept as read"
+        );
     }
 
     #[test]
@@ -2539,6 +3194,21 @@ mod tests {
             .collect();
         let refs: Vec<&Problem> = many.iter().collect();
         assert!(problems_message(&refs, "").ends_with("(+3 more)"));
+
+        // Long details share the byte budget: every problem shown keeps its
+        // head, cut on a character boundary, and the count is kept.
+        let long: Vec<Problem> = (0..8)
+            .map(|i| Problem::ServiceNotFound {
+                service: format!("s{i}-{}", "é".repeat(MAX_MESSAGE_BYTES)),
+            })
+            .collect();
+        let refs: Vec<&Problem> = long.iter().collect();
+        let message = problems_message(&refs, "");
+        assert!(message.len() <= MAX_MESSAGE_BYTES, "{}", message.len());
+        for i in 0..5 {
+            assert!(message.contains(&format!("\"s{i}-é")), "s{i}");
+        }
+        assert!(message.ends_with("é… (+3 more)"), "{message}");
     }
 
     fn svc_with_ips(ips: &[&str]) -> Service {

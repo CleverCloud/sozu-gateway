@@ -357,12 +357,30 @@ fn retry_gaps_of(out: &sozu_gw_builder::BuildOutput) -> Vec<RetryGap> {
         .collect()
 }
 
+/// The one dropped rule of a route built from [`route_with_retry`]: rule 0,
+/// whole, for exactly `gaps`.
+fn assert_retry_rule_dropped(out: &sozu_gw_builder::BuildOutput, gaps: &[RetryGap]) {
+    let parent = &out.routes[0].parents[0];
+    let [dropped] = parent.dropped_rules.as_slice() else {
+        panic!("one dropped rule: {:?}", parent.dropped_rules);
+    };
+    assert_eq!((dropped.index, dropped.matches.as_ref()), (0, None));
+    assert!(!dropped.unknown_value);
+    let expected: Vec<Problem> = gaps
+        .iter()
+        .map(|&gap| Problem::RetryUnsupported { gap })
+        .collect();
+    assert_eq!(dropped.problems, expected);
+}
+
 #[test]
 fn route_retry_backoff_is_refused() {
     // Sōzu re-dials a failed connection at once. The Gateway API asks such an
-    // implementation for `Accepted: False` / `UnsupportedValue` whenever
-    // `backoff` is set; the rule is skipped as for a filter it cannot honour,
-    // and its sibling still routes.
+    // implementation for `Accepted: False` / `UnsupportedValue` on the route
+    // whenever `backoff` is set: the rule is skipped as for a filter it
+    // cannot honour, and the route reads rejected even though its sibling
+    // still routes (no `PartiallyInvalid`, as for a value this build does
+    // not know).
     let out = build(
         &BuildConfig::default(),
         &inputs_with(route_with_retry(
@@ -373,6 +391,8 @@ fn route_retry_backoff_is_refused() {
     let parent = &out.routes[0].parents[0];
     assert!(!parent.accepted);
     assert_eq!(parent.accepted_reason, "UnsupportedValue");
+    assert_retry_rule_dropped(&out, &[RetryGap::Backoff]);
+    assert!(parent.dropped_rules[0].rejects_route());
     let paths = programmed_paths(&out);
     assert_eq!(paths.len(), 1, "only the sibling rule: {paths:?}");
     assert!(paths[0].contains("plain"), "{paths:?}");
@@ -384,10 +404,81 @@ fn route_retry_backoff_is_refused() {
 }
 
 #[test]
+fn a_rule_dropped_by_its_matches_reports_no_served_gap() {
+    // The retry and timeout gaps of a served rule say "the rule routes
+    // without it", and the retry ones reach `Accepted: True`'s message. A
+    // rule whose every match is refused is not served: it is listed in
+    // `PartiallyInvalid` for its matches, and its served-rule gaps are not
+    // told beside that.
+    let route: HttpRoute = from_json(json!({
+        "metadata": { "name": "route", "namespace": "demo" },
+        "spec": {
+            "parentRefs": [{ "name": "gw" }],
+            "hostnames": ["app.example.com"],
+            "rules": [
+                {
+                    "matches": [{ "queryParams": [{ "name": "q", "value": "1" }] }],
+                    "retry": { "attempts": 3, "codes": [503] },
+                    "timeouts": { "request": "5s" },
+                    "backendRefs": [{ "name": "web", "port": 80 }]
+                },
+                {
+                    "matches": [{ "path": { "type": "PathPrefix", "value": "/plain" } }],
+                    "backendRefs": [{ "name": "web", "port": 80 }]
+                }
+            ]
+        }
+    }));
+    let out = build(&BuildConfig::default(), &inputs_with(route));
+
+    let parent = &out.routes[0].parents[0];
+    assert!(parent.accepted, "{:?}", parent.problems);
+    let [dropped] = parent.dropped_rules.as_slice() else {
+        panic!("one dropped rule: {:?}", parent.dropped_rules);
+    };
+    assert_eq!((dropped.index, dropped.matches.as_ref()), (0, None));
+    assert_eq!(dropped.problems, vec![Problem::QueryMatchUnsupported]);
+    assert_eq!(retry_gaps_of(&out), vec![]);
+    assert!(
+        !parent.problems.contains(&Problem::TimeoutsUnsupported),
+        "{:?}",
+        parent.problems
+    );
+    let paths = programmed_paths(&out);
+    assert_eq!(paths.len(), 1, "only the sibling rule: {paths:?}");
+
+    // The same rule with one servable match keeps both reports.
+    let route: HttpRoute = from_json(json!({
+        "metadata": { "name": "route", "namespace": "demo" },
+        "spec": {
+            "parentRefs": [{ "name": "gw" }],
+            "hostnames": ["app.example.com"],
+            "rules": [{
+                "matches": [
+                    { "queryParams": [{ "name": "q", "value": "1" }] },
+                    { "path": { "type": "PathPrefix", "value": "/served" } }
+                ],
+                "retry": { "attempts": 3, "codes": [503] },
+                "timeouts": { "request": "5s" },
+                "backendRefs": [{ "name": "web", "port": 80 }]
+            }]
+        }
+    }));
+    let out = build(&BuildConfig::default(), &inputs_with(route));
+    let parent = &out.routes[0].parents[0];
+    assert!(parent.accepted, "{:?}", parent.problems);
+    assert!(!retry_gaps_of(&out).is_empty());
+    assert!(parent.problems.contains(&Problem::TimeoutsUnsupported));
+}
+
+#[test]
 fn route_retry_attempts_zero_is_refused() {
     // `attempts: 0` MUST disable retries; Sōzu still fails a connection over
     // and re-sends an idempotent request on a closed idle connection, so
-    // serving the rule would do what its author ruled out.
+    // serving the rule would do what its author ruled out. The rule is
+    // dropped like one with a filter Sōzu cannot honour: the API asks
+    // nothing of the route here, so its sibling keeps it accepted, with the
+    // rule listed (`PartiallyInvalid`).
     let out = build(
         &BuildConfig::default(),
         &inputs_with(route_with_retry(
@@ -396,14 +487,121 @@ fn route_retry_attempts_zero_is_refused() {
     );
 
     let parent = &out.routes[0].parents[0];
-    assert!(!parent.accepted);
-    assert_eq!(parent.accepted_reason, "UnsupportedValue");
+    assert!(parent.accepted, "{:?}", parent.problems);
+    assert_eq!(parent.accepted_reason, "Accepted");
     let paths = programmed_paths(&out);
     assert_eq!(paths.len(), 1, "only the sibling rule: {paths:?}");
     assert!(paths[0].contains("plain"), "{paths:?}");
     assert_eq!(
         retry_gaps_of(&out),
         vec![RetryGap::Disabled { attempts: 0 }]
+    );
+    assert_retry_rule_dropped(&out, &[RetryGap::Disabled { attempts: 0 }]);
+    assert!(!parent.dropped_rules[0].rejects_route());
+}
+
+#[test]
+fn route_retry_attempts_zero_on_the_only_rule_rejects_the_route() {
+    // With no rule left the route reads `Accepted: False`, as for any
+    // dropped rule.
+    let route: HttpRoute = from_json(json!({
+        "metadata": { "name": "route", "namespace": "demo" },
+        "spec": {
+            "parentRefs": [{ "name": "gw" }],
+            "hostnames": ["app.example.com"],
+            "rules": [{
+                "retry": { "attempts": 0 },
+                "backendRefs": [{ "name": "web", "port": 80 }]
+            }]
+        }
+    }));
+    let out = build(&BuildConfig::default(), &inputs_with(route));
+    let parent = &out.routes[0].parents[0];
+    assert!(!parent.accepted);
+    assert_eq!(parent.accepted_reason, "UnsupportedValue");
+    assert_retry_rule_dropped(&out, &[RetryGap::Disabled { attempts: 0 }]);
+    assert!(out.ir.frontends.is_empty());
+}
+
+#[test]
+fn route_retry_backoff_beside_a_refused_filter_still_rejects_the_route() {
+    // A rule a filter already takes out is not looked at for `retry` any
+    // further, but a `backoff` on it is the route's business too: the route
+    // reads rejected, and the drop names both reasons.
+    let route: HttpRoute = from_json(json!({
+        "metadata": { "name": "route", "namespace": "demo" },
+        "spec": {
+            "parentRefs": [{ "name": "gw" }],
+            "hostnames": ["app.example.com"],
+            "rules": [
+                {
+                    "matches": [{ "path": { "type": "PathPrefix", "value": "/cors" } }],
+                    "filters": [{ "type": "CORS", "cors": { "allowOrigins": ["https://a.example"] } }],
+                    "retry": { "attempts": 0, "backoff": "1s" },
+                    "backendRefs": [{ "name": "web", "port": 80 }]
+                },
+                {
+                    "matches": [{ "path": { "type": "PathPrefix", "value": "/plain" } }],
+                    "backendRefs": [{ "name": "web", "port": 80 }]
+                }
+            ]
+        }
+    }));
+    let out = build(&BuildConfig::default(), &inputs_with(route));
+    let parent = &out.routes[0].parents[0];
+    assert!(!parent.accepted);
+    assert_eq!(parent.accepted_reason, "UnsupportedValue");
+    let [dropped] = parent.dropped_rules.as_slice() else {
+        panic!("{:?}", parent.dropped_rules);
+    };
+    assert_eq!((dropped.index, dropped.matches.as_ref()), (0, None));
+    assert!(dropped.rejects_route());
+    assert_eq!(
+        dropped.problems,
+        [
+            Problem::FilterUnsupported {
+                kind: "CORS".into()
+            },
+            Problem::RetryUnsupported {
+                gap: RetryGap::Backoff
+            }
+        ]
+    );
+    assert_eq!(retry_gaps_of(&out), vec![RetryGap::Backoff]);
+    let paths = programmed_paths(&out);
+    assert_eq!(paths.len(), 1, "only the sibling rule: {paths:?}");
+    assert!(paths[0].contains("plain"), "{paths:?}");
+
+    // Without the `backoff`, the same refused filter leaves the route
+    // accepted, the rule dropped.
+    let route: HttpRoute = from_json(json!({
+        "metadata": { "name": "route", "namespace": "demo" },
+        "spec": {
+            "parentRefs": [{ "name": "gw" }],
+            "hostnames": ["app.example.com"],
+            "rules": [
+                {
+                    "matches": [{ "path": { "type": "PathPrefix", "value": "/cors" } }],
+                    "filters": [{ "type": "CORS", "cors": { "allowOrigins": ["https://a.example"] } }],
+                    "retry": { "attempts": 0 },
+                    "backendRefs": [{ "name": "web", "port": 80 }]
+                },
+                {
+                    "matches": [{ "path": { "type": "PathPrefix", "value": "/plain" } }],
+                    "backendRefs": [{ "name": "web", "port": 80 }]
+                }
+            ]
+        }
+    }));
+    let out = build(&BuildConfig::default(), &inputs_with(route));
+    let parent = &out.routes[0].parents[0];
+    assert!(parent.accepted, "{:?}", parent.problems);
+    assert_eq!(
+        parent.dropped_rules[0].problems,
+        [Problem::FilterUnsupported {
+            kind: "CORS".into()
+        }],
+        "a skipped rule reports only what skipped it"
     );
 }
 
@@ -451,6 +649,10 @@ fn route_retry_backoff_and_attempts_zero_report_both_and_nothing_else() {
     assert_eq!(
         retry_gaps_of(&out),
         vec![RetryGap::Backoff, RetryGap::Disabled { attempts: 0 }]
+    );
+    assert_retry_rule_dropped(
+        &out,
+        &[RetryGap::Backoff, RetryGap::Disabled { attempts: 0 }],
     );
 }
 
@@ -558,6 +760,7 @@ fn route_retry_backoff_on_a_redirect_rule_is_still_refused() {
     assert!(!parent.accepted);
     assert_eq!(parent.accepted_reason, "UnsupportedValue");
     assert_eq!(retry_gaps_of(&out), vec![RetryGap::Backoff]);
+    assert_retry_rule_dropped(&out, &[RetryGap::Backoff]);
     let paths = programmed_paths(&out);
     assert_eq!(paths.len(), 1, "only the sibling rule: {paths:?}");
     assert!(paths[0].contains("plain"), "{paths:?}");
@@ -582,6 +785,10 @@ fn route_retry_attempts_zero_without_a_backend_is_not_a_retry_refusal() {
     assert!(!parent.resolved_refs);
     assert_eq!(parent.resolved_refs_reason, "BackendNotFound");
     assert!(retry_gaps_of(&out).is_empty());
+    assert!(
+        parent.dropped_rules.is_empty(),
+        "a backend gap drops nothing"
+    );
     assert!(out.ir.frontends.is_empty());
 }
 
@@ -5326,18 +5533,28 @@ mod redirect_beside_header_modifiers {
                     json!([{ "name": "web", "port": 80 }]),
                 ),
             ] {
-                // The route-level condition is asserted where the refused rule
-                // is the route's only one: beside a rule left serving, how the
-                // route reads is route status's business, not this refusal's.
+                // The refused rule is a dropped rule: beside a rule left
+                // serving the route stays accepted with it listed
+                // (`PartiallyInvalid`); alone, the route has no rule left and
+                // reads rejected.
                 for sibling in [false, true] {
                     let out = build_route(filters.clone(), backend_refs.clone(), sibling);
                     let parent = &out.routes[0].parents[0];
                     assert!(redirected(&out).is_none(), "{filters}: not programmed");
+                    let [dropped] = parent.dropped_rules.as_slice() else {
+                        panic!("{filters}: {:?}", parent.dropped_rules);
+                    };
+                    assert_eq!((dropped.index, dropped.matches.as_ref()), (0, None));
+                    assert!(!dropped.rejects_route(), "{filters}");
+                    assert!(dropped.problems.iter().any(|p| matches!(p,
+                        Problem::FilterUnsupported { kind } if kind.starts_with(REFUSAL))));
                     if sibling {
                         assert!(
                             plain_routes(&out),
                             "{filters}: the sibling rule keeps routing"
                         );
+                        assert!(parent.accepted, "{filters}");
+                        assert_eq!(parent.accepted_reason, "Accepted", "{filters}");
                     } else {
                         assert!(!parent.accepted, "{filters}");
                         assert_eq!(parent.accepted_reason, "UnsupportedValue", "{filters}");
@@ -5378,6 +5595,16 @@ mod redirect_beside_header_modifiers {
         assert!(problems.iter().any(
             |p| matches!(p, Problem::FilterUnsupported { kind } if kind.starts_with(REFUSAL))
         ));
+        // Both reasons are the dropped rule's too, so `PartiallyInvalid`
+        // names them: 307 is a known status this build refuses, no unknown
+        // value, so the sibling keeps the route accepted.
+        let parent = &out.routes[0].parents[0];
+        assert!(parent.accepted);
+        let [dropped] = parent.dropped_rules.as_slice() else {
+            panic!("{:?}", parent.dropped_rules);
+        };
+        assert!(!dropped.unknown_value);
+        assert_eq!(dropped.problems.len(), 2, "{:?}", dropped.problems);
     }
 
     /// A ResponseHeaderModifier naming no header asks for nothing, which the
@@ -5496,17 +5723,31 @@ mod url_rewrite {
             .any(|p| matches!(p, Problem::FilterUnsupported { kind } if kind.contains(needle)))
     }
 
-    /// The rule is refused whole: not programmed, the route reads
-    /// `Accepted=False`/`UnsupportedValue`, and the sibling rule still routes.
+    /// The rule is refused whole: not programmed, and listed as a dropped
+    /// rule (`PartiallyInvalid`), while the sibling rule still routes and so
+    /// keeps the route `Accepted`.
     fn assert_refused(out: &sozu_gw_builder::BuildOutput, needle: &str) {
         assert!(rewritten(out).is_none(), "the rule must not be programmed");
         assert!(plain_routes(out), "the sibling rule keeps routing");
-        assert!(!out.routes[0].parents[0].accepted);
-        assert_eq!(out.routes[0].parents[0].accepted_reason, "UnsupportedValue");
+        let parent = &out.routes[0].parents[0];
+        assert!(parent.accepted, "the sibling rule is served");
+        assert_eq!(parent.accepted_reason, "Accepted");
+        let [dropped] = parent.dropped_rules.as_slice() else {
+            panic!("one dropped rule: {:?}", parent.dropped_rules);
+        };
+        assert_eq!((dropped.index, dropped.matches.as_ref()), (0, None));
+        assert!(
+            dropped
+                .problems
+                .iter()
+                .any(|p| matches!(p, Problem::FilterUnsupported { kind } if kind.contains(needle))),
+            "the drop must say why: {:?}",
+            dropped.problems
+        );
         assert!(
             reported(out, needle),
             "expected a FilterUnsupported naming {needle:?}: {:?}",
-            out.routes[0].parents[0].problems
+            parent.problems
         );
     }
 
@@ -5742,7 +5983,8 @@ mod url_rewrite {
     /// The same literal-path admission as a redirect target: anything but a
     /// plain absolute path Sōzu can append the query to is refused, the rule
     /// with it, rather than programmed. A path type this build does not know
-    /// reads `UnsupportedValue`, as the CRD asks.
+    /// rejects the whole route (`Accepted: False` / `UnsupportedValue`), as
+    /// the CRD asks, its sibling rule still served.
     #[test]
     fn a_path_rewrite_that_is_not_a_plain_literal_is_refused() {
         for (value, needle) in [
@@ -5766,7 +6008,16 @@ mod url_rewrite {
         }
         let out = build_rule(json!([{ "type": "URLRewrite", "urlRewrite": {
             "path": { "type": "ReplaceSomethingElse", "replaceFullPath": "/v2" } } }]));
-        assert_refused(&out, "path.type");
+        assert!(rewritten(&out).is_none(), "the rule must not be programmed");
+        assert!(plain_routes(&out), "the sibling rule keeps routing");
+        let parent = &out.routes[0].parents[0];
+        assert!(!parent.accepted, "an unknown value rejects the route");
+        assert_eq!(parent.accepted_reason, "UnsupportedValue");
+        assert!(reported(
+            &out,
+            "path.type this controller build does not know"
+        ));
+        assert!(parent.dropped_rules[0].unknown_value);
     }
 
     /// A hostname that could never be programmed refuses the rule whatever
@@ -5817,8 +6068,18 @@ mod url_rewrite {
                 }));
                 let out = build(&BuildConfig::default(), &inputs_with(route));
                 let parent = &out.routes[0].parents[0];
-                assert!(!parent.accepted, "{hostname} {matches} {path}");
-                assert_eq!(parent.accepted_reason, "UnsupportedValue");
+                // The `/plain` rule keeps the route accepted; the refused
+                // rule is the one dropped.
+                assert!(parent.accepted, "{hostname} {matches} {path}");
+                assert_eq!(
+                    parent
+                        .dropped_rules
+                        .iter()
+                        .map(|d| (d.index, d.matches.is_none()))
+                        .collect::<Vec<_>>(),
+                    [(0, true)],
+                    "{hostname} {matches} {path}"
+                );
                 assert!(reported(&out, needle), "{hostname}: {:?}", parent.problems);
                 assert!(
                     out.ir
@@ -6104,11 +6365,18 @@ mod header_modifiers {
                     ])),
                 );
                 let parent = &out.routes[0].parents[0];
-                assert!(
-                    !parent.accepted,
-                    "{filter}.{operation} must not read as healthy"
+                // Served by its other rule, the route stays accepted, and
+                // the refused rule reads as dropped (`PartiallyInvalid`).
+                assert!(parent.accepted, "{filter}.{operation}");
+                assert_eq!(
+                    parent
+                        .dropped_rules
+                        .iter()
+                        .map(|d| (d.index, d.matches.is_none()))
+                        .collect::<Vec<_>>(),
+                    [(0, true)],
+                    "{filter}.{operation} must not read as fully valid"
                 );
-                assert_eq!(parent.accepted_reason, "UnsupportedValue");
                 assert!(parent.problems.iter().any(|p| matches!(p,
                     Problem::FilterUnsupported { kind }
                         if kind == &format!("{filter}.{operation} X-Empty with an empty value")
@@ -6154,8 +6422,12 @@ mod header_modifiers {
                         ])),
                     );
                     let parent = &out.routes[0].parents[0];
-                    assert!(!parent.accepted, "{filter}.{operation} {value:?}");
-                    assert_eq!(parent.accepted_reason, "UnsupportedValue");
+                    assert!(parent.accepted, "{filter}.{operation} {value:?}");
+                    assert_eq!(
+                        parent.dropped_rules.len(),
+                        1,
+                        "{filter}.{operation} {value:?}"
+                    );
                     assert!(
                         parent.problems.iter().any(|p| matches!(p,
                             Problem::FilterUnsupported { kind }
@@ -6188,6 +6460,29 @@ mod header_modifiers {
             .header_mods
             .iter()
             .any(|m| m.value.as_deref() == Some("a\tb"))));
+    }
+
+    /// The `/filtered` rule (rule 0) is dropped whole, for a reason that
+    /// rejects nothing more: the `/plain` rule keeps the route accepted, and
+    /// the drop is what `PartiallyInvalid` reports.
+    fn assert_rule_dropped(parent: &sozu_gw_builder::RouteParentResult, what: &str) {
+        assert!(parent.accepted, "{what}: the /plain rule is served");
+        assert_eq!(parent.accepted_reason, "Accepted", "{what}");
+        let [dropped] = parent.dropped_rules.as_slice() else {
+            panic!("{what}: one dropped rule: {:?}", parent.dropped_rules);
+        };
+        assert_eq!(
+            (dropped.index, dropped.matches.as_ref()),
+            (0, None),
+            "{what}"
+        );
+        assert!(!dropped.rejects_route(), "{what}");
+        assert!(
+            !dropped.problems.is_empty()
+                && dropped.problems.iter().all(|p| parent.problems.contains(p)),
+            "{what}: the drop says why, and the reasons reach the Events: {:?}",
+            dropped.problems
+        );
     }
 
     /// The edit as a filter list: `operation` of `name` on one side.
@@ -6230,8 +6525,7 @@ mod header_modifiers {
                         &inputs(edit(filter, field, operation, name)),
                     );
                     let parent = &out.routes[0].parents[0];
-                    assert!(!parent.accepted, "{filter}.{operation} {name}");
-                    assert_eq!(parent.accepted_reason, "UnsupportedValue");
+                    assert_rule_dropped(parent, &format!("{filter}.{operation} {name}"));
                     assert!(
                         parent.problems.iter().any(|p| matches!(p,
                             Problem::FilterUnsupported { kind }
@@ -6317,8 +6611,7 @@ mod header_modifiers {
                     )),
                 );
                 let parent = &out.routes[0].parents[0];
-                assert!(!parent.accepted, "{operation} {name}");
-                assert_eq!(parent.accepted_reason, "UnsupportedValue");
+                assert_rule_dropped(parent, &format!("{operation} {name}"));
                 assert!(
                     parent.problems.iter().any(|p| matches!(p,
                         Problem::FilterUnsupported { kind }
@@ -6388,8 +6681,7 @@ mod header_modifiers {
                     )),
                 );
                 let parent = &out.routes[0].parents[0];
-                assert!(!parent.accepted, "{operation} {name:?}");
-                assert_eq!(parent.accepted_reason, "UnsupportedValue");
+                assert_rule_dropped(parent, &format!("{operation} {name:?}"));
                 assert!(
                     parent.problems.iter().any(|p| matches!(p,
                         Problem::FilterUnsupported { kind }
@@ -6475,8 +6767,7 @@ mod header_modifiers {
             ])),
         );
         let parent = &out.routes[0].parents[0];
-        assert!(!parent.accepted);
-        assert_eq!(parent.accepted_reason, "UnsupportedValue");
+        assert_rule_dropped(parent, "");
         assert_eq!(
             parent
                 .problems
@@ -6544,8 +6835,7 @@ mod header_modifiers {
                 }])),
             );
             let parent = &out.routes[0].parents[0];
-            assert!(!parent.accepted, "{operation}{why}");
-            assert_eq!(parent.accepted_reason, "UnsupportedValue");
+            assert_rule_dropped(parent, &format!("{operation}{why}"));
             let [problem] = parent.problems.as_slice() else {
                 panic!("{operation}{why}: {} problems", parent.problems.len());
             };
@@ -7122,4 +7412,516 @@ fn a_redirect_does_not_override_an_older_forwarding_route() {
         &colliding_routes(vec![youngest, newer]),
     );
     assert!(out.ir.frontends[0].cluster_id.is_none());
+}
+
+/// A route some of whose rules are dropped stays accepted, attached and
+/// served by the rest; only a route left with no rule is rejected. What is
+/// dropped is listed per parent (`dropped_rules`), which the controller
+/// writes as `PartiallyInvalid`.
+mod partially_invalid {
+    use super::*;
+
+    /// A rule to `web` on the prefix `path`, with `filters`.
+    fn rule(path: &str, filters: serde_json::Value) -> serde_json::Value {
+        json!({
+            "matches": [{ "path": { "type": "PathPrefix", "value": path } }],
+            "filters": filters,
+            "backendRefs": [{ "name": "web", "port": 80 }]
+        })
+    }
+
+    fn cors() -> serde_json::Value {
+        json!([{ "type": "CORS", "cors": { "allowOrigins": ["https://a.example.com"] } }])
+    }
+
+    fn build_rules(rules: serde_json::Value) -> sozu_gw_builder::BuildOutput {
+        let route: HttpRoute = from_json(json!({
+            "metadata": { "name": "route", "namespace": "demo" },
+            "spec": {
+                "parentRefs": [{ "name": "gw" }],
+                "hostnames": ["app.example.com"],
+                "rules": rules
+            }
+        }));
+        build(&BuildConfig::default(), &inputs_with(route))
+    }
+
+    fn attached(out: &sozu_gw_builder::BuildOutput) -> i32 {
+        out.gateways[0].listeners[0].attached_routes
+    }
+
+    fn served(out: &sozu_gw_builder::BuildOutput) -> Vec<ir::PathMatch> {
+        out.ir.frontends.iter().map(|f| f.path.clone()).collect()
+    }
+
+    /// The reasons a dropped rule gives are the parent's problems too, which
+    /// is what the Warning Events are published from.
+    fn assert_reported(parent: &sozu_gw_builder::RouteParentResult) {
+        for dropped in &parent.dropped_rules {
+            assert!(!dropped.problems.is_empty(), "{dropped:?}");
+            for problem in &dropped.problems {
+                assert!(parent.problems.contains(problem), "{problem:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_fully_valid_route_drops_nothing() {
+        let out = build_rules(json!([rule("/a", json!([])), rule("/b", json!([]))]));
+        let parent = &out.routes[0].parents[0];
+        assert!(parent.accepted);
+        assert_eq!(parent.accepted_reason, "Accepted");
+        assert!(parent.dropped_rules.is_empty());
+        assert_eq!(attached(&out), 1);
+    }
+
+    #[test]
+    fn one_dropped_rule_leaves_the_route_accepted_and_attached() {
+        let mut named = rule("/cors", cors());
+        named["name"] = json!("cross-origin");
+        let out = build_rules(json!([rule("/plain", json!([])), named]));
+        assert_eq!(served(&out), [ir::PathMatch::Prefix("/plain".into())]);
+        let parent = &out.routes[0].parents[0];
+        assert!(parent.accepted, "the /plain rule is served");
+        assert_eq!(parent.accepted_reason, "Accepted");
+        assert!(parent.resolved_refs, "{:?}", parent.problems);
+        let [dropped] = parent.dropped_rules.as_slice() else {
+            panic!("{:?}", parent.dropped_rules);
+        };
+        assert_eq!(dropped.index, 1);
+        assert_eq!(dropped.name.as_deref(), Some("cross-origin"));
+        assert_eq!(dropped.matches, None);
+        assert_eq!(
+            dropped.problems,
+            [Problem::FilterUnsupported {
+                kind: "CORS".into()
+            }]
+        );
+        assert_reported(parent);
+        assert_eq!(attached(&out), 1, "an accepted route counts as attached");
+    }
+
+    #[test]
+    fn a_route_with_every_rule_dropped_is_rejected_and_not_attached() {
+        let out = build_rules(json!([rule("/a", cors()), rule("/b", cors())]));
+        assert!(served(&out).is_empty());
+        let parent = &out.routes[0].parents[0];
+        assert!(!parent.accepted);
+        assert_eq!(parent.accepted_reason, "UnsupportedValue");
+        assert_eq!(
+            parent
+                .dropped_rules
+                .iter()
+                .map(|d| (d.index, d.matches.clone()))
+                .collect::<Vec<_>>(),
+            [(0, None), (1, None)]
+        );
+        assert_reported(parent);
+        assert_eq!(attached(&out), 0, "a route not accepted is not attached");
+    }
+
+    /// A match Sōzu cannot serve drops that match alone, so the rule is still
+    /// implemented: only its refused matches are listed. A rule with every
+    /// match refused is a dropped rule like any other.
+    #[test]
+    fn refused_matches_drop_the_match_and_a_rule_left_without_one() {
+        let out = build_rules(json!([
+            {
+                "matches": [
+                    { "path": { "type": "PathPrefix", "value": "/q" },
+                      "queryParams": [{ "name": "a", "value": "b" }] },
+                    { "path": { "type": "PathPrefix", "value": "/kept" } },
+                    { "path": { "type": "PathPrefix", "value": "/h" },
+                      "headers": [{ "name": "Host", "value": "x" }] }
+                ],
+                "backendRefs": [{ "name": "web", "port": 80 }]
+            },
+            {
+                "matches": [{ "path": { "type": "RegularExpression", "value": "/(" } }],
+                "backendRefs": [{ "name": "web", "port": 80 }]
+            }
+        ]));
+        assert_eq!(served(&out), [ir::PathMatch::Prefix("/kept".into())]);
+        let parent = &out.routes[0].parents[0];
+        assert!(parent.accepted, "/kept is served");
+        let [partly, whole] = parent.dropped_rules.as_slice() else {
+            panic!("{:?}", parent.dropped_rules);
+        };
+        assert_eq!(
+            (partly.index, partly.matches.as_deref()),
+            (0, Some(&[0, 2][..]))
+        );
+        assert!(matches!(
+            partly.problems.as_slice(),
+            [
+                Problem::QueryMatchUnsupported,
+                Problem::HeaderMatchRefused { .. }
+            ]
+        ));
+        assert_eq!((whole.index, whole.matches.as_ref()), (1, None));
+        assert!(matches!(
+            whole.problems.as_slice(),
+            [Problem::InvalidPathRegex { .. }]
+        ));
+        assert_reported(parent);
+        assert_eq!(attached(&out), 1);
+
+        // The same refusal with nothing else to serve leaves no rule.
+        let out = build_rules(json!([{
+            "matches": [
+                { "path": { "type": "PathPrefix", "value": "/q" },
+                  "queryParams": [{ "name": "a", "value": "b" }] }
+            ],
+            "backendRefs": [{ "name": "web", "port": 80 }]
+        }]));
+        let parent = &out.routes[0].parents[0];
+        assert!(!parent.accepted);
+        assert_eq!(parent.accepted_reason, "UnsupportedValue");
+        assert_eq!(attached(&out), 0);
+    }
+
+    /// Whether a rule is dropped follows what its matches ask for, not
+    /// whether its backend resolves: a refused match counts while the Service
+    /// is missing, so creating the Service leaves `Accepted`, the dropped
+    /// rules and `attachedRoutes` as they were.
+    #[test]
+    fn refused_matches_count_whether_or_not_the_backend_resolves() {
+        let query_only = json!({
+            "matches": [{ "path": { "type": "PathPrefix", "value": "/q" },
+                          "queryParams": [{ "name": "a", "value": "b" }] }],
+            "backendRefs": [{ "name": "web", "port": 80 }]
+        });
+        let partly = json!({
+            "matches": [
+                { "path": { "type": "PathPrefix", "value": "/kept" } },
+                { "path": { "type": "PathPrefix", "value": "/q" },
+                  "queryParams": [{ "name": "a", "value": "b" }] }
+            ],
+            "backendRefs": [{ "name": "web", "port": 80 }]
+        });
+        for rules in [
+            json!([query_only.clone()]),
+            json!([query_only, rule("/other", json!([]))]),
+            json!([partly]),
+        ] {
+            let route: HttpRoute = from_json(json!({
+                "metadata": { "name": "route", "namespace": "demo" },
+                "spec": {
+                    "parentRefs": [{ "name": "gw" }],
+                    "hostnames": ["app.example.com"],
+                    "rules": rules
+                }
+            }));
+            let with_service = build(&BuildConfig::default(), &inputs_with(route.clone()));
+            let without_service = build(
+                &BuildConfig::default(),
+                &Inputs {
+                    services: Vec::new(),
+                    endpointslices: Vec::new(),
+                    ..inputs_with(route)
+                },
+            );
+            let missing = &without_service.routes[0].parents[0];
+            assert!(
+                missing.problems.contains(&Problem::ServiceNotFound {
+                    service: "web".into()
+                }),
+                "{rules}: {:?}",
+                missing.problems
+            );
+            assert!(!missing.resolved_refs, "{rules}");
+            let present = &with_service.routes[0].parents[0];
+            assert!(present.resolved_refs, "{rules}: {:?}", present.problems);
+            assert_eq!(missing.accepted, present.accepted, "{rules}");
+            assert_eq!(missing.accepted_reason, present.accepted_reason, "{rules}");
+            assert_eq!(missing.dropped_rules, present.dropped_rules, "{rules}");
+            assert!(!present.dropped_rules.is_empty(), "{rules}");
+            assert_eq!(
+                attached(&without_service),
+                attached(&with_service),
+                "{rules}"
+            );
+        }
+    }
+
+    /// An unresolved backend reference is a `ResolvedRefs` matter: the
+    /// Gateway API keeps that rule (answering `500`) and the route accepted,
+    /// which its conformance tests check (`HTTPRouteInvalidCrossNamespaceBackendRef`,
+    /// `HTTPRoutePartiallyInvalidViaInvalidReferenceGrant`). It is no dropped
+    /// rule.
+    #[test]
+    fn an_unresolved_backend_is_not_a_dropped_rule() {
+        let not_granted = json!({
+            "matches": [{ "path": { "type": "PathPrefix", "value": "/v2" } }],
+            "backendRefs": [{ "name": "web", "namespace": "other", "port": 80 }]
+        });
+        for rules in [
+            json!([not_granted.clone(), rule("/", json!([]))]),
+            json!([not_granted]),
+        ] {
+            let out = build_rules(rules.clone());
+            let parent = &out.routes[0].parents[0];
+            assert!(parent.accepted, "{rules}");
+            assert!(!parent.resolved_refs, "{rules}");
+            assert_eq!(parent.resolved_refs_reason, "RefNotPermitted");
+            assert!(parent.dropped_rules.is_empty(), "{rules}");
+            assert_eq!(attached(&out), 1, "{rules}");
+        }
+    }
+
+    /// Rule validity does not depend on the parent: every parent that binds
+    /// lists the same dropped rules, and one that does not bind lists none.
+    #[test]
+    fn every_accepted_parent_lists_the_dropped_rules() {
+        let gw: Gateway = from_json(json!({
+            "metadata": { "name": "gw", "namespace": "demo" },
+            "spec": { "gatewayClassName": "sozu", "listeners": [
+                { "name": "a", "protocol": "HTTP", "port": 80 },
+                { "name": "b", "protocol": "HTTP", "port": 80 }
+            ]}
+        }));
+        let route: HttpRoute = from_json(json!({
+            "metadata": { "name": "route", "namespace": "demo" },
+            "spec": {
+                "parentRefs": [
+                    { "name": "gw", "sectionName": "a" },
+                    { "name": "gw", "sectionName": "b" },
+                    { "name": "gw", "sectionName": "missing" }
+                ],
+                "hostnames": ["app.example.com"],
+                "rules": [rule("/plain", json!([])), rule("/cors", cors())]
+            }
+        }));
+        let out = build(
+            &BuildConfig::default(),
+            &Inputs {
+                gateways: arcs(vec![gw]),
+                ..inputs_with(route)
+            },
+        );
+        let parents = &out.routes[0].parents;
+        assert_eq!(parents.len(), 3);
+        for parent in &parents[..2] {
+            assert!(parent.accepted, "{parent:?}");
+            assert_eq!(parent.dropped_rules.len(), 1, "{parent:?}");
+        }
+        assert!(!parents[2].accepted);
+        assert_eq!(parents[2].accepted_reason, "NoMatchingParent");
+        assert!(parents[2].dropped_rules.is_empty());
+        for listener in &out.gateways[0].listeners {
+            assert_eq!(listener.attached_routes, 1, "{}", listener.name);
+        }
+    }
+
+    /// A rule to `web` matching `matches`.
+    fn matching(matches: serde_json::Value) -> serde_json::Value {
+        json!({ "matches": matches, "backendRefs": [{ "name": "web", "port": 80 }] })
+    }
+
+    /// A cluster-less redirect rule on the prefix `/unknown`.
+    fn redirect(redirect: serde_json::Value) -> serde_json::Value {
+        json!({
+            "matches": [{ "path": { "type": "PathPrefix", "value": "/unknown" } }],
+            "filters": [{ "type": "RequestRedirect", "requestRedirect": redirect }]
+        })
+    }
+
+    fn prefix(path: &str) -> serde_json::Value {
+        json!({ "path": { "type": "PathPrefix", "value": path } })
+    }
+
+    /// The parent of a route whose only reason for `Accepted: False` is a
+    /// value this build does not know: the valid rule is still programmed,
+    /// as before, but the route is rejected, not counted in
+    /// `attachedRoutes`, and the reason names the value.
+    fn assert_rejected_for(out: &sozu_gw_builder::BuildOutput, needle: &str, case: &str) {
+        let parent = &out.routes[0].parents[0];
+        assert!(!parent.accepted, "{case}");
+        assert_eq!(parent.accepted_reason, "UnsupportedValue", "{case}");
+        assert!(
+            parent
+                .dropped_rules
+                .iter()
+                .any(|d| d.unknown_value
+                    && d.problems.iter().any(|p| p.to_string().contains(needle))),
+            "{case}: {:?}",
+            parent.dropped_rules
+        );
+        assert_reported(parent);
+        assert_eq!(attached(out), 0, "{case}: a rejected route is not attached");
+    }
+
+    /// Every enum field the Gateway API declares open says what a value the
+    /// implementation does not know must do: set `Accepted: False` with
+    /// `UnsupportedValue` on the route. That holds beside a valid rule too,
+    /// so such a value rejects the route instead of making it
+    /// `PartiallyInvalid`; the value's own rule or match is never guessed at
+    /// (an unknown path type is not served as a prefix), and the rest is
+    /// programmed as before. `PartiallyInvalid` stays for the other drops.
+    #[test]
+    fn a_value_this_build_does_not_know_rejects_the_route_beside_a_valid_rule() {
+        let filter_cases = [
+            (
+                "filter type",
+                rule("/unknown", json!([{ "type": "FutureFilter" }])),
+                "a filter type this controller build does not know",
+            ),
+            (
+                "redirect scheme",
+                redirect(json!({ "scheme": "ftp", "hostname": "b.example.com" })),
+                "RequestRedirect scheme this controller build does not know",
+            ),
+            (
+                "redirect statusCode",
+                redirect(json!({ "scheme": "https", "statusCode": 305 })),
+                "RequestRedirect statusCode 305",
+            ),
+            (
+                "redirect path type",
+                redirect(json!({ "path": { "type": "ReplaceSuffix", "replaceFullPath": "/x" } })),
+                "RequestRedirect path.type this controller build does not know",
+            ),
+            (
+                "redirect path type beside a refused status",
+                redirect(json!({ "statusCode": 303,
+                    "path": { "type": "ReplaceSuffix", "replaceFullPath": "/x" } })),
+                "RequestRedirect path.type this controller build does not know",
+            ),
+            (
+                "rewrite path type",
+                rule(
+                    "/unknown",
+                    json!([{ "type": "URLRewrite", "urlRewrite": {
+                        "path": { "type": "ReplaceSuffix", "replaceFullPath": "/x" } } }]),
+                ),
+                "URLRewrite path.type this controller build does not know",
+            ),
+            (
+                "rewrite path type beside a redirect",
+                rule(
+                    "/unknown",
+                    json!([
+                        { "type": "RequestRedirect", "requestRedirect": { "scheme": "https" } },
+                        { "type": "URLRewrite", "urlRewrite": {
+                            "path": { "type": "ReplaceSuffix", "replaceFullPath": "/x" } } }
+                    ]),
+                ),
+                "URLRewrite path.type this controller build does not know",
+            ),
+            (
+                "a match's method beside a refused filter",
+                json!({
+                    "matches": [{ "path": { "type": "PathPrefix", "value": "/unknown" },
+                                  "method": "QUERY" }],
+                    "filters": cors(),
+                    "backendRefs": [{ "name": "web", "port": 80 }]
+                }),
+                "match method holds a value this controller build does not know",
+            ),
+        ];
+        for (case, unknown, needle) in filter_cases {
+            let out = build_rules(json!([rule("/plain", json!([])), unknown]));
+            assert_eq!(
+                served(&out),
+                [ir::PathMatch::Prefix("/plain".into())],
+                "{case}"
+            );
+            assert_rejected_for(&out, needle, case);
+            let [dropped] = out.routes[0].parents[0].dropped_rules.as_slice() else {
+                panic!("{case}: {:?}", out.routes[0].parents[0].dropped_rules);
+            };
+            assert_eq!(
+                (dropped.index, dropped.matches.as_ref()),
+                (1, None),
+                "{case}"
+            );
+        }
+
+        // In a match: the match is dropped, the rule's other match kept.
+        let match_cases = [
+            (
+                "path type",
+                json!({ "path": { "type": "Template", "value": "/unknown" } }),
+                "match path.type holds a value this controller build does not know",
+            ),
+            (
+                "method",
+                json!({ "path": { "type": "PathPrefix", "value": "/unknown" }, "method": "QUERY" }),
+                "match method holds a value this controller build does not know",
+            ),
+            (
+                "header type",
+                json!({ "path": { "type": "PathPrefix", "value": "/unknown" },
+                        "headers": [{ "name": "x-a", "type": "Contains", "value": "a" }] }),
+                "the match type is not supported",
+            ),
+            (
+                "header type beside a refused header",
+                json!({ "path": { "type": "PathPrefix", "value": "/unknown" },
+                        "headers": [{ "name": "Host", "value": "x" },
+                                    { "name": "x-a", "type": "Contains", "value": "a" }] }),
+                "\"x-a\"",
+            ),
+            (
+                "query type",
+                json!({ "path": { "type": "PathPrefix", "value": "/unknown" },
+                        "queryParams": [{ "name": "a", "type": "Contains", "value": "b" }] }),
+                "match queryParams[].type holds a value this controller build does not know",
+            ),
+        ];
+        for (case, unknown, needle) in match_cases {
+            let out = build_rules(json!([
+                rule("/plain", json!([])),
+                matching(json!([prefix("/kept"), unknown]))
+            ]));
+            assert_eq!(
+                served(&out),
+                [
+                    ir::PathMatch::Prefix("/plain".into()),
+                    ir::PathMatch::Prefix("/kept".into())
+                ],
+                "{case}: the unknown match is never served, widened or not"
+            );
+            assert_rejected_for(&out, needle, case);
+            let [dropped] = out.routes[0].parents[0].dropped_rules.as_slice() else {
+                panic!("{case}: {:?}", out.routes[0].parents[0].dropped_rules);
+            };
+            assert_eq!(
+                (dropped.index, dropped.matches.as_deref()),
+                (1, Some(&[1][..])),
+                "{case}"
+            );
+        }
+    }
+
+    /// Beside a value this build does not know, the other drops are still
+    /// listed, but the route is rejected rather than `PartiallyInvalid`;
+    /// without it, the same drops leave the route accepted.
+    #[test]
+    fn other_drops_beside_an_unknown_value_are_listed_but_reject_nothing_alone() {
+        let unknown = matching(json!([{
+            "path": { "type": "PathPrefix", "value": "/unknown" }, "method": "QUERY"
+        }]));
+        let out = build_rules(json!([
+            rule("/plain", json!([])),
+            rule("/cors", cors()),
+            unknown
+        ]));
+        let parent = &out.routes[0].parents[0];
+        assert!(!parent.accepted);
+        assert_eq!(parent.accepted_reason, "UnsupportedValue");
+        assert_eq!(
+            parent
+                .dropped_rules
+                .iter()
+                .map(|d| (d.index, d.unknown_value))
+                .collect::<Vec<_>>(),
+            [(1, false), (2, true)]
+        );
+
+        let out = build_rules(json!([rule("/plain", json!([])), rule("/cors", cors())]));
+        let parent = &out.routes[0].parents[0];
+        assert!(parent.accepted);
+        assert!(!parent.dropped_rules[0].unknown_value);
+    }
 }

@@ -367,13 +367,144 @@ fn an_unknown_header_match_type_reads_unsupported_value() {
         )]),
     )]);
     assert_eq!(shown(&out), sorted(&["app.example.com P/ok -> demo.v1.80"]));
-    let parent = parent(&out, "r");
-    assert!(!parent.accepted);
-    assert_eq!(parent.accepted_reason, "UnsupportedValue");
+    // `/ok` is still served, but the Gateway API asks for the whole route to
+    // read `Accepted: False` / `UnsupportedValue` on a match type the
+    // implementation does not know, valid siblings or not: the match is
+    // dropped and the route rejected, never `PartiallyInvalid`.
+    let rejected = parent(&out, "r");
+    assert!(!rejected.accepted);
+    assert_eq!(rejected.accepted_reason, "UnsupportedValue");
     assert!(matches!(
-        &parent.problems[..],
+        &rejected.problems[..],
         [Problem::HeaderMatchRefused { .. }]
     ));
+    let [dropped] = rejected.dropped_rules.as_slice() else {
+        panic!("{:?}", rejected.dropped_rules);
+    };
+    assert_eq!(
+        (dropped.index, dropped.matches.as_deref()),
+        (0, Some(&[1][..]))
+    );
+    assert!(dropped.unknown_value);
+    assert_eq!(dropped.problems, rejected.problems);
+
+    // A known refusal in the same place leaves the route accepted, the
+    // match listed in `PartiallyInvalid`.
+    let out = build_routes(vec![route(
+        "r",
+        "2026-01-01T00:00:00Z",
+        json!([rule(
+            "v1",
+            json!([
+                { "path": { "type": "PathPrefix", "value": "/ok" } },
+                { "headers": [{ "name": "Host", "value": "a" }] }
+            ])
+        )]),
+    )]);
+    let accepted = parent(&out, "r");
+    assert!(accepted.accepted);
+    assert_eq!(accepted.dropped_rules[0].matches.as_deref(), Some(&[1][..]));
+    assert!(!accepted.dropped_rules[0].unknown_value);
+
+    // With nothing else to serve, no rule is left: `Accepted: False`.
+    let out = build_routes(vec![route(
+        "r",
+        "2026-01-01T00:00:00Z",
+        json!([rule(
+            "v1",
+            json!([{ "headers": [{ "name": "x-a", "type": "Contains", "value": "a" }] }])
+        )]),
+    )]);
+    assert!(shown(&out).is_empty());
+    let rejected = parent(&out, "r");
+    assert!(!rejected.accepted);
+    assert_eq!(rejected.accepted_reason, "UnsupportedValue");
+    assert_eq!(rejected.dropped_rules[0].matches, None, "the whole rule");
+}
+
+/// Of several entries naming one header in different cases only the first
+/// counts, and the API says the later ones MUST be ignored: a type this build
+/// does not know on such a later entry is ignored with it, so it neither
+/// drops the match nor rejects the route. On the first entry it still does.
+#[test]
+fn an_unknown_header_match_type_on_an_ignored_entry_rejects_nothing() {
+    let headers = |first: &str, later: &str| {
+        build_routes(vec![route(
+            "r",
+            "2026-01-01T00:00:00Z",
+            json!([rule(
+                "v1",
+                json!([{ "headers": [
+                    { "name": "Version", "type": first, "value": "two" },
+                    { "name": "version", "type": later, "value": "two" }
+                ] }])
+            )]),
+        )])
+    };
+    let out = headers("Exact", "FutureMatch");
+    assert_eq!(
+        shown(&out),
+        sorted(&["app.example.com P/ [version=two] -> demo.v1.80"])
+    );
+    let served = parent(&out, "r");
+    assert!(served.accepted, "{:?}", served.problems);
+    assert_eq!(served.accepted_reason, "Accepted");
+    assert!(served.problems.is_empty(), "{:?}", served.problems);
+    assert!(
+        served.dropped_rules.is_empty(),
+        "{:?}",
+        served.dropped_rules
+    );
+    assert_translates(&out);
+
+    let out = headers("FutureMatch", "Exact");
+    assert!(shown(&out).is_empty());
+    let rejected = parent(&out, "r");
+    assert!(!rejected.accepted);
+    assert_eq!(rejected.accepted_reason, "UnsupportedValue");
+    assert!(rejected.dropped_rules[0].unknown_value);
+}
+
+/// Query param names are matched exactly, so only an entry repeating the very
+/// same name is ignored (the CRD's list map refuses one, but nothing here
+/// relies on that): its unknown type rejects nothing, while one on a name
+/// that differs only in case is an entry of its own and rejects the route.
+/// Either way the match itself stays refused, as every query match is.
+#[test]
+fn an_unknown_query_match_type_on_an_ignored_entry_rejects_nothing() {
+    let query = |later: &str| {
+        build_routes(vec![route(
+            "r",
+            "2026-01-01T00:00:00Z",
+            json!([rule(
+                "v1",
+                json!([
+                    { "path": { "type": "PathPrefix", "value": "/ok" } },
+                    { "queryParams": [
+                        { "name": "a", "type": "Exact", "value": "b" },
+                        { "name": later, "type": "FutureMatch", "value": "b" }
+                    ] }
+                ])
+            )]),
+        )])
+    };
+    let out = query("a");
+    assert_eq!(shown(&out), sorted(&["app.example.com P/ok -> demo.v1.80"]));
+    let accepted = parent(&out, "r");
+    assert!(accepted.accepted, "{:?}", accepted.problems);
+    assert_eq!(accepted.problems, vec![Problem::QueryMatchUnsupported]);
+    let [dropped] = accepted.dropped_rules.as_slice() else {
+        panic!("{:?}", accepted.dropped_rules);
+    };
+    assert_eq!(dropped.matches.as_deref(), Some(&[1][..]));
+    assert!(!dropped.unknown_value);
+
+    let out = query("A");
+    assert_eq!(shown(&out), sorted(&["app.example.com P/ok -> demo.v1.80"]));
+    let rejected = parent(&out, "r");
+    assert!(!rejected.accepted);
+    assert_eq!(rejected.accepted_reason, "UnsupportedValue");
+    assert!(rejected.dropped_rules[0].unknown_value);
 }
 
 #[test]

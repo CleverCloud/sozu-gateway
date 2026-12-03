@@ -71,9 +71,10 @@ use sozu_gw_gateway_api::gateway::{
 use sozu_gw_gateway_api::httproute::{
     HttpRouteRules, HttpRouteRulesFilters, HttpRouteRulesFiltersRequestRedirectPathType,
     HttpRouteRulesFiltersRequestRedirectScheme, HttpRouteRulesFiltersType,
-    HttpRouteRulesFiltersUrlRewritePathType, HttpRouteRulesMatchesHeaders,
+    HttpRouteRulesFiltersUrlRewritePathType, HttpRouteRulesMatches, HttpRouteRulesMatchesHeaders,
     HttpRouteRulesMatchesHeadersType, HttpRouteRulesMatchesMethod, HttpRouteRulesMatchesPath,
-    HttpRouteRulesMatchesPathType, HttpRouteRulesRetry,
+    HttpRouteRulesMatchesPathType, HttpRouteRulesMatchesQueryParams,
+    HttpRouteRulesMatchesQueryParamsType, HttpRouteRulesRetry,
 };
 use sozu_gw_gateway_api::{Gateway, TcpRoute, UdpRoute};
 use sozu_gw_ir as ir;
@@ -195,6 +196,61 @@ pub struct RouteParentResult {
     /// `BackendNotFound`, `InvalidKind`, `RefNotPermitted`).
     pub resolved_refs_reason: &'static str,
     pub problems: Vec<Problem>,
+    /// The rules, or matches of a rule, not programmed because of what they
+    /// ask for, in rule order: what `PartiallyInvalid` reports while another
+    /// rule keeps the parent `Accepted`. Backend references never put a rule
+    /// here: the Gateway API keeps a rule whose reference cannot be resolved
+    /// (it answers `500`), and a weighted split or a `weight: 0`, which Sōzu
+    /// cannot serve, stays reported in `ResolvedRefs` alone, as before. Always
+    /// empty for a TCPRoute or a UDPRoute, whose rules carry nothing but
+    /// backend references.
+    pub dropped_rules: Vec<DroppedRule>,
+}
+
+/// One HTTPRoute rule, or some of its matches, that the builder did not
+/// program because of what the rule asks for: a filter it cannot honour, a
+/// `retry` it cannot honour (`backoff`, `attempts: 0`), a match Sōzu cannot
+/// serve (a refused header match, a query match, a regular expression Sōzu
+/// cannot compile), or a value this build does not know.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DroppedRule {
+    /// The rule's index in `spec.rules`.
+    pub index: usize,
+    /// The rule's `name`, when it has one.
+    pub name: Option<String>,
+    /// `None` when the whole rule is dropped, its matches all refused
+    /// included; otherwise the indexes in `matches` of the ones dropped, the
+    /// rule's other matches kept (later, route-wide stages can still skip
+    /// them: a hostname Sōzu cannot parse, a lost route key).
+    pub matches: Option<Vec<usize>>,
+    /// Why, in the order found. They are among the parent's `problems` too,
+    /// which carry them to the Warning Events.
+    pub problems: Vec<Problem>,
+    /// One of the reasons is a value of a Gateway API enum this build's
+    /// generated types do not know (the cluster's CRDs are newer): a filter
+    /// `type`, a match's path `type`, `method`, header or query `type`, a
+    /// redirect's `scheme`, `statusCode` or path `type`, a rewrite's path
+    /// `type`. The Gateway API spells that case out on each of those fields:
+    /// the route reads `Accepted: False` / `UnsupportedValue`, its other rules
+    /// valid or not, so such a drop rejects the parent instead of making it
+    /// `PartiallyInvalid` ([`DroppedRule::rejects_route`]).
+    pub unknown_value: bool,
+}
+
+impl DroppedRule {
+    /// Whether this drop rejects the whole route (`Accepted: False` /
+    /// `UnsupportedValue`, no `PartiallyInvalid`), its other rules valid or
+    /// not, rather than leaving it accepted with this rule listed. The two
+    /// cases the Gateway API spells out on the route: a value this build does
+    /// not know ([`DroppedRule::unknown_value`]), and a `retry.backoff`, which
+    /// an implementation that retries with no backoff MUST answer with that
+    /// status whenever the field is set ([`RetryGap::Backoff`]).
+    pub fn rejects_route(&self) -> bool {
+        self.unknown_value
+            || self.problems.iter().any(|problem| {
+                matches!(problem, Problem::RetryUnsupported { gap } if gap.rejects_route())
+            })
+    }
 }
 
 /// Which Gateway API route kind a [`RouteResult`] describes.
@@ -915,6 +971,7 @@ pub(crate) fn build_gateway(
 
             let mut resolved_refs = true;
             let mut resolved_refs_reason = "ResolvedRefs";
+            let mut dropped_rules = Vec::new();
             // No addressable listener -> NoMatchingParent; addressable but none
             // admits this namespace -> NotAllowedByListeners; admitted but no
             // shared hostname -> NoMatchingListenerHostname; shared hostnames,
@@ -942,8 +999,8 @@ pub(crate) fn build_gateway(
                     section_name: pref.section_name.clone(),
                     port: pref.port,
                 };
-                let mut accepted_override: Option<&'static str> = None;
-                for rule in route.spec.rules.iter().flatten() {
+                let rules = route.spec.rules.as_deref().unwrap_or_default();
+                for (rule_index, rule) in rules.iter().enumerate() {
                     attach_rule(
                         inputs,
                         index,
@@ -953,21 +1010,38 @@ pub(crate) fn build_gateway(
                         frontends,
                         &rns,
                         &matching,
+                        rule_index,
                         rule,
                         &source,
                         &cfg.sozu_request_headers,
                         &mut problems,
                         &mut resolved_refs,
                         &mut resolved_refs_reason,
-                        &mut accepted_override,
+                        &mut dropped_rules,
                     );
                 }
-                // A rule carrying a filter we cannot honour is skipped, and the
-                // parent stops reading Accepted so the gap is visible in
-                // `kubectl get httproute` and not only in the problem list.
-                match accepted_override {
-                    Some(reason) => (false, reason),
-                    None => (true, "Accepted"),
+                // The Gateway API accepts a route as soon as one of its rules
+                // is implemented, and reports the rules it drops in
+                // `PartiallyInvalid` (written from `dropped_rules`); only a
+                // route left with no rule at all reads `Accepted: False`.
+                // Rejecting the whole parent for one dropped rule told users
+                // the rest was not served while it was, and took the route
+                // out of its listeners' `attachedRoutes`. The exception is a
+                // value this build does not know, and a `retry.backoff`: the
+                // fields that can carry them ask for `Accepted: False` /
+                // `UnsupportedValue` on the route, whatever its other rules
+                // are, so the route reads rejected (`PartiallyInvalid` is
+                // never written beside that) while its other rules stay
+                // programmed, as before (`DroppedRule::rejects_route`).
+                let wholly_dropped = dropped_rules
+                    .iter()
+                    .filter(|dropped| dropped.matches.is_none())
+                    .count();
+                let rejected = dropped_rules.iter().any(DroppedRule::rejects_route);
+                if rejected || (!rules.is_empty() && wholly_dropped == rules.len()) {
+                    (false, "UnsupportedValue")
+                } else {
+                    (true, "Accepted")
                 }
             };
 
@@ -991,6 +1065,7 @@ pub(crate) fn build_gateway(
                 resolved_refs,
                 resolved_refs_reason,
                 problems,
+                dropped_rules,
             });
         }
 
@@ -1377,34 +1452,28 @@ fn attach_rule(
     frontends: &mut Vec<SourcedFrontend>,
     route_ns: &str,
     candidates: &[(&ListenerInfo, Vec<String>)],
+    rule_index: usize,
     rule: &sozu_gw_gateway_api::httproute::HttpRouteRules,
     source: &FrontendSource,
     sozu_headers: &SozuRequestHeaders,
     problems: &mut Vec<Problem>,
     resolved_refs: &mut bool,
     resolved_refs_reason: &mut &'static str,
-    accepted_override: &mut Option<&'static str>,
+    dropped: &mut Vec<DroppedRule>,
 ) {
     // backendRefs: exactly one Service backend (Sōzu cannot weight-split).
     // Parse the route filters into IR filters (Phase 3). Unsupported filters /
     // sub-fields are reported and skipped, never silently mis-applied.
+    let filter_problems = problems.len();
     let ParsedFilters {
         filters,
         unprogrammable,
+        unknown_value,
     } = parse_filters(
         rule.filters.as_deref().unwrap_or(&[]),
         keeps_query_on_rewrite(rule),
         problems,
     );
-    // A filter we cannot honour takes the whole rule out: the alternative is
-    // serving a response the author never asked for. The gap must show in the
-    // status too, not only in the problem list, so the route never reads
-    // healthy while nothing (or worse, something wrong) is programmed.
-    if unprogrammable {
-        *accepted_override = Some("UnsupportedValue");
-        return;
-    }
-
     // `rule.retry` (v1.7.0). What Sōzu cannot do either takes the rule out,
     // where serving it would contradict the field, or is reported and dropped
     // like a timeout below (`retry_gaps`). A skipped rule reports only what
@@ -1421,33 +1490,127 @@ fn attach_rule(
         .as_ref()
         .map(|retry| retry_gaps(retry, forwards))
         .unwrap_or_default();
-    let skip = gaps.iter().any(|gap| gap.skips_rule());
-    for gap in gaps.into_iter().filter(|gap| !skip || gap.skips_rule()) {
-        let problem = Problem::RetryUnsupported { gap };
-        if !problems.contains(&problem) {
-            problems.push(problem);
-        }
-    }
-    if skip {
-        *accepted_override = Some("UnsupportedValue");
+
+    // A filter we cannot honour takes the whole rule out: the alternative is
+    // serving a response the author never asked for. The gap must show in the
+    // status too, not only in the problem list, so the route never reads
+    // fully valid while this rule is not programmed: `PartiallyInvalid` names
+    // it, or `Accepted` turns `False` when no other rule is left. What
+    // rejects the route whatever the rule's other refusals, a `backoff`
+    // beside the filter included, is reported too.
+    if unprogrammable {
+        let reasons = problems[filter_problems..].to_vec();
+        let rejecting = gaps.into_iter().filter(|gap| gap.rejects_route());
+        drop_whole_rule(
+            rule_index,
+            rule,
+            reasons
+                .into_iter()
+                .chain(rejecting.map(|gap| Problem::RetryUnsupported { gap }))
+                .collect(),
+            unknown_value,
+            problems,
+            dropped,
+        );
         return;
     }
 
-    // `rule.timeouts` has no Sōzu equivalent. RequestMirror precedent: the
-    // unsupported piece is reported and dropped — the rule still routes,
-    // just without the timeout, and the gap is visible instead of silent.
-    if rule
-        .timeouts
-        .as_ref()
-        .is_some_and(|t| t.request.is_some() || t.backend_request.is_some())
-    {
-        problems.push(Problem::TimeoutsUnsupported);
+    let skip = gaps.iter().any(|gap| gap.skips_rule());
+    let reported: Vec<Problem> = gaps
+        .into_iter()
+        .filter(|gap| !skip || gap.skips_rule())
+        .map(|gap| Problem::RetryUnsupported { gap })
+        .collect();
+    if skip {
+        drop_whole_rule(rule_index, rule, reported, false, problems, dropped);
+        return;
+    }
+    // Reduce the rule's matches to (path, method, header matches) triples. No
+    // `matches` means "match everything" → prefix "/". Query matches are
+    // skipped. Done before the backend is resolved, whose failures return
+    // early: what a rule's matches ask for decides whether it is dropped,
+    // so a refused match must count whether or not its Service exists yet,
+    // or creating that Service would flip the route's `Accepted` and its
+    // listeners' `attachedRoutes` without the route changing.
+    let mut route_matches: Vec<(ir::PathMatch, Option<String>, Vec<ir::HeaderMatch>)> = Vec::new();
+    match rule.matches.as_ref() {
+        None => route_matches.push((ir::PathMatch::Prefix("/".to_string()), None, vec![])),
+        Some(ms) if ms.is_empty() => {
+            route_matches.push((ir::PathMatch::Prefix("/".to_string()), None, vec![]))
+        }
+        Some(ms) => {
+            // A match dimension we cannot serve — a query match, a header
+            // match or a regex Sōzu would refuse, or a value this build does
+            // not know — skips *this match* and is reported, rather than
+            // taking the whole route out or widening the match. Emitting the
+            // frontend would fail the whole reconcile (translation is
+            // all-or-nothing); dropping the match keeps the route's other
+            // matches and rules programmable. The `Problem` surfaces as a
+            // Warning Event on the route, and the match is listed in
+            // `PartiallyInvalid` (an unknown value rejects the route
+            // instead); a rule left with no match at all is a dropped rule.
+            let mut refused_matches = Vec::new();
+            let mut refusals = Vec::new();
+            let mut unknown_value = false;
+            for (match_index, m) in ms.iter().enumerate() {
+                let problem = match reduce_match(m, sozu_headers) {
+                    Ok(reduced) => {
+                        route_matches.push(reduced);
+                        continue;
+                    }
+                    Err(MatchRefusal::Unsupported(problem)) => problem,
+                    Err(MatchRefusal::UnknownValue(problem)) => {
+                        unknown_value = true;
+                        problem
+                    }
+                };
+                if !problems.contains(&problem) {
+                    problems.push(problem.clone());
+                }
+                refused_matches.push(match_index);
+                refusals.push(problem);
+            }
+            if !refused_matches.is_empty() {
+                dropped.push(DroppedRule {
+                    index: rule_index,
+                    name: rule.name.clone(),
+                    matches: (!route_matches.is_empty()).then_some(refused_matches),
+                    problems: refusals,
+                    unknown_value,
+                });
+            }
+        }
+    }
+
+    // What the rule is served without is told only for a rule that is still
+    // served: one whose every match was refused is a dropped rule, listed in
+    // `PartiallyInvalid`, which "routes without it" would contradict.
+    if !route_matches.is_empty() {
+        for problem in reported {
+            if !problems.contains(&problem) {
+                problems.push(problem);
+            }
+        }
+
+        // `rule.timeouts` has no Sōzu equivalent. RequestMirror precedent: the
+        // unsupported piece is reported and dropped — the rule still routes,
+        // just without the timeout, and the gap is visible instead of silent.
+        if rule
+            .timeouts
+            .as_ref()
+            .is_some_and(|t| t.request.is_some() || t.backend_request.is_some())
+        {
+            problems.push(Problem::TimeoutsUnsupported);
+        }
     }
 
     // Resolve the backend. A redirect-only rule has no backendRefs (the Gateway
     // API even forbids combining RequestRedirect with backendRefs), so it yields
     // a frontend with no cluster; otherwise exactly one Service backendRef is
-    // required (Sōzu cannot weight-split across clusters).
+    // required (Sōzu cannot weight-split across clusters). Every refusal
+    // below, a weighted split and a single `weight: 0` included, is reported
+    // in `ResolvedRefs` only, never as a dropped rule: the Gateway API keeps
+    // a rule with invalid backends (answering `500`) and the route accepted.
     let refs: Vec<_> = rule.backend_refs.iter().flatten().collect();
     let cluster_id: Option<String> = if refs.is_empty() {
         if filters.redirect.is_some() {
@@ -1569,61 +1732,6 @@ fn attach_rule(
         }
     };
 
-    // Reduce the rule's matches to (path, method, header matches) triples. No
-    // `matches` means "match everything" → prefix "/". Query matches are
-    // skipped.
-    let mut route_matches: Vec<(ir::PathMatch, Option<String>, Vec<ir::HeaderMatch>)> = Vec::new();
-    match rule.matches.as_ref() {
-        None => route_matches.push((ir::PathMatch::Prefix("/".to_string()), None, vec![])),
-        Some(ms) if ms.is_empty() => {
-            route_matches.push((ir::PathMatch::Prefix("/".to_string()), None, vec![]))
-        }
-        Some(ms) => {
-            for m in ms {
-                if m.query_params.as_ref().is_some_and(|q| !q.is_empty()) {
-                    if !problems.contains(&Problem::QueryMatchUnsupported) {
-                        problems.push(Problem::QueryMatchUnsupported);
-                    }
-                    continue;
-                }
-                // A match dimension we cannot serve — a query match above, a
-                // header match or a regex Sōzu would refuse below — skips
-                // *this match* and is reported, rather than taking the whole
-                // route out or widening the match. Emitting the frontend would
-                // fail the whole reconcile (translation is all-or-nothing);
-                // dropping the match keeps the route's other matches and rules
-                // programmable, and the `Problem` surfaces as a Warning Event
-                // on the route. (This is not yet a spec-correct
-                // `PartiallyInvalid=True`; the same gap applies to
-                // unhonourable filters, and closing it means adding that
-                // condition across the status writer — tracked separately.)
-                let headers =
-                    match header_matches(m.headers.as_deref().unwrap_or(&[]), sozu_headers) {
-                        Ok(headers) => headers,
-                        Err(refusal) => {
-                            // An unknown match type is the one case the API
-                            // spells out: the route reads `UnsupportedValue`.
-                            if refusal.unsupported_type {
-                                *accepted_override = Some("UnsupportedValue");
-                            }
-                            if !problems.contains(&refusal.problem) {
-                                problems.push(refusal.problem);
-                            }
-                            continue;
-                        }
-                    };
-                let path = match path_match(m.path.as_ref()) {
-                    Ok(path) => path,
-                    Err(problem) => {
-                        problems.push(problem);
-                        continue;
-                    }
-                };
-                route_matches.push((path, m.method.as_ref().and_then(method_string), headers));
-            }
-        }
-    }
-
     for (path, method, header_matches) in &route_matches {
         for (l, hosts) in candidates {
             // A bound-but-unprogrammed listener (e.g. a cert-less HTTPS listener)
@@ -1671,6 +1779,140 @@ fn attach_rule(
     }
 }
 
+/// Record `rule` as dropped whole, for `reasons` (each also among
+/// `problems`, once, for the Warning Events). A value this build does not
+/// know in one of the rule's matches still rejects the route, whatever else
+/// took the rule out, so it is looked for, and reported, here too.
+fn drop_whole_rule(
+    rule_index: usize,
+    rule: &HttpRouteRules,
+    mut reasons: Vec<Problem>,
+    mut unknown_value: bool,
+    problems: &mut Vec<Problem>,
+    dropped: &mut Vec<DroppedRule>,
+) {
+    for problem in rule
+        .matches
+        .iter()
+        .flatten()
+        .filter_map(unknown_match_value)
+    {
+        unknown_value = true;
+        if !reasons.contains(&problem) {
+            reasons.push(problem);
+        }
+    }
+    for problem in &reasons {
+        if !problems.contains(problem) {
+            problems.push(problem.clone());
+        }
+    }
+    dropped.push(DroppedRule {
+        index: rule_index,
+        name: rule.name.clone(),
+        matches: None,
+        problems: reasons,
+        unknown_value,
+    });
+}
+
+/// Why an HTTPRoute match is not programmed.
+enum MatchRefusal {
+    /// It asks for what Sōzu cannot serve (or the builder will not).
+    Unsupported(Problem),
+    /// It carries a value this build does not know ([`unknown_match_value`]),
+    /// which also rejects the route ([`DroppedRule::unknown_value`]).
+    UnknownValue(Problem),
+}
+
+/// An HTTPRoute match as the (path, method, header matches) one frontend per
+/// listener and hostname is built from, or why it is not programmed. A value
+/// this build does not know is looked for first, so the reason given for the
+/// route's rejection names it whatever else the match asks for.
+fn reduce_match(
+    m: &HttpRouteRulesMatches,
+    sozu_headers: &SozuRequestHeaders,
+) -> Result<(ir::PathMatch, Option<String>, Vec<ir::HeaderMatch>), MatchRefusal> {
+    if let Some(problem) = unknown_match_value(m) {
+        return Err(MatchRefusal::UnknownValue(problem));
+    }
+    if m.query_params.as_ref().is_some_and(|q| !q.is_empty()) {
+        return Err(MatchRefusal::Unsupported(Problem::QueryMatchUnsupported));
+    }
+    let headers = header_matches(m.headers.as_deref().unwrap_or(&[]), sozu_headers)
+        .map_err(MatchRefusal::Unsupported)?;
+    let path = path_match(m.path.as_ref()).map_err(MatchRefusal::Unsupported)?;
+    Ok((path, m.method.as_ref().and_then(method_string), headers))
+}
+
+/// The first value of `m` this build's generated types do not know, as the
+/// problem that reports it: a path match `type` (it would otherwise be read
+/// as `PathPrefix`, widening the match), a `method` (sent as the word
+/// `Unknown`), a header match `type` or a query match `type`. The Gateway API
+/// asks for `Accepted: False` / `UnsupportedValue` on the route for each, and
+/// the match is never guessed at. A header or query entry the API says to
+/// ignore ([`effective_headers`], [`effective_query_params`]) is not looked
+/// at: its type is ignored with it.
+fn unknown_match_value(m: &HttpRouteRulesMatches) -> Option<Problem> {
+    if matches!(
+        m.path.as_ref().and_then(|p| p.r#type.as_ref()),
+        Some(HttpRouteRulesMatchesPathType::Unknown)
+    ) {
+        return Some(Problem::UnknownMatchValue { field: "path.type" });
+    }
+    if matches!(m.method, Some(HttpRouteRulesMatchesMethod::Unknown)) {
+        return Some(Problem::UnknownMatchValue { field: "method" });
+    }
+    if let Some(header) = effective_headers(m.headers.as_deref().unwrap_or(&[]))
+        .find(|h| matches!(h.r#type, Some(HttpRouteRulesMatchesHeadersType::Unknown)))
+    {
+        return Some(unknown_header_match_type(&header.name));
+    }
+    if effective_query_params(m.query_params.as_deref().unwrap_or(&[])).any(|q| {
+        matches!(
+            q.r#type,
+            Some(HttpRouteRulesMatchesQueryParamsType::Unknown)
+        )
+    }) {
+        return Some(Problem::UnknownMatchValue {
+            field: "queryParams[].type",
+        });
+    }
+    None
+}
+
+/// The header entries of a match that count. Names are case-insensitive, and
+/// of several entries naming one header the API says only the first MUST be
+/// considered and the later ones MUST be ignored, whatever they ask for.
+fn effective_headers(
+    headers: &[HttpRouteRulesMatchesHeaders],
+) -> impl Iterator<Item = &HttpRouteRulesMatchesHeaders> {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    headers
+        .iter()
+        .filter(move |header| seen.insert(header.name.to_ascii_lowercase()))
+}
+
+/// The query param entries of a match that count: the API matches a name
+/// exactly, and only the first of several entries naming it MUST be
+/// considered, the later ones ignored.
+fn effective_query_params(
+    params: &[HttpRouteRulesMatchesQueryParams],
+) -> impl Iterator<Item = &HttpRouteRulesMatchesQueryParams> {
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    params
+        .iter()
+        .filter(move |param| seen.insert(param.name.as_str()))
+}
+
+/// The refusal of a header match whose `type` this build does not know.
+fn unknown_header_match_type(header: &str) -> Problem {
+    Problem::HeaderMatchRefused {
+        header: header.to_string(),
+        reason: "the match type is not supported (Exact and RegularExpression are)".to_string(),
+    }
+}
+
 /// Map an HTTPRoute path match to an IR path match. `Err` is a regex Sōzu
 /// would refuse; the caller skips the rule.
 fn path_match(path: Option<&HttpRouteRulesMatchesPath>) -> Result<ir::PathMatch, Problem> {
@@ -1690,15 +1932,20 @@ fn unadmitted_path_match(path: Option<&HttpRouteRulesMatchesPath>) -> ir::PathMa
     match path.r#type {
         Some(HttpRouteRulesMatchesPathType::Exact) => ir::PathMatch::Exact(value),
         Some(HttpRouteRulesMatchesPathType::RegularExpression) => ir::PathMatch::Regex(value),
-        // PathPrefix (the default) or unset.
-        _ => ir::PathMatch::Prefix(crate::canonical_prefix(&value)),
+        // PathPrefix (the default) or unset. An unknown type never gets this
+        // far as a programmed match: `unknown_match_value` refuses it first.
+        Some(
+            HttpRouteRulesMatchesPathType::PathPrefix | HttpRouteRulesMatchesPathType::Unknown,
+        )
+        | None => ir::PathMatch::Prefix(crate::canonical_prefix(&value)),
     }
 }
 
 /// Whether Sōzu keeps the request's query on a path the rule rewrites:
 /// whether every match of `rule` that can be programmed (a query match never
-/// is) compiles to a path-only rule. Sōzu appends the original query to a
-/// rewritten path only on a `REGEX_PATH` rule (2.3.4, measured on 2.3.6,
+/// is, nor one with a value this build does not know) compiles to a
+/// path-only rule. Sōzu appends the original query to a rewritten path only
+/// on a `REGEX_PATH` rule (2.3.4, measured on 2.3.6,
 /// `docs/probes/regex-path_sozu-2.3.6_2026-11-23.txt`), and the root `/` is
 /// its own `Prefix "/"`, on which a literal `rewrite_path` drops the query
 /// (PROTOCOL.md §13). A rule with no match matches the root.
@@ -1708,6 +1955,7 @@ fn keeps_query_on_rewrite(rule: &HttpRouteRules) -> bool {
         Some(matches) => matches
             .iter()
             .filter(|m| m.query_params.as_ref().is_none_or(|q| q.is_empty()))
+            .filter(|m| unknown_match_value(m).is_none())
             .all(|m| crate::path_only(&unadmitted_path_match(m.path.as_ref()), true)),
     }
 }
@@ -1720,11 +1968,13 @@ fn keeps_query_on_rewrite(rule: &HttpRouteRules) -> bool {
 /// does not set (`max_connection_attempts`, not wired per cluster). So:
 /// - `backoff` cannot be honoured, and the Gateway API spells out the answer
 ///   for an implementation that retries with no backoff: `Accepted: False` /
-///   `UnsupportedValue` whenever the field is set;
+///   `UnsupportedValue` on the route whenever the field is set, its other
+///   rules valid or not ([`RetryGap::rejects_route`]); the rule is skipped;
 /// - `attempts: 0` MUST disable retries, and Sōzu would still retry: serving
 ///   the rule would do the very thing its author ruled out (including
-///   re-sending an idempotent request the backend may have processed), so it
-///   is refused like `backoff`;
+///   re-sending an idempotent request the backend may have processed), so the
+///   rule is skipped like one with a filter that cannot be honoured, a
+///   dropped rule (`PartiallyInvalid` while another rule is served);
 /// - `codes` asks for retries Sōzu never makes, and `attempts` of one or more
 ///   for a budget it does not read: the rule is served as it would be without
 ///   them, which is no worse than no `retry` at all, and the gap is reported.
@@ -1760,23 +2010,16 @@ fn retry_gaps(retry: &HttpRouteRulesRetry, forwards: bool) -> Vec<RetryGap> {
     gaps
 }
 
-/// Why an HTTPRoute match's header conditions cannot be programmed.
-struct HeaderMatchRefusal {
-    problem: Problem,
-    /// The match type is one this build does not know, which the Gateway API
-    /// wants reported as `Accepted=False` with `UnsupportedValue`.
-    unsupported_type: bool,
-}
-
 /// Map an HTTPRoute match's `headers` onto Sōzu header predicates
-/// ([`ir::HeaderMatch`], canonical order), or refuse the whole match.
+/// ([`ir::HeaderMatch`], canonical order), or refuse the whole match with the
+/// [`Problem::HeaderMatchRefused`] that says why.
 ///
 /// `Exact` (the default) maps to Sōzu's `exact` and `RegularExpression` to its
 /// `regex`; measured on 2.3.2, one predicate then means what one Gateway API
 /// header match means (case-insensitive name, byte-equal or whole-value regex,
 /// first occurrence, a missing header never matches). Entries naming one
-/// header in different cases count once, the first: the API says later ones
-/// MUST be ignored.
+/// header in different cases count once, the first ([`effective_headers`]):
+/// the API says later ones MUST be ignored.
 ///
 /// Refused, so the match is skipped and reported rather than programmed:
 /// - what Sōzu itself refuses, with Sōzu's own check
@@ -1791,25 +2034,20 @@ struct HeaderMatchRefusal {
 ///   Sōzu's value, not the client's;
 /// - an exact value that is empty, or starts or ends with a space or a tab:
 ///   Sōzu trims a request value's surrounding whitespace, so it could never
-///   match, and the match would silently serve nothing.
+///   match, and the match would silently serve nothing;
+/// - a match type this build does not know, which [`unknown_match_value`]
+///   refuses first, since it also rejects the route.
 fn header_matches(
     headers: &[HttpRouteRulesMatchesHeaders],
     sozu_headers: &SozuRequestHeaders,
-) -> Result<Vec<ir::HeaderMatch>, HeaderMatchRefusal> {
-    let refuse = |header: &str, reason: String| HeaderMatchRefusal {
-        problem: Problem::HeaderMatchRefused {
-            header: header.to_string(),
-            reason,
-        },
-        unsupported_type: false,
+) -> Result<Vec<ir::HeaderMatch>, Problem> {
+    let refuse = |header: &str, reason: String| Problem::HeaderMatchRefused {
+        header: header.to_string(),
+        reason,
     };
-    let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut out = Vec::new();
-    for header in headers {
+    for header in effective_headers(headers) {
         let name = header.name.to_ascii_lowercase();
-        if !seen.insert(name.clone()) {
-            continue;
-        }
         let value = header.value.clone();
         let (kind, sozu_kind) = match header.r#type {
             None | Some(HttpRouteRulesMatchesHeadersType::Exact) => {
@@ -1818,15 +2056,10 @@ fn header_matches(
             Some(HttpRouteRulesMatchesHeadersType::RegularExpression) => {
                 (ir::HeaderMatchKind::Regex(value), HeaderMatchKind::Regex)
             }
+            // Refused before, by `unknown_match_value`, which rejects the
+            // route for it; refused here too should that ever change.
             Some(HttpRouteRulesMatchesHeadersType::Unknown) => {
-                return Err(HeaderMatchRefusal {
-                    unsupported_type: true,
-                    ..refuse(
-                        &header.name,
-                        "the match type is not supported (Exact and RegularExpression are)"
-                            .to_string(),
-                    )
-                });
+                return Err(unknown_header_match_type(&header.name));
             }
         };
         let predicate = HeaderPredicate {
@@ -1882,8 +2115,11 @@ struct ParsedFilters {
     /// A filter that determines the *response* could not be honoured. Dropping
     /// just that sub-field and programming the rest would answer requests with
     /// something the route author never asked for, so the whole rule is skipped
-    /// (`Accepted=False`, `UnsupportedValue`) instead.
+    /// (a [`DroppedRule`], reported with `UnsupportedValue`) instead.
     unprogrammable: bool,
+    /// One of the filters carries a value this build does not know
+    /// ([`unknown_filter_value`]); `unprogrammable` is set too.
+    unknown_value: bool,
 }
 
 /// `filters` as a frontend on one listener carries them. A redirect naming
@@ -2255,6 +2491,7 @@ fn parse_filters(
 ) -> ParsedFilters {
     let mut ff = ir::FrontendFilters::default();
     let mut unprogrammable = false;
+    let mut unknown_value = false;
     // A RequestRedirect beside a URLRewrite, and a second URLRewrite, are both
     // refused by the v1.6.1 CRD (CEL rules on `rules[].filters`), so they reach
     // here only past an older or hand-edited CRD. They are refused whatever
@@ -2265,6 +2502,14 @@ fn parse_filters(
         .any(|f| matches!(f.r#type, HttpRouteRulesFiltersType::RequestRedirect));
     let mut rewrite_seen = false;
     for filter in filters {
+        // Before anything else the filter asks for, so the reason given for
+        // the route's rejection names the value whatever else is refused.
+        if let Some(kind) = unknown_filter_value(filter) {
+            problems.push(Problem::FilterUnsupported { kind });
+            unprogrammable = true;
+            unknown_value = true;
+            continue;
+        }
         match &filter.r#type {
             HttpRouteRulesFiltersType::RequestHeaderModifier => {
                 if let Some(m) = &filter.request_header_modifier {
@@ -2340,16 +2585,10 @@ fn parse_filters(
                         Some(HttpRouteRulesFiltersRequestRedirectScheme::Https) => {
                             Some(ir::Scheme::Https)
                         }
-                        // The spec asks for `Accepted=False`/`UnsupportedValue`
-                        // on a scheme the implementation does not know. Never
-                        // fold it into an unset scheme: that is the request's
-                        // own, a redirect the author did not ask for, whatever
-                        // other target sits beside it.
+                        // Refused before, by `unknown_filter_value`: never
+                        // folded into an unset scheme, which is the request's
+                        // own, a redirect the author did not ask for.
                         Some(HttpRouteRulesFiltersRequestRedirectScheme::Unknown) => {
-                            problems.push(Problem::FilterUnsupported {
-                                kind: "RequestRedirect scheme this controller build does not know"
-                                    .to_string(),
-                            });
                             unprogrammable = true;
                             continue;
                         }
@@ -2425,8 +2664,13 @@ fn parse_filters(
                                 }
                                 Some(value.to_string())
                             }
-                            _ => {
+                            HttpRouteRulesFiltersRequestRedirectPathType::ReplacePrefixMatch => {
                                 refuse("RequestRedirect path.type ReplacePrefixMatch", problems);
+                                unprogrammable = true;
+                                continue;
+                            }
+                            // Refused before, by `unknown_filter_value`.
+                            HttpRouteRulesFiltersRequestRedirectPathType::Unknown => {
                                 unprogrammable = true;
                                 continue;
                             }
@@ -2615,13 +2859,8 @@ fn parse_filters(
                             });
                             continue;
                         }
-                        // The CRD asks for `Accepted=False`/`UnsupportedValue`
-                        // on a type it does not know.
+                        // Refused before, by `unknown_filter_value`.
                         HttpRouteRulesFiltersUrlRewritePathType::Unknown => {
-                            problems.push(Problem::FilterUnsupported {
-                                kind: "URLRewrite path.type this controller build does not know"
-                                    .to_string(),
-                            });
                             unprogrammable = true;
                             continue;
                         }
@@ -2662,16 +2901,8 @@ fn parse_filters(
                     kind: format!("{:?}", filter.r#type),
                 });
             }
-            // A filter type this build's generated types do not name: the
-            // cluster's CRDs are newer than the controller. The rule is
-            // skipped rather than served without the filter, because a
-            // filter is there to change what the response is.
+            // Refused before, by `unknown_filter_value`.
             HttpRouteRulesFiltersType::Unknown => {
-                problems.push(Problem::FilterUnsupported {
-                    kind: "a filter type this controller build does not know (its Gateway API \
-                           CRDs are newer than the types it was generated against)"
-                        .to_string(),
-                });
                 unprogrammable = true;
             }
         }
@@ -2731,6 +2962,59 @@ fn parse_filters(
     ParsedFilters {
         filters: ff,
         unprogrammable,
+        unknown_value,
+    }
+}
+
+/// What a filter carries that this build's generated types do not know, as
+/// the `FilterUnsupported` kind that reports it: its `type`, or in the
+/// sub-field its type selects a redirect's `scheme`, `statusCode` (an
+/// integer the CRD holds to an enum) or path `type`, or a rewrite's path
+/// `type`. The Gateway API asks for `Accepted: False` / `UnsupportedValue` on
+/// the route for each; the rule is skipped rather than served without the
+/// filter, because a filter is there to change what the response is.
+fn unknown_filter_value(filter: &HttpRouteRulesFilters) -> Option<String> {
+    match filter.r#type {
+        HttpRouteRulesFiltersType::Unknown => Some(
+            "a filter type this controller build does not know (its Gateway API CRDs are newer \
+             than the types it was generated against)"
+                .to_string(),
+        ),
+        HttpRouteRulesFiltersType::RequestRedirect => {
+            let redirect = filter.request_redirect.as_ref()?;
+            if matches!(
+                redirect.scheme,
+                Some(HttpRouteRulesFiltersRequestRedirectScheme::Unknown)
+            ) {
+                return Some("RequestRedirect scheme this controller build does not know".into());
+            }
+            if let Some(code) = redirect
+                .status_code
+                .filter(|code| !matches!(code, 301 | 302 | 303 | 307 | 308))
+            {
+                return Some(format!(
+                    "RequestRedirect statusCode {code}, which this controller build does not know"
+                ));
+            }
+            redirect
+                .path
+                .as_ref()
+                .filter(|p| {
+                    matches!(
+                        p.r#type,
+                        HttpRouteRulesFiltersRequestRedirectPathType::Unknown
+                    )
+                })
+                .map(|_| "RequestRedirect path.type this controller build does not know".into())
+        }
+        HttpRouteRulesFiltersType::UrlRewrite => filter
+            .url_rewrite
+            .as_ref()?
+            .path
+            .as_ref()
+            .filter(|p| matches!(p.r#type, HttpRouteRulesFiltersUrlRewritePathType::Unknown))
+            .map(|_| "URLRewrite path.type this controller build does not know".into()),
+        _ => None,
     }
 }
 
@@ -3365,6 +3649,7 @@ fn attach_l4_routes(
                 resolved_refs,
                 resolved_refs_reason,
                 problems,
+                dropped_rules: Vec::new(),
             });
         }
         for listener in route_listeners {

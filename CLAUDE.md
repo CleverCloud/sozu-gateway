@@ -286,8 +286,9 @@ programmed (see Conventions), because skipping it would hand its requests to ano
 **HTTPRoute `retry` (v1.7.0) is read, never honoured.** Sōzu retries on every route the same
 way — at once, a failed backend connection only (and an idempotent request on a closed idle
 connection), within its own `max_connection_attempts`, which the controller does not set — and
-never on a response status. So `backoff` (the API's own MUST: `Accepted=False`/`UnsupportedValue`)
-and `attempts: 0` (MUST disable retries) skip the rule; `codes` and `attempts` ≥ 1 are reported
+never on a response status. So `backoff` (the API's own MUST: `Accepted=False`/`UnsupportedValue`
+on the route, whatever its other rules: `RetryGap::rejects_route`) and `attempts: 0` (MUST disable
+retries; a dropped rule, below) skip the rule; `codes` and `attempts` ≥ 1 are reported
 (`RetryUnsupported`, also kept in the `Accepted: True` message, as `L4RouteConflict` is: the Event
 is published once and expires) and the rule served as without them — refusing those would drop
 traffic for a resilience knob the CRD writes on every `retry` (`attempts` defaults to 1). An unset
@@ -347,8 +348,9 @@ carries the predicates. See [PROTOCOL.md §14](PROTOCOL.md).
 per-frontend `ir::FrontendFilters`, which the translator maps onto Sōzu's frontend fields. A
 non-empty header value appends; an empty value deletes. Gateway `set` therefore emits a deletion
 followed by an append on the same frontend,
-while `add` appends and `remove` deletes. Empty Gateway `set`/`add` values are refused with
-`Accepted=False`, `UnsupportedValue`, because they would otherwise become deletions, and so are
+while `add` appends and `remove` deletes. Empty Gateway `set`/`add` values are refused (the rule
+dropped, `UnsupportedValue`, see the status paragraph below), because they would otherwise become
+deletions, and so are
 values holding a control character other than a tab, which Sōzu writes raw into the header (a
 CR/LF writes header lines of its own, measured for a request edit in
 [docs/probes/](docs/probes/) `rewrite-redirect_sozu-2.3.6_*`; `gateway::push_header_value`).
@@ -412,9 +414,37 @@ The CRDs are **optional**, in two tiers: GatewayClass/Gateway/HTTPRoute/Referenc
 layer-4 routing, everything else unaffected). `crd_served` reads **only a 404** as absent, so the
 RBAC grant must cover every probed kind: the v1.6.1 standard channel ships tcproutes/udproutes, and
 an ungranted probe answers **403**, which is fatal by design. Status
-(`Accepted`/`Programmed`/`ResolvedRefs`) is written by [`controller/src/status.rs`](crates/controller/src/status.rs),
+(`Accepted`/`Programmed`/`ResolvedRefs`, and `PartiallyInvalid` on route parents) is written by [`controller/src/status.rs`](crates/controller/src/status.rs),
 which is **loop-safe** — it reuses `lastTransitionTime` for unchanged conditions and skips no-op
 patches, so the controller's own status writes never re-trigger it. Status writes are best-effort.
+Every condition message of ours is held to `MAX_MESSAGE_BYTES` (8 KiB) in `build_conditions` (another
+controller's is carried through as read), a problem list sharing it so each problem shown keeps its head: the CRDs refuse a message over 32768
+characters, and the whole status patch with it, and a tenant sets the length of some diagnostics.
+**A route is accepted as soon as one of its rules is implemented** (the Gateway API's rule): an
+HTTPRoute rule, or match, refused for what it asks for (a filter that cannot be honoured, a
+`retry` with `attempts: 0`, a query or refused header match, a regex Sōzu cannot compile) is a
+builder `DroppedRule`, written as `PartiallyInvalid: True` / `UnsupportedValue` (message starting
+"Dropped Rule", bounded per rule shown) beside `Accepted: True`, and the route counts toward
+`attachedRoutes`; only a route whose every rule is dropped reads `Accepted: False` /
+`UnsupportedValue`. Matches are checked before the backend resolves, so a drop never depends on a
+Service existing. **A value the generated types read as an open enum's `Unknown` variant (or a
+redirect `statusCode` outside the CRD enum) rejects the whole route** (`DroppedRule::unknown_value`,
+`Accepted: False` / `UnsupportedValue`, no `PartiallyInvalid`), valid siblings or not, because
+every such field in v1.7.0 says so (`httproute_types.go`, e.g. the header match type, filter type,
+path modifier type); a header or query entry the API says to ignore (a later one naming the same
+header, in any case) is not looked at; its rule or match is never guessed at (an unknown path type
+used to be served as a prefix), the other rules stay programmed as before, and it is looked for
+before any other refusal of its filter or match, so the reason names it. A `retry.backoff` rejects
+the whole route the same way, its field saying so too (`DroppedRule::rejects_route`, which
+`build_gateway` reads; it is looked for on a rule a filter already drops). A backend reference is **never** a
+dropped rule: an invalid one the API keeps (it answers `500`) with the route accepted, which
+conformance checks, so it stays a `ResolvedRefs` matter even though Sōzu, with no native `500`
+(#78), programs nothing for it; a weighted split or a `weight: 0` is no invalid reference (the
+API wants `ResolvedRefs: True` and the split or the `500`), and its `ResolvedRefs: False` /
+`BackendNotFound` is this controller's own deviation, kept as it was. Cross-object outcomes are
+not dropped rules either: a lost route key keeps its `RouteCollision` (`Accepted: False`, yet still counted in
+`attachedRoutes`, which is settled before collisions: a known deviation), and a header match
+`lift_header_matches` skips on a hostname is an Event only.
 The route writer is **generic over the route kind** (kopium emits one status triple per kind with no
 trait in common, so `RouteParents` is declared controller-side and implemented per kind) and keys a
 `status.parents[]` entry on the **whole** parentRef, `sectionName` and `port` included: one route may
