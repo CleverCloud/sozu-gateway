@@ -91,7 +91,7 @@ Legend: ✅ supported · 🟡 planned · ❌ not supported.
 | Operations | Structured logs (`tracing`) | ✅ | |
 | Operations | Prometheus `/metrics` (controller + proxy-wide Sōzu series) | ✅ | pulled over the command socket on each scrape; `metrics.enabled` |
 | Operations | Per-Service / per-backend Sōzu metrics | ✅ | opt-in only, `metrics.perCluster`: on Sōzu 2.2.1 and still on 2.3.2 and 2.3.6 ([measured](probes/metrics-no-clusters_sozu-2.3.6_2026-11-23.txt)) a scrape can wedge the workers of a large gateway, see [Upgrading](UPGRADING.md#metrics-exports-proxy-wide-sōzu-series-only) |
-| Operations | Gateway API status write-back (loop-safe) | ✅ | Accepted/Programmed/ResolvedRefs |
+| Operations | Gateway API status write-back (loop-safe) | ✅ | Accepted/Programmed/ResolvedRefs. The condition types the Gateway API defines are the controller's; any other, written by another controller on a GatewayClass, a Gateway, a listener or this controller's own route parent entry, is written back exactly as it was read, in its place; each write is conditional on the version it was merged against |
 | Operations | Ingress `status` write-back (loadBalancer) | ✅ | publishes the gateway LB address; enable with `rbac.allowStatusWrites` |
 | Operations | Dedicated `/healthz` readiness gate | ✅ | `/readyz` goes green only after the first reconcile, and drops again if Sōzu restarts with no routes until the re-apply succeeds, so a Pod is in the Service only while it can actually serve |
 
