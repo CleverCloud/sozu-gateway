@@ -26,10 +26,11 @@
 //! `ReplaceFullPath` target — a redirect's `Location` or a rewritten path.
 //!
 //! Not yet: query matches, weighted multi-backend split (incl. a single
-//! weight-0 drain), rule timeouts, per-backendRef filters, TLS Passthrough,
-//! RequestMirror, and `ReplacePrefixMatch` (redirect and URLRewrite). Header
-//! matches are programmed, but Sōzu ranks them above path and method, so the
-//! builder lifts the routes that outrank them (`lift_header_matches`).
+//! weight-0 drain), rule timeouts and retries (`retry_gaps`), per-backendRef
+//! filters, TLS Passthrough, RequestMirror, and `ReplacePrefixMatch`
+//! (redirect and URLRewrite). Header matches are programmed, but Sōzu ranks
+//! them above path and method, so the builder lifts the routes that outrank
+//! them (`lift_header_matches`).
 //! Query match and weighted split are Sōzu limits (weights are honoured, since
 //! 2.3.2 by every policy, but a backend is selected per connection, not per
 //! request, and there is no native 500). `ReplacePrefixMatch` needs the
@@ -61,7 +62,7 @@ use sozu_gw_gateway_api::httproute::{
     HttpRouteRulesFiltersRequestRedirectScheme, HttpRouteRulesFiltersType,
     HttpRouteRulesFiltersUrlRewritePathType, HttpRouteRulesMatchesHeaders,
     HttpRouteRulesMatchesHeadersType, HttpRouteRulesMatchesMethod, HttpRouteRulesMatchesPath,
-    HttpRouteRulesMatchesPathType,
+    HttpRouteRulesMatchesPathType, HttpRouteRulesRetry,
 };
 use sozu_gw_gateway_api::{TcpRoute, UdpRoute};
 use sozu_gw_ir as ir;
@@ -70,7 +71,7 @@ use crate::selector::NamespaceSelector;
 use crate::{
     add_service_route, admit_path, extract_cert, meta_nn, BuildConfig, CertificateSource,
     ClaimedCert, ExposedProtocol, FrontendSource, HttpBackendProtocol, Index, Inputs, PortRef,
-    Problem, SourcedFrontend, SozuRequestHeaders,
+    Problem, RetryGap, SourcedFrontend, SozuRequestHeaders,
 };
 
 const GW_GROUP: &str = "gateway.networking.k8s.io";
@@ -1058,6 +1059,34 @@ fn attach_rule(
         return;
     }
 
+    // `rule.retry` (v1.7.0). What Sōzu cannot do either takes the rule out,
+    // where serving it would contradict the field, or is reported and dropped
+    // like a timeout below (`retry_gaps`). A skipped rule reports only what
+    // skipped it: "the rule routes without it" would be false of the rest.
+    // A rule that forwards nothing (a redirect Sōzu answers before choosing
+    // a backend, or no backendRef at all) never retries.
+    let forwards = filters.redirect.is_none()
+        && rule
+            .backend_refs
+            .as_ref()
+            .is_some_and(|refs| !refs.is_empty());
+    let gaps = rule
+        .retry
+        .as_ref()
+        .map(|retry| retry_gaps(retry, forwards))
+        .unwrap_or_default();
+    let skip = gaps.iter().any(|gap| gap.skips_rule());
+    for gap in gaps.into_iter().filter(|gap| !skip || gap.skips_rule()) {
+        let problem = Problem::RetryUnsupported { gap };
+        if !problems.contains(&problem) {
+            problems.push(problem);
+        }
+    }
+    if skip {
+        *accepted_override = Some("UnsupportedValue");
+        return;
+    }
+
     // `rule.timeouts` has no Sōzu equivalent. RequestMirror precedent: the
     // unsupported piece is reported and dropped — the rule still routes,
     // just without the timeout, and the gap is visible instead of silent.
@@ -1336,6 +1365,54 @@ fn keeps_query_on_rewrite(rule: &HttpRouteRules) -> bool {
             .filter(|m| m.query_params.as_ref().is_none_or(|q| q.is_empty()))
             .all(|m| crate::path_only(&unadmitted_path_match(m.path.as_ref()), true)),
     }
+}
+
+/// What of an HTTPRoute rule's `retry` Sōzu cannot honour, per field
+/// ([`RetryGap`]; nothing for a field that is unset).
+///
+/// Sōzu retries on every route, the same way whatever the route says: at
+/// once, a failed backend connection only, within a budget the controller
+/// does not set (`max_connection_attempts`, not wired per cluster). So:
+/// - `backoff` cannot be honoured, and the Gateway API spells out the answer
+///   for an implementation that retries with no backoff: `Accepted: False` /
+///   `UnsupportedValue` whenever the field is set;
+/// - `attempts: 0` MUST disable retries, and Sōzu would still retry: serving
+///   the rule would do the very thing its author ruled out (including
+///   re-sending an idempotent request the backend may have processed), so it
+///   is refused like `backoff`;
+/// - `codes` asks for retries Sōzu never makes, and `attempts` of one or more
+///   for a budget it does not read: the rule is served as it would be without
+///   them, which is no worse than no `retry` at all, and the gap is reported.
+///   Refusing these would drop a route's traffic for a resilience setting:
+///   the CRD defaults `attempts` to 1, so every `retry` carries one.
+///
+/// An unset `attempts` reports nothing. The v1.7.0 CRD defaults it, so it is
+/// unset only under the experimental channel's v1.2 to v1.6 CRDs, which leave
+/// the number of retries to the implementation: Sōzu's own budget is that.
+///
+/// A rule that does not `forward` (a `RequestRedirect`, which Sōzu answers
+/// before it picks a cluster, or no backendRef) sends nothing to a backend,
+/// so it makes no retry whatever `attempts` and `codes` say: they are met as
+/// written, `attempts: 0` included, and only `backoff` is left, whose status
+/// the Gateway API requires whenever the field is set.
+fn retry_gaps(retry: &HttpRouteRulesRetry, forwards: bool) -> Vec<RetryGap> {
+    let mut gaps = Vec::new();
+    if retry.backoff.is_some() {
+        gaps.push(RetryGap::Backoff);
+    }
+    if !forwards {
+        return gaps;
+    }
+    if let Some(attempts) = retry.attempts.filter(|attempts| *attempts < 1) {
+        gaps.push(RetryGap::Disabled { attempts });
+    }
+    if retry.codes.as_ref().is_some_and(|codes| !codes.is_empty()) {
+        gaps.push(RetryGap::Codes);
+    }
+    if let Some(attempts) = retry.attempts.filter(|attempts| *attempts >= 1) {
+        gaps.push(RetryGap::Attempts { attempts });
+    }
+    gaps
 }
 
 /// Why an HTTPRoute match's header conditions cannot be programmed.

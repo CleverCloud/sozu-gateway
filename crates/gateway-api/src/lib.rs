@@ -1,6 +1,6 @@
 //! Gateway API CRD types (`gateway.networking.k8s.io`).
 //!
-//! Generated from the upstream **v1.6.1** standard-channel CRDs with `kopium`
+//! Generated from the upstream **v1.7.0** standard-channel CRDs with `kopium`
 //! (regeneration steps in [README.md](README.md)). Types only: `kube` is pulled
 //! for the `CustomResource` derive (which provides the `kube::Resource` impl the
 //! watchers need), not for any client or runtime I/O.

@@ -10,7 +10,9 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use k8s_openapi::ByteString;
 use serde_json::json;
 
-use sozu_gw_builder::{build, BuildConfig, ExposedPort, ExposedProtocol, Inputs, Problem};
+use sozu_gw_builder::{
+    build, BuildConfig, ExposedPort, ExposedProtocol, Inputs, Problem, RetryGap,
+};
 use sozu_gw_gateway_api::{Gateway, GatewayClass, HttpRoute, TcpRoute, UdpRoute};
 use sozu_gw_ir as ir;
 
@@ -306,6 +308,420 @@ fn route_timeouts_are_reported_unsupported() {
     assert!(out.routes[0].parents[0]
         .problems
         .contains(&Problem::TimeoutsUnsupported));
+}
+
+/// A route with one rule carrying `retry` on `/retry` and a plain sibling rule
+/// on `/plain`, both to `web:80`.
+fn route_with_retry(retry: serde_json::Value) -> HttpRoute {
+    from_json(json!({
+        "metadata": { "name": "route", "namespace": "demo" },
+        "spec": {
+            "parentRefs": [{ "name": "gw" }],
+            "hostnames": ["app.example.com"],
+            "rules": [
+                {
+                    "matches": [{ "path": { "type": "PathPrefix", "value": "/retry" } }],
+                    "retry": retry,
+                    "backendRefs": [{ "name": "web", "port": 80 }]
+                },
+                {
+                    "matches": [{ "path": { "type": "PathPrefix", "value": "/plain" } }],
+                    "backendRefs": [{ "name": "web", "port": 80 }]
+                }
+            ]
+        }
+    }))
+}
+
+/// The path values the build programmed, as the route spells them.
+fn programmed_paths(out: &sozu_gw_builder::BuildOutput) -> Vec<String> {
+    out.ir
+        .frontends
+        .iter()
+        .map(|f| match &f.path {
+            ir::PathMatch::Prefix(v) | ir::PathMatch::Exact(v) | ir::PathMatch::Regex(v) => {
+                v.clone()
+            }
+        })
+        .collect()
+}
+
+fn retry_gaps_of(out: &sozu_gw_builder::BuildOutput) -> Vec<RetryGap> {
+    out.routes[0].parents[0]
+        .problems
+        .iter()
+        .filter_map(|p| match p {
+            Problem::RetryUnsupported { gap } => Some(*gap),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn route_retry_backoff_is_refused() {
+    // Sōzu re-dials a failed connection at once. The Gateway API asks such an
+    // implementation for `Accepted: False` / `UnsupportedValue` whenever
+    // `backoff` is set; the rule is skipped as for a filter it cannot honour,
+    // and its sibling still routes.
+    let out = build(
+        &BuildConfig::default(),
+        &inputs_with(route_with_retry(
+            json!({ "attempts": 2, "backoff": "100ms", "codes": [503] }),
+        )),
+    );
+
+    let parent = &out.routes[0].parents[0];
+    assert!(!parent.accepted);
+    assert_eq!(parent.accepted_reason, "UnsupportedValue");
+    let paths = programmed_paths(&out);
+    assert_eq!(paths.len(), 1, "only the sibling rule: {paths:?}");
+    assert!(paths[0].contains("plain"), "{paths:?}");
+    // Only what skipped the rule: "routes without it" would be false.
+    assert_eq!(retry_gaps_of(&out), vec![RetryGap::Backoff]);
+    assert!(parent.problems[0]
+        .to_string()
+        .contains("the rule was skipped"));
+}
+
+#[test]
+fn route_retry_attempts_zero_is_refused() {
+    // `attempts: 0` MUST disable retries; Sōzu still fails a connection over
+    // and re-sends an idempotent request on a closed idle connection, so
+    // serving the rule would do what its author ruled out.
+    let out = build(
+        &BuildConfig::default(),
+        &inputs_with(route_with_retry(
+            json!({ "attempts": 0, "codes": [500, 502, 503, 504] }),
+        )),
+    );
+
+    let parent = &out.routes[0].parents[0];
+    assert!(!parent.accepted);
+    assert_eq!(parent.accepted_reason, "UnsupportedValue");
+    let paths = programmed_paths(&out);
+    assert_eq!(paths.len(), 1, "only the sibling rule: {paths:?}");
+    assert!(paths[0].contains("plain"), "{paths:?}");
+    assert_eq!(
+        retry_gaps_of(&out),
+        vec![RetryGap::Disabled { attempts: 0 }]
+    );
+}
+
+#[test]
+fn route_retry_codes_and_attempts_are_reported_and_served() {
+    // No response status is retried and the budget is Sōzu's own: the rule
+    // is served as it would be without `retry`, and both gaps are reported.
+    let out = build(
+        &BuildConfig::default(),
+        &inputs_with(route_with_retry(
+            json!({ "attempts": 3, "codes": [500, 503] }),
+        )),
+    );
+
+    let parent = &out.routes[0].parents[0];
+    assert!(parent.accepted, "{:?}", parent.problems);
+    assert_eq!(parent.accepted_reason, "Accepted");
+    assert!(parent.resolved_refs);
+    assert_eq!(programmed_paths(&out).len(), 2, "both rules route");
+    assert_eq!(
+        retry_gaps_of(&out),
+        vec![RetryGap::Codes, RetryGap::Attempts { attempts: 3 }]
+    );
+    for problem in &parent.problems {
+        assert_eq!(problem.reason(), "RetryUnsupported");
+        assert!(problem.to_string().contains("the rule routes without it"));
+    }
+}
+
+#[test]
+fn route_retry_backoff_and_attempts_zero_report_both_and_nothing_else() {
+    // Two reasons to skip the rule: both are said, and the served gaps
+    // (`codes`) are not, since the rule does not route at all.
+    let out = build(
+        &BuildConfig::default(),
+        &inputs_with(route_with_retry(
+            json!({ "attempts": 0, "backoff": "1s", "codes": [503] }),
+        )),
+    );
+
+    let parent = &out.routes[0].parents[0];
+    assert!(!parent.accepted);
+    assert_eq!(parent.accepted_reason, "UnsupportedValue");
+    assert_eq!(programmed_paths(&out).len(), 1, "only the sibling rule");
+    assert_eq!(
+        retry_gaps_of(&out),
+        vec![RetryGap::Backoff, RetryGap::Disabled { attempts: 0 }]
+    );
+}
+
+#[test]
+fn route_retry_attempts_alone_is_served_and_reported() {
+    // HTTPRouteRetryConnectionError's shape: Sōzu fails a refused connection
+    // over natively, so the rule must stay programmed and Accepted, but the
+    // value is not read and that is said.
+    let out = build(
+        &BuildConfig::default(),
+        &inputs_with(route_with_retry(json!({ "attempts": 100 }))),
+    );
+    let parent = &out.routes[0].parents[0];
+    assert!(parent.accepted, "{:?}", parent.problems);
+    assert_eq!(programmed_paths(&out).len(), 2);
+    assert_eq!(
+        retry_gaps_of(&out),
+        vec![RetryGap::Attempts { attempts: 100 }]
+    );
+}
+
+#[test]
+fn route_retry_asking_for_nothing_reports_nothing() {
+    // `attempts` is unset only under an experimental-channel CRD older than
+    // v1.7.0, where the number of retries is the implementation's (Sōzu's own
+    // budget), and an empty `codes` list asks for no status: nothing here is
+    // left undone, so nothing is reported.
+    for retry in [json!({}), json!({ "codes": [] })] {
+        let out = build(
+            &BuildConfig::default(),
+            &inputs_with(route_with_retry(retry.clone())),
+        );
+        let parent = &out.routes[0].parents[0];
+        assert!(parent.accepted, "{retry}: {:?}", parent.problems);
+        assert_eq!(programmed_paths(&out).len(), 2, "{retry}");
+        assert!(retry_gaps_of(&out).is_empty(), "{retry}");
+    }
+}
+
+/// A route with one redirect-only rule carrying `retry` on `/moved` and a
+/// plain sibling rule on `/plain` to `web:80`.
+fn redirect_route_with_retry(retry: serde_json::Value) -> HttpRoute {
+    from_json(json!({
+        "metadata": { "name": "route", "namespace": "demo" },
+        "spec": {
+            "parentRefs": [{ "name": "gw" }],
+            "hostnames": ["app.example.com"],
+            "rules": [
+                {
+                    "matches": [{ "path": { "type": "PathPrefix", "value": "/moved" } }],
+                    "filters": [{ "type": "RequestRedirect",
+                        "requestRedirect": { "hostname": "new.example.com", "statusCode": 301 } }],
+                    "retry": retry
+                },
+                {
+                    "matches": [{ "path": { "type": "PathPrefix", "value": "/plain" } }],
+                    "backendRefs": [{ "name": "web", "port": 80 }]
+                }
+            ]
+        }
+    }))
+}
+
+#[test]
+fn route_retry_on_a_redirect_rule_is_met_as_written() {
+    // Sōzu answers a redirect before it picks a cluster: the rule makes no
+    // retry at all, which is what `attempts: 0` asks, and `codes` or a budget
+    // have nothing to apply to. The redirect stays programmed, the route
+    // Accepted, and nothing is reported.
+    for retry in [
+        json!({ "attempts": 0 }),
+        json!({ "attempts": 0, "codes": [500, 502, 503, 504] }),
+        json!({ "attempts": 3, "codes": [503] }),
+    ] {
+        let out = build(
+            &BuildConfig::default(),
+            &inputs_with(redirect_route_with_retry(retry.clone())),
+        );
+        let parent = &out.routes[0].parents[0];
+        assert!(parent.accepted, "{retry}: {:?}", parent.problems);
+        assert_eq!(parent.accepted_reason, "Accepted", "{retry}");
+        assert!(parent.problems.is_empty(), "{retry}: {:?}", parent.problems);
+        let redirect = out
+            .ir
+            .frontends
+            .iter()
+            .find(|f| f.cluster_id.is_none())
+            .unwrap_or_else(|| panic!("{retry}: the redirect is programmed"));
+        assert!(redirect.filters.redirect.is_some(), "{retry}");
+        assert_eq!(out.ir.frontends.len(), 2, "{retry}");
+    }
+}
+
+#[test]
+fn route_retry_backoff_on_a_redirect_rule_is_still_refused() {
+    // The Gateway API wants `Accepted: False` / `UnsupportedValue` whenever
+    // `backoff` is set, from an implementation with no backoff, on any rule.
+    let out = build(
+        &BuildConfig::default(),
+        &inputs_with(redirect_route_with_retry(
+            json!({ "attempts": 0, "backoff": "1s", "codes": [503] }),
+        )),
+    );
+    let parent = &out.routes[0].parents[0];
+    assert!(!parent.accepted);
+    assert_eq!(parent.accepted_reason, "UnsupportedValue");
+    assert_eq!(retry_gaps_of(&out), vec![RetryGap::Backoff]);
+    let paths = programmed_paths(&out);
+    assert_eq!(paths.len(), 1, "only the sibling rule: {paths:?}");
+    assert!(paths[0].contains("plain"), "{paths:?}");
+}
+
+#[test]
+fn route_retry_attempts_zero_without_a_backend_is_not_a_retry_refusal() {
+    // A rule with no backendRef and nothing that answers is skipped for
+    // that already, as it was before `retry` was read; `attempts: 0` asks
+    // for nothing such a rule would do.
+    let route: HttpRoute = from_json(json!({
+        "metadata": { "name": "route", "namespace": "demo" },
+        "spec": {
+            "parentRefs": [{ "name": "gw" }],
+            "hostnames": ["app.example.com"],
+            "rules": [{ "retry": { "attempts": 0 } }]
+        }
+    }));
+    let out = build(&BuildConfig::default(), &inputs_with(route));
+    let parent = &out.routes[0].parents[0];
+    assert!(parent.accepted, "{:?}", parent.problems);
+    assert!(!parent.resolved_refs);
+    assert_eq!(parent.resolved_refs_reason, "BackendNotFound");
+    assert!(retry_gaps_of(&out).is_empty());
+    assert!(out.ir.frontends.is_empty());
+}
+
+#[test]
+fn a_route_collision_keeps_the_backoff_refusal() {
+    // The route's `/` rule loses its key to an older-by-name redirect route
+    // and its `/b` rule is refused for `backoff`: the parent keeps the
+    // reason the Gateway API names for `backoff`, and both problems are said.
+    let redirect: HttpRoute = from_json(json!({
+        "metadata": { "name": "redirect", "namespace": "demo" },
+        "spec": {
+            "parentRefs": [{ "name": "gw" }],
+            "hostnames": ["app.example.com"],
+            "rules": [{
+                "filters": [{ "type": "RequestRedirect",
+                    "requestRedirect": { "scheme": "https", "statusCode": 301 } }]
+            }]
+        }
+    }));
+    let route: HttpRoute = from_json(json!({
+        "metadata": { "name": "route", "namespace": "demo" },
+        "spec": {
+            "parentRefs": [{ "name": "gw" }],
+            "hostnames": ["app.example.com"],
+            "rules": [
+                {
+                    "matches": [{ "path": { "type": "PathPrefix", "value": "/" } }],
+                    "backendRefs": [{ "name": "web", "port": 80 }]
+                },
+                {
+                    "matches": [{ "path": { "type": "PathPrefix", "value": "/b" } }],
+                    "retry": { "attempts": 2, "backoff": "100ms" },
+                    "backendRefs": [{ "name": "web", "port": 80 }]
+                }
+            ]
+        }
+    }));
+    let inputs = Inputs {
+        gateway_classes: arcs(vec![gateway_class("sozu.io/gateway-controller")]),
+        gateways: arcs(vec![http_gateway()]),
+        http_routes: arcs(vec![route, redirect]),
+        services: arcs(vec![web_service()]),
+        endpointslices: arcs(vec![web_slice()]),
+        ..Default::default()
+    };
+    let out = build(&BuildConfig::default(), &inputs);
+
+    let loser = out.routes.iter().find(|r| r.name == "route").unwrap();
+    let p = &loser.parents[0];
+    assert!(!p.accepted);
+    assert_eq!(p.accepted_reason, "UnsupportedValue");
+    assert!(p.problems.contains(&Problem::RetryUnsupported {
+        gap: RetryGap::Backoff
+    }));
+    assert!(
+        p.problems
+            .iter()
+            .any(|problem| matches!(problem, Problem::RouteCollision { .. })),
+        "{:?}",
+        p.problems
+    );
+}
+
+#[test]
+fn route_retry_gaps_are_reported_once_per_parent() {
+    // Two rules with the same gap make one report, and each parent the
+    // route binds to carries it: the status and Events are per parent.
+    let gw: Gateway = from_json(json!({
+        "metadata": { "name": "gw", "namespace": "demo" },
+        "spec": { "gatewayClassName": "sozu", "listeners": [
+            { "name": "a", "protocol": "HTTP", "port": 80, "hostname": "a.example.com" },
+            { "name": "b", "protocol": "HTTP", "port": 80, "hostname": "b.example.com" }
+        ]}
+    }));
+    let rule = |path: &str| {
+        json!({
+            "matches": [{ "path": { "type": "PathPrefix", "value": path } }],
+            "retry": { "attempts": 2, "codes": [503] },
+            "backendRefs": [{ "name": "web", "port": 80 }]
+        })
+    };
+    let route: HttpRoute = from_json(json!({
+        "metadata": { "name": "route", "namespace": "demo" },
+        "spec": {
+            "parentRefs": [
+                { "name": "gw", "sectionName": "a" },
+                { "name": "gw", "sectionName": "b" }
+            ],
+            "rules": [rule("/one"), rule("/two")]
+        }
+    }));
+    let inputs = Inputs {
+        gateway_classes: arcs(vec![gateway_class("sozu.io/gateway-controller")]),
+        gateways: arcs(vec![gw]),
+        http_routes: arcs(vec![route]),
+        services: arcs(vec![web_service()]),
+        endpointslices: arcs(vec![web_slice()]),
+        ..Default::default()
+    };
+    let out = build(&BuildConfig::default(), &inputs);
+
+    assert_eq!(out.ir.frontends.len(), 4, "two rules on two hostnames");
+    let parents = &out.routes[0].parents;
+    assert_eq!(parents.len(), 2);
+    for parent in parents {
+        assert!(parent.accepted, "{:?}", parent.problems);
+        assert_eq!(
+            parent.problems,
+            vec![
+                Problem::RetryUnsupported {
+                    gap: RetryGap::Codes
+                },
+                Problem::RetryUnsupported {
+                    gap: RetryGap::Attempts { attempts: 2 }
+                },
+            ],
+            "{:?}",
+            parent.section_name
+        );
+    }
+}
+
+#[test]
+fn retry_reports_fit_an_event_note() {
+    // An Event note over 1 kB is refused, and Events are never retried.
+    for gap in [
+        RetryGap::Backoff,
+        RetryGap::Disabled { attempts: i64::MIN },
+        RetryGap::Codes,
+        RetryGap::Attempts { attempts: i64::MAX },
+    ] {
+        let note = Problem::RetryUnsupported { gap }.to_string();
+        assert!(note.len() < 1024, "{} bytes: {note}", note.len());
+    }
+}
+
+#[test]
+fn a_route_without_retry_reports_none() {
+    let out = build(&BuildConfig::default(), &inputs_with(route_to_web(false)));
+    assert!(retry_gaps_of(&out).is_empty());
 }
 
 #[test]

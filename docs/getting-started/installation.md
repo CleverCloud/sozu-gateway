@@ -63,8 +63,14 @@ Ingress works out of the box. To also use the Gateway API, install its CRDs (the
 auto-detects them and otherwise stays in Ingress-only mode):
 
 ```sh
-kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.1/standard-install.yaml
+kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml
 ```
+
+v1.7.0 is the release the controller's types are generated from; an older standard bundle keeps
+working as it did (TCPRoute and UDPRoute need v1.6 or later). Since v1.5, every standard bundle
+installs or updates a `ValidatingAdmissionPolicy`, `safe-upgrades.gateway.networking.k8s.io`, that
+refuses the CRDs of any bundle older than itself: going back to one means deleting that policy and
+its binding first.
 
 Then create a `GatewayClass` (with `controllerName: sozu.io/gateway-controller`), a `Gateway` and an
 `HTTPRoute` — see [examples/api-gateway/gateway-api.yaml](../../examples/api-gateway/gateway-api.yaml). The controller

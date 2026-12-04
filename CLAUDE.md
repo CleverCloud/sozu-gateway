@@ -267,7 +267,7 @@ that shape.
 
 ### Gateway API (Phase 2)
 
-`crates/gateway-api` holds **kopium-generated** CRD types (v1.6.1 standard channel,
+`crates/gateway-api` holds **kopium-generated** CRD types (v1.7.0 standard channel,
 `--schema=disabled`; regenerate per its README — do not hand-edit). The builder's
 [`gateway` module](crates/builder/src/gateway.rs) maps GatewayClass/Gateway/HTTPRoute through the
 **same** Service→pod-IP resolver and into the **same** IR as Ingress (a route and an Ingress to one
@@ -280,6 +280,20 @@ refs are gated on ReferenceGrant. Anything Sōzu can't represent (weighted multi
 query matches, TLS passthrough) is reported as a `Problem` and skipped, never approximated. The
 one backend kept as it was is a `kubernetes.io/wss` port: reported, but still programmed (see
 Conventions), because skipping it would hand its requests to another rule.
+
+**HTTPRoute `retry` (v1.7.0) is read, never honoured.** Sōzu retries on every route the same
+way — at once, a failed backend connection only (and an idempotent request on a closed idle
+connection), within its own `max_connection_attempts`, which the controller does not set — and
+never on a response status. So `backoff` (the API's own MUST: `Accepted=False`/`UnsupportedValue`)
+and `attempts: 0` (MUST disable retries) skip the rule; `codes` and `attempts` ≥ 1 are reported
+(`RetryUnsupported`, also kept in the `Accepted: True` message, as `L4RouteConflict` is: the Event
+is published once and expires) and the rule served as without them — refusing those would drop
+traffic for a resilience knob the CRD writes on every `retry` (`attempts` defaults to 1). An unset
+`attempts` (experimental-channel CRDs before v1.7.0, where it is implementation-specific) is no
+gap, and neither is anything but `backoff` on a rule that forwards nothing (a redirect Sōzu
+answers before picking a cluster, or no backendRef): it makes no retry, `attempts: 0` met. A
+route-key collision never replaces a parent's `UnsupportedValue` with `RouteCollision`. Honouring `attempts` means a per-cluster `max_connection_attempts`: a new `ir::Cluster` field
+(downgrade-breaking) and an arbitration between the routes and Ingresses sharing a cluster.
 
 **Header matches (Sōzu ≥ 2.3).** HTTPRoute `matches[].headers` become frontend header predicates
 (`ir::Frontend::header_matches`, kept in Sōzu's canonical order because `HttpFrontend` equality
@@ -629,7 +643,7 @@ changes.
 
 `sozu-command-lib` **2.3.7** (LGPL-3.0, pinned exactly) against Sōzu **2.3.7**, `kube` **4**, `k8s-openapi`
 **0.28** with feature `v1_36` (the e2e cluster's version). Gateway API types are generated from the
-**v1.6.1** standard-channel CRDs with `kopium` **0.24** (the published `gateway-api` crate targets
+**v1.7.0** standard-channel CRDs with `kopium` **0.24** (the published `gateway-api` crate targets
 `kube` 3 / `k8s-openapi` 0.27, so it can't be used here). Workspace is edition 2021,
 rust-version 1.95.0 — a floor the dependency tree sets, not our own code.
 

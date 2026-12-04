@@ -628,6 +628,12 @@ pub enum Problem {
     /// `rule.timeouts` has no Sōzu equivalent; the rule still routes,
     /// without the timeout, and the gap is reported.
     TimeoutsUnsupported,
+    /// An HTTPRoute rule's `retry` (Gateway API v1.7.0) asks for something
+    /// Sōzu cannot do per route. [`RetryGap`] says which part, and whether
+    /// the rule is skipped or served without it.
+    RetryUnsupported {
+        gap: RetryGap,
+    },
     /// An HTTPRoute match with `queryParams`. Sōzu 2.3.6 has no query
     /// predicate, and a path regex cannot express the Gateway API semantics
     /// (first value only, an order-independent AND), so the match is skipped
@@ -769,6 +775,7 @@ impl Problem {
             Problem::WeightedBackendsUnsupported => "WeightedBackendsUnsupported",
             Problem::ZeroWeightBackendUnsupported { .. } => "ZeroWeightBackendUnsupported",
             Problem::TimeoutsUnsupported => "TimeoutsUnsupported",
+            Problem::RetryUnsupported { .. } => "RetryUnsupported",
             Problem::QueryMatchUnsupported => "QueryMatchUnsupported",
             Problem::HeaderMatchRefused { .. } => "HeaderMatchRefused",
             Problem::HeaderMatchPrecedenceLimit { .. } => "HeaderMatchPrecedenceLimit",
@@ -795,6 +802,45 @@ impl Problem {
             | Problem::CertificateNameClaimed { listener, .. } => listener.as_deref(),
             _ => None,
         }
+    }
+}
+
+/// The part of an HTTPRoute rule's `retry` that Sōzu cannot honour
+/// ([`Problem::RetryUnsupported`]).
+///
+/// Sōzu retries on its own, on every route, whatever the route says: a
+/// refused or timed-out backend connection fails over to a backend the
+/// request has not tried, and an idempotent request whose idle pooled backend
+/// connection was closed before any answer is re-sent. Both happen at once,
+/// within `max_connection_attempts` (5 by default, the first attempt
+/// included), which the controller does not set. Sōzu never retries on a
+/// response status. A rule that forwards nothing (a redirect, or no
+/// backendRef) makes no retry, so only [`RetryGap::Backoff`] applies to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum RetryGap {
+    /// `backoff` is set. The Gateway API asks an implementation that retries
+    /// with no backoff for `Accepted: False` / `UnsupportedValue` whenever the
+    /// field is set; the rule is skipped.
+    Backoff,
+    /// `attempts` asks for no retries, which the Gateway API says MUST
+    /// disable them. Sōzu's own retries cannot be switched off per route, and
+    /// serving the rule would do what its author ruled out; the rule is
+    /// skipped. (The v1.7.0 CRD refuses a negative value.)
+    Disabled { attempts: i64 },
+    /// `codes` is set: no response status is retried. The rule is served
+    /// without it, and the backend's answer reaches the client as it is.
+    Codes,
+    /// `attempts` of at least one is not applied: Sōzu's own budget bounds
+    /// the retries of a failed connection. The rule is served without it.
+    /// (An unset `attempts` is no gap: see `gateway::retry_gaps`.)
+    Attempts { attempts: i64 },
+}
+
+impl RetryGap {
+    /// Whether this gap takes the rule out (`Accepted: False` /
+    /// `UnsupportedValue`), rather than serving it without the field.
+    pub fn skips_rule(self) -> bool {
+        matches!(self, RetryGap::Backoff | RetryGap::Disabled { .. })
     }
 }
 
@@ -1060,6 +1106,32 @@ impl std::fmt::Display for Problem {
             Problem::TimeoutsUnsupported => {
                 write!(f, "rule.timeouts has no Sōzu equivalent; the rule routes without it")
             }
+            Problem::RetryUnsupported { gap } => match gap {
+                RetryGap::Backoff => write!(
+                    f,
+                    "rule.retry.backoff cannot be honoured: Sōzu retries a failed backend \
+                     connection at once, with no backoff between attempts; the rule was skipped"
+                ),
+                RetryGap::Disabled { attempts } => write!(
+                    f,
+                    "rule.retry.attempts {attempts} asks for no retries, which Sōzu cannot switch \
+                     off per route (it fails a refused or timed-out backend connection over to \
+                     another backend, and re-sends an idempotent request whose idle backend \
+                     connection was closed); the rule was skipped"
+                ),
+                RetryGap::Codes => write!(
+                    f,
+                    "rule.retry.codes cannot be honoured: Sōzu never retries on a response \
+                     status, so the backend's answer is returned as it is; the rule routes \
+                     without it"
+                ),
+                RetryGap::Attempts { attempts } => write!(
+                    f,
+                    "rule.retry.attempts {attempts} is not applied: Sōzu bounds the retries of a \
+                     failed backend connection with its own budget, on every route (5 attempts \
+                     by default, the first included); the rule routes without it"
+                ),
+            },
             Problem::QueryMatchUnsupported => write!(
                 f,
                 "query parameter matches are not supported by Sōzu; the match was skipped"
@@ -4207,10 +4279,15 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
                 {
                     // A losing route must not read fully healthy: downgrade
                     // Accepted with an implementation-specific reason so the
-                    // condition (not just the log) carries the collision.
+                    // condition (not just the log) carries the collision. A
+                    // parent another rule already refused keeps that reason:
+                    // the Gateway API names it (`UnsupportedValue` for
+                    // `retry.backoff`), and the message lists both problems.
                     if collision {
+                        if p.accepted {
+                            p.accepted_reason = "RouteCollision";
+                        }
                         p.accepted = false;
-                        p.accepted_reason = "RouteCollision";
                     }
                     if !p.problems.contains(&problem) {
                         p.problems.push(problem);

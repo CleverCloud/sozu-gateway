@@ -81,7 +81,10 @@ Legend: ✅ supported · 🟡 planned · ❌ not supported.
 | Gateway API | Rule-level filters (header edit, redirect, URL rewrite) | ✅ | see the API-gateway rows above (`ReplacePrefixMatch`, and a `URLRewrite` path on the root prefix `/`, are reported unsupported) |
 | Gateway API | Per-`backendRef` filters | ❌ | filters wire onto the frontend, not one backend; reported (`FilterUnsupported`), the rule still routes without them |
 | Gateway API | `rule.timeouts` | ❌ | no Sōzu equivalent; reported (`TimeoutsUnsupported`), the rule still routes without the timeout |
-| Gateway API | `rule.retry` (standard from Gateway API v1.7.0) | ❌ | not read: the controller's types predate it, so it is dropped without a report and the route reads `Accepted: True` — against the spec, `attempts: 0` does not disable retries and a `backoff` is not refused. Sōzu's own behaviour applies whatever it says: an HTTP connect that is refused or times out fails over to another backend, `503` once every attempt fails, and no request is retried on a response status. Under standard-channel CRDs older than v1.7.0 the apiserver prunes the field |
+| Gateway API | `rule.retry` on backend connection errors | ✅ | native, on every route, with or without `retry`: a refused or timed-out backend connection fails over at once to a backend the request has not tried, and an idempotent request (`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`, `TRACE`) whose idle backend connection was closed before any answer is re-sent, so a backend may process it twice (see the Sōzu 2.3.2 entry of [UPGRADING.md](UPGRADING.md)); up to 5 attempts, the first included (Sōzu's default budget, the same for every route) |
+| Gateway API | `rule.retry.attempts` | 🟡 | not applied: `attempts` of 1 or more is reported (`RetryUnsupported`, also in the route's `Accepted` message) and the rule still routes within Sōzu's budget; `attempts: 0` must disable retries and cannot, so its rule is skipped, `Accepted: False` / `UnsupportedValue`, unless the rule forwards nothing (a `RequestRedirect`, which Sōzu answers without a backend: no retry is made, and neither `attempts` nor `codes` is reported); an unset `attempts` (experimental-channel CRDs before v1.7.0) leaves the budget to the implementation and is not reported. Applying it needs a per-cluster attempt budget (planned) |
+| Gateway API | `rule.retry.codes` (retry on a response status) | ❌ | Sōzu never retries on a response status; reported (`RetryUnsupported`, also in the route's `Accepted` message), the rule still routes and the backend's answer reaches the client as it is |
+| Gateway API | `rule.retry.backoff` | ❌ | Sōzu retries at once; the rule is skipped with `Accepted: False` / `UnsupportedValue`, as the Gateway API asks of an implementation with no backoff |
 | Gateway API | TLS `Passthrough` | ❌ | terminate only |
 | Gateway API | `Gateway` TCP/UDP listeners | ✅ | the declared port must be a `TCP`/`UDP` entry of the chart's `exposure` table (only Helm can open a Service port); `owner` may reserve it for one namespace |
 | Gateway API | `TCPRoute` / `UDPRoute` | ✅ | one Service `backendRef`; a socket forwards to the oldest route with a resolved backend reference, by `creationTimestamp` then `namespace/name` (`L4RouteConflict` on other claimants); all admitted routes remain `Accepted: True` and count toward the listener's `attachedRoutes` |
@@ -248,10 +251,10 @@ Legend: ✅ supported · 🟡 planned · ❌ not supported.
   backend's share), and request mirroring are not expressible in Sōzu today, so they are out of
   scope rather than merely deferred. Header matching is not one of them: it is programmed, with
   the precedence caveats under [Header matches](#header-matches) above.
-- **Standard channel only.** The Gateway API types are generated from the v1.6.1 standard
-  channel. A field they do not name — any experimental-channel field, or a later standard one such
-  as v1.7.0's `rule.retry` — is dropped when the object is read, without a report, and the object
-  is served as if it were absent; a filter type they do not name is reported and its rule skipped.
+- **Standard channel only.** The Gateway API types are generated from the v1.7.0 standard
+  channel. A field they do not name — any experimental-channel field, or a standard one added by a
+  later release — is dropped when the object is read, without a report, and the object is served
+  as if it were absent; a filter type they do not name is reported and its rule skipped.
   Installing the experimental-channel CRDs is therefore not supported: what they add is not
   honoured, and not refused either.
 - **Listener isolation.** Gateway API asks an implementation without it to say so: this one has

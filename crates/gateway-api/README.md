@@ -1,7 +1,7 @@
 # sozu-gw-gateway-api
 
 Rust types for the [Gateway API](https://gateway-api.sigs.k8s.io/) CRDs
-(`gateway.networking.k8s.io`), generated from the upstream **v1.6.1** standard channel.
+(`gateway.networking.k8s.io`), generated from the upstream **v1.7.0** standard channel.
 
 The published `gateway-api` crate targets `kube` 3 / `k8s-openapi` 0.27, which conflicts with this
 workspace's `kube` 4 / `k8s-openapi` 0.28 — so the types are generated locally against our exact
@@ -9,26 +9,41 @@ versions with [`kopium`](https://github.com/kube-rs/kopium) instead.
 
 ## Regenerate
 
+Run from `crates/gateway-api/`. kopium records the command line in each file's
+header, so the CRDs are read by bare name from a scratch directory: the header
+then names the file, not a path on the machine that ran it.
+
 ```sh
-GWVER=v1.6.1
+GWVER=v1.7.0
+out=$PWD
+crds=$(mktemp -d)
 base="https://raw.githubusercontent.com/kubernetes-sigs/gateway-api/$GWVER/config/crd/standard"
 for f in gatewayclasses gateways httproutes referencegrants tcproutes udproutes; do
-  curl -sSL "$base/gateway.networking.k8s.io_${f}.yaml" -o "/tmp/${f}.yaml"
+  curl -sSfL "$base/gateway.networking.k8s.io_${f}.yaml" -o "$crds/${f}.yaml"
 done
 
-cargo install kopium --version 0.24.0
-kopium -f /tmp/gatewayclasses.yaml  > src/gatewayclass.rs
-kopium -f /tmp/gateways.yaml        > src/gateway.rs
-kopium -f /tmp/httproutes.yaml      > src/httproute.rs
-kopium -f /tmp/tcproutes.yaml       > src/tcproute.rs
-kopium -f /tmp/udproutes.yaml       > src/udproute.rs
-# NOT bare: see "Pin the served version" below.
-kopium --api-version=v1beta1 -f /tmp/referencegrants.yaml > src/referencegrant.rs
+cargo install kopium --version 0.24.0 --locked
+(
+  cd "$crds"
+  kopium -f gatewayclasses.yaml  > "$out/src/gatewayclass.rs"
+  kopium -f gateways.yaml        > "$out/src/gateway.rs"
+  kopium -f httproutes.yaml      > "$out/src/httproute.rs"
+  kopium -f tcproutes.yaml       > "$out/src/tcproute.rs"
+  kopium -f udproutes.yaml       > "$out/src/udproute.rs"
+  # NOT bare: see "Pin the served version" below.
+  kopium --api-version=v1beta1 -f referencegrants.yaml > "$out/src/referencegrant.rs"
+)
 
 # Required post-processing — see below. Not optional.
 python3 scripts/add-unknown-variants.py
 cargo fmt
 ```
+
+Review the diff of the generated files against the release notes: from v1.6.1
+to v1.7.0 the only change for these kinds is `HTTPRouteRules.retry`
+(`attempts`, `backoff`, `codes`), which the builder reads and reports
+(`Problem::RetryUnsupported`). A field the builder does not read is a field
+the controller ignores in silence while the route reads `Accepted`.
 
 ## Pin the served version
 
@@ -41,7 +56,7 @@ silently emits `version = "v1"`, nothing fails to compile, and on any cluster
 running Gateway API < v1.5 the controller's `crd_served::<ReferenceGrant>` probe
 takes a genuine 404 — so the whole Gateway API path drops to Ingress-only mode
 behind a single `warn!` line. `v1beta1` is served across the entire range and is
-still the storage version at v1.6.1.
+still the storage version at v1.7.0.
 
 Check the `version = "…"` line of every regenerated file in review.
 
