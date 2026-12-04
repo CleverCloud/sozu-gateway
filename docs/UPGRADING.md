@@ -126,6 +126,48 @@ kubectl get httproute -A -o json | jq -r --slurpfile gws gateways.json '
   | "\($r.metadata.namespace)/\($r.metadata.name)"' | sort -u
 ```
 
+## Gateway addresses no longer need `rbac.allowStatusWrites`
+
+The gateway's Service address now goes into `status.addresses` of every
+Gateway the release's instance programs whenever Gateway status writes are on
+(`rbac.allowGatewayStatusWrites`, `true` by default). It used to be published
+only under `rbac.allowStatusWrites`, the Ingress status switch, which is off by
+default: a default install reported its Gateways `Programmed: True` with no
+address, where the Gateway API requires one (GEP-1762), and nothing reading Gateway
+addresses — external-dns's gateway sources, the conformance suite — found any.
+`rbac.allowStatusWrites` keeps governing Ingress status alone, and still
+defaults to off. No RBAC grant is added: the controller already reads every
+Service. Gateways under `gatewayProvisioning` always got their own Service's
+address and still do; only the wording of their `AddressNotAssigned` message
+changes, as below.
+
+On a release with the default status switches the upgrade rolls the gateway
+Pods, since the controller's environment changes. After it:
+
+- **Gateways carry an address**: a `LoadBalancer` Service's ingress IPs or
+  hostnames, a `ClusterIP` Service's cluster IPs. A `NodePort` Service
+  publishes none, as before.
+- **A Gateway whose `LoadBalancer` has no address yet reads
+  `Programmed: False` / `AddressNotAssigned`** instead of `Programmed: True`,
+  with a message naming the Service it waits for and what would give it an
+  address. Routing is not held back: its routes are programmed into Sōzu as
+  before, and the condition turns `True` once the load balancer assigns an
+  address. On a cluster that never assigns one, it stays `False`: give the
+  Service an address, or set `service.type: ClusterIP`, whose cluster IPs are
+  published instead. Anything that waits on the condition
+  (`kubectl wait --for=condition=Programmed`, a GitOps health check) waits for
+  the address too.
+- **external-dns with a Gateway source starts managing records** for the
+  routes attached to these Gateways, which it skipped while they had no
+  address. Check what it would create before upgrading if it runs against this
+  class.
+
+`rbac.allowGatewayStatusWrites=false` still stops every Gateway API status
+write, addresses included; there is no switch for the address alone. Turning
+it off, or rolling the chart back, leaves the addresses already written in
+place, as the controller never removes them: clear them by hand if nothing
+should read them any more.
+
 ## Sōzu 2.3.7
 
 The chart deploys Sōzu 2.3.7 and the controller links the matching command library.

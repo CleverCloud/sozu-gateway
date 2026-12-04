@@ -91,8 +91,8 @@ The controller is configured entirely through the Helm chart
 | `service.type` | `LoadBalancer` | How the proxy is exposed |
 | `sozu.drain.delaySeconds` | `5` | Seconds the proxy keeps accepting after the Pod is marked for deletion, before it drains (Sōzu would otherwise stop accepting on the kubelet's SIGTERM, before the endpoint removal propagates). Raise it to your load balancer's depool time under `externalTrafficPolicy: Local` |
 | `exposure` | `80→8080` HTTP, `443→8443` HTTPS | Every port the gateway serves: advertised port, in-pod bind, listener protocol. Add a `TCP`/`UDP` entry to make a layer-4 `Gateway` listener possible |
-| `rbac.allowStatusWrites` | `false` | Publish the gateway's LoadBalancer address into Ingress / Gateway `.status` |
-| `rbac.allowGatewayStatusWrites` | `true` | Write Gateway API status conditions (they are the API's UX; off = least-privilege, degraded status for **every** route kind) |
+| `rbac.allowStatusWrites` | `false` | Publish the gateway's LoadBalancer address into each Ingress's `.status.loadBalancer` (grants `ingresses/status`). Gateway addresses do not need it |
+| `rbac.allowGatewayStatusWrites` | `true` | Write Gateway API status: conditions, and the gateway Service's address in each `Gateway.status.addresses` (`Programmed: False` / `AddressNotAssigned` while a LoadBalancer has none yet). They are the API's UX; off = least-privilege, degraded status for **every** route kind and no Gateway address |
 | `metrics.enabled` | `true` | Serve Prometheus `/metrics` (pulled from Sōzu over the command socket) |
 | `metrics.perCluster` | `false` | Also export per-Service / per-backend Sōzu series. On a large gateway the answer can outgrow Sōzu's command buffer: the scrape first answers `503`, then, past a larger size, Sōzu up to 2.3.6 wedged the workers, where 2.3.7 answers `200` without those workers' series and nothing flags it — [read this first](docs/UPGRADING.md#metrics-exports-proxy-wide-sōzu-series-only) |
 | `metrics.serviceMonitor.enabled` | `false` | Create a `ServiceMonitor`; needs the Prometheus Operator |

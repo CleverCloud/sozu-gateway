@@ -1,9 +1,6 @@
 # JSON is valid YAML; these are the published ports used by the unmodified suite.
 {
   "replicaCount": 1,
-  "rbac": {
-    "allowStatusWrites": true
-  },
   "image": {
     "controller": {
       "repository": "sozu-gateway-controller",

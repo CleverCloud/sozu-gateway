@@ -513,10 +513,12 @@ fn build_listeners_status(
         .collect()
 }
 
+/// `awaiting_address` is what the Gateway waits for before it has an address
+/// (`Publication::Pending`), which becomes the `AddressNotAssigned` message.
 fn build_gateway_conditions(
     gw: &GatewayResult,
     current: &DynamicObject,
-    awaiting_address: bool,
+    awaiting_address: Option<&str>,
 ) -> Vec<RawCondition> {
     let cur = raw_list(current.data.get("status"), "conditions");
     let all_problems: Vec<&Problem> = gw.problems.iter().collect();
@@ -535,18 +537,18 @@ fn build_gateway_conditions(
             },
             Desired {
                 type_: "Programmed",
-                status: gw.programmed && !awaiting_address,
+                status: gw.programmed && awaiting_address.is_none(),
                 reason: if !gw.programmed {
                     "Invalid"
-                } else if awaiting_address {
+                } else if awaiting_address.is_some() {
                     "AddressNotAssigned"
                 } else {
                     "Programmed"
                 },
                 message: if !gw.programmed {
                     problems_message(&all_problems, "No listeners could be programmed")
-                } else if awaiting_address {
-                    "Waiting for the publish Service to receive an address".to_string()
+                } else if let Some(waiting) = awaiting_address {
+                    waiting.to_string()
                 } else {
                     "Listeners programmed into Sōzu".to_string()
                 },
@@ -629,8 +631,11 @@ async fn write_gateway(
 pub(crate) enum Publication {
     /// No publish Service configured, or its type publishes no address.
     NotPublished,
-    /// Configured, but no address exists yet.
-    Pending,
+    /// Configured, but no address exists yet: why, naming the Service and
+    /// what would give it one, as the API asks of an `AddressNotAssigned`
+    /// message. On a cluster without a load-balancer implementation, every
+    /// Gateway of a default install reads it.
+    Pending(String),
     Ready(Vec<GatewayStatusAddresses>),
 }
 
@@ -642,35 +647,49 @@ impl Publication {
         }
     }
 
-    fn pending(&self) -> bool {
-        matches!(self, Publication::Pending)
+    fn pending(&self) -> Option<&str> {
+        match self {
+            Publication::Pending(waiting) => Some(waiting),
+            _ => None,
+        }
     }
 }
 
-/// A configured publish Service must reach the cache before the Gateway can
-/// claim its address is ready. Once observed, only address-bearing Service
-/// types make publication a readiness gate; NodePort keeps listener-only status
-/// until node address publication is supported — which is one arm here, and
-/// nothing anywhere else.
-pub(crate) fn publication(configured: bool, svc: Option<&Service>) -> Publication {
-    if !configured {
+/// A configured publish Service (`namespace`, `name`) must reach the cache
+/// before the Gateway can claim its address is ready. Once observed, only
+/// address-bearing Service types make publication a readiness gate; NodePort
+/// keeps listener-only status until node address publication is supported —
+/// which is one arm here, and nothing anywhere else.
+pub(crate) fn publication(configured: Option<(&str, &str)>, svc: Option<&Service>) -> Publication {
+    let Some((namespace, name)) = configured else {
         return Publication::NotPublished;
-    }
-    let Some(svc) = svc else {
-        return Publication::Pending;
     };
-    if !matches!(
-        svc.spec.as_ref().and_then(|s| s.type_.as_deref()),
-        Some("LoadBalancer" | "ClusterIP")
-    ) {
+    let Some(svc) = svc else {
+        return Publication::Pending(format!(
+            "Publish Service {namespace}/{name} (--publish-service) not found; its address is \
+             published once it exists"
+        ));
+    };
+    let type_ = svc.spec.as_ref().and_then(|s| s.type_.as_deref());
+    if !matches!(type_, Some("LoadBalancer" | "ClusterIP")) {
         return Publication::NotPublished;
     }
     let addresses = gateway_addresses(svc);
-    if addresses.is_empty() {
-        Publication::Pending
-    } else {
-        Publication::Ready(addresses)
+    if !addresses.is_empty() {
+        return Publication::Ready(addresses);
     }
+    Publication::Pending(if type_ == Some("LoadBalancer") {
+        format!(
+            "Waiting for LoadBalancer Service {namespace}/{name} to receive an address from the \
+             cluster's load-balancer implementation; where there is none, a ClusterIP Service \
+             publishes its cluster IP instead"
+        )
+    } else {
+        format!(
+            "ClusterIP Service {namespace}/{name} has no cluster IP to publish (a headless \
+             Service has none)"
+        )
+    })
 }
 
 /// Map the publish Service's load-balancer address(es) to Gateway status
@@ -1532,6 +1551,8 @@ mod tests {
             };
             let result = sozu_gw_builder::build(&sozu_gw_builder::BuildConfig::default(), &inputs);
             let gateway = &result.gateways[0];
+            let awaiting_address =
+                awaiting_address.then_some("Waiting for LoadBalancer Service demo/sozu");
             let mut conditions = build_gateway_conditions(gateway, &current, awaiting_address);
             let (first, second) = (typed(&conditions[0]), typed(&conditions[1]));
             assert_eq!(first.status, accepted);
@@ -1540,9 +1561,10 @@ mod tests {
             if reason == "ListenersNotValid" {
                 assert!(first.message.contains("example.com/unsupported"));
             }
-            if awaiting_address && gateway.programmed {
+            if awaiting_address.is_some() && gateway.programmed {
                 assert_eq!(second.status, "False");
                 assert_eq!(second.reason, "AddressNotAssigned");
+                assert_eq!(second.message, "Waiting for LoadBalancer Service demo/sozu");
             }
             if parameters {
                 assert_eq!(second.status, "False");
@@ -1811,45 +1833,69 @@ mod tests {
 
     #[test]
     fn configured_publication_waits_for_its_service_and_address() {
+        // A pending publication names the Service and what would give it an
+        // address: it is the `AddressNotAssigned` message.
+        let missing = "pending: Publish Service sozu-system/sozu-gateway (--publish-service) not \
+                       found; its address is published once it exists";
+        let balancer = "pending: Waiting for LoadBalancer Service sozu-system/sozu-gateway to \
+                        receive an address from the cluster's load-balancer implementation; \
+                        where there is none, a ClusterIP Service publishes its cluster IP instead";
+        let headless = "pending: ClusterIP Service sozu-system/sozu-gateway has no cluster IP to \
+                        publish (a headless Service has none)";
         for (configured, service, expected) in [
-            (false, None, None),
-            (true, None, Some(vec![])),
+            (false, None, "not published"),
+            (true, None, missing),
             (
                 true,
                 Some(json!({"spec": {"type": "LoadBalancer"}})),
-                Some(vec![]),
+                balancer,
+            ),
+            (true, Some(json!({"spec": {"type": "ClusterIP"}})), headless),
+            (
+                true,
+                Some(json!({"spec": {"type": "ClusterIP", "clusterIP": "None"}})),
+                headless,
             ),
             (
                 true,
-                Some(json!({"spec": {"type": "ClusterIP"}})),
-                Some(vec![]),
+                Some(json!({"spec": {"type": "NodePort"}})),
+                "not published",
             ),
-            (true, Some(json!({"spec": {"type": "NodePort"}})), None),
-            (true, Some(json!({"spec": {"type": "ExternalName"}})), None),
+            (
+                true,
+                Some(json!({"spec": {"type": "ExternalName"}})),
+                "not published",
+            ),
             (
                 true,
                 Some(json!({"spec": {"type": "ClusterIP", "clusterIP": "10.0.0.4"}})),
-                Some(vec!["10.0.0.4".to_string()]),
+                "ready: 10.0.0.4",
             ),
             (
                 true,
                 Some(
                     json!({"spec": {"type": "LoadBalancer"}, "status": {"loadBalancer": {"ingress": [{"ip": "198.51.100.4"}]}}}),
                 ),
-                Some(vec!["198.51.100.4".to_string()]),
+                "ready: 198.51.100.4",
             ),
         ] {
             let service: Option<Service> =
                 service.map(|value| serde_json::from_value(value).unwrap());
+            let reference = configured.then_some(("sozu-system", "sozu-gateway"));
+            let observed = match publication(reference, service.as_ref()) {
+                Publication::NotPublished => "not published".to_string(),
+                Publication::Pending(waiting) => format!("pending: {waiting}"),
+                Publication::Ready(addresses) => format!(
+                    "ready: {}",
+                    addresses
+                        .into_iter()
+                        .map(|a| a.value)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+            };
             assert_eq!(
-                match publication(configured, service.as_ref()) {
-                    Publication::NotPublished => None,
-                    Publication::Pending => Some(vec![]),
-                    Publication::Ready(addresses) => {
-                        Some(addresses.into_iter().map(|a| a.value).collect::<Vec<_>>())
-                    }
-                },
-                expected,
+                observed, expected,
                 "configured={configured}, service={service:?}"
             );
         }
@@ -2191,13 +2237,19 @@ mod tests {
         }
     }
 
+    const PENDING: &str = "Waiting for LoadBalancer Service sozu-system/sozu-gateway";
+
+    fn pending() -> Publication {
+        Publication::Pending(PENDING.to_string())
+    }
+
     #[tokio::test]
     async fn gateway_status_ignores_a_replacement_observed_after_the_build() {
         let mut replacement = current_gateway();
         replacement["metadata"]["uid"] = json!("gateway-replacement");
         replacement["metadata"]["resourceVersion"] = json!("2");
         let (client, state) = mock_client(replacement.clone(), false, false);
-        write_gateway(&client, &gateway_result(), &Publication::Pending)
+        write_gateway(&client, &gateway_result(), &pending())
             .await
             .unwrap();
         let state = state.lock().unwrap();
@@ -2216,7 +2268,7 @@ mod tests {
             let (client, state) = mock_client(current_gateway(), false, false);
             state.lock().unwrap().replace_before_patch = Some(newer.clone());
 
-            let result = write_gateway(&client, &gateway_result(), &Publication::Pending).await;
+            let result = write_gateway(&client, &gateway_result(), &pending()).await;
             assert!(matches!(result, Err(kube::Error::Api(error)) if error.code == 409));
             let state = state.lock().unwrap();
             assert_eq!(state.gets, 1);
@@ -2238,7 +2290,7 @@ mod tests {
             .unwrap()
             .remove("resourceVersion");
         let (client, state) = mock_client(current, false, false);
-        let result = write_gateway(&client, &gateway_result(), &Publication::Pending).await;
+        let result = write_gateway(&client, &gateway_result(), &pending()).await;
         assert!(matches!(result, Err(kube::Error::Service(_))));
         assert_eq!(state.lock().unwrap().patches, 0);
     }
@@ -2249,9 +2301,7 @@ mod tests {
         let current = current_gateway();
         let gateway = gateway_result();
         let (client, state) = mock_client(current, false, false);
-        write_gateway(&client, &gateway, &Publication::Pending)
-            .await
-            .unwrap();
+        write_gateway(&client, &gateway, &pending()).await.unwrap();
         {
             let state = state.lock().unwrap();
             let condition = state.object["status"]["conditions"]
@@ -2262,15 +2312,14 @@ mod tests {
                 .unwrap();
             assert_eq!(condition["status"], "False");
             assert_eq!(condition["reason"], "AddressNotAssigned");
+            assert_eq!(condition["message"], PENDING);
             assert_eq!(
                 state.object["status"]["addresses"], old,
                 "unattributed previous addresses are not blindly removed"
             );
             assert_eq!(state.patches, 1);
         }
-        write_gateway(&client, &gateway, &Publication::Pending)
-            .await
-            .unwrap();
+        write_gateway(&client, &gateway, &pending()).await.unwrap();
         assert_eq!(state.lock().unwrap().patches, 1, "waiting is a fixed point");
         let assigned = vec![GatewayStatusAddresses {
             r#type: Some("IPAddress".into()),
