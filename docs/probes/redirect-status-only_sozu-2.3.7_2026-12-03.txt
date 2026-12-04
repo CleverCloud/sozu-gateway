@@ -1,0 +1,76 @@
+# redirect_status_only_probe (ad hoc: a Rust example, crates/sozu-agent/examples/redirect_status_only_probe.rs, built on 52f1693 (the listener-port change) with the builder change that admits a RequestRedirect naming only its status; its source is not in this repository) against a local sozu 2.3.7, 2026-12-03
+== binary: sozu 2.3.7 () +jemallocator +crypto-ring, sha256 6140fb39763c4dd92dea0ffe8051900c2524c7e38b83c1b9f7bf7fa69499185a; probe built with sozu-command-lib =2.3.7 (cargo build -p sozu-gw-agent --example redirect_status_only_probe)
+== run: sozu start -c <socket dir>/config.toml
+== config = deploy/sozu/config.toml at 7edc47b with only command_socket/pid_file_path moved under the socket dir and the listeners moved to http 0.0.0.0:28880 / https 0.0.0.0:28881, plus http 0.0.0.0:28882 and https 0.0.0.0:28883 (2 workers, worker_automatic_restart)
+== the probe stages HTTPRoute objects through the real builder (exposure: http port 80 bind 28880, https port 443 bind 28881, http-8080 port 8080 bind 28882, https-8443 port 8443 bind 28883), translates them with reconcile from an empty IR, applies the batch with the agent and exits; the requests are curl 8.5.0, sent afterwards, one connection each, status line and Location kept
+== routes: 308-redirect = the v1.7.0 HTTPRoute308Redirect manifest (no hostnames, PathPrefix /permanent, requestRedirect {statusCode: 308}); found = requestRedirect {} on /found; moved = {statusCode: 301} on /moved; seeother = {statusCode: 303} on /seeother; secure = {statusCode: 308} on /secure, hostname app.example.com, on a Gateway whose HTTPS listener (hostname app.example.com) serves the translator's test certificate; root = {statusCode: 308} in a rule without matches (the root prefix, Sōzu's own Prefix "/" rule), hostname root.example.com; permanent-8080 = 308-redirect's rule on a Gateway whose HTTP listener is declared at 8080; secure-8443 = secure's rule on a Gateway whose HTTPS listener is declared at 8443
+route gateway-conformance-infra/308-redirect -> same-namespace: accepted=true reason=Accepted problems=[]
+route gateway-conformance-infra/found -> same-namespace: accepted=true reason=Accepted problems=[]
+route gateway-conformance-infra/moved -> same-namespace: accepted=true reason=Accepted problems=[]
+route gateway-conformance-infra/permanent-8080 -> port-8080: accepted=true reason=Accepted problems=[]
+route gateway-conformance-infra/root -> same-namespace: accepted=true reason=Accepted problems=[]
+route gateway-conformance-infra/secure -> tls: accepted=true reason=Accepted problems=[]
+route gateway-conformance-infra/secure-8443 -> tls-8443: accepted=true reason=Accepted problems=[]
+route gateway-conformance-infra/seeother -> same-namespace: accepted=false reason=UnsupportedValue problems=[FilterUnsupported { kind: "RequestRedirect statusCode 303" }]
+emitted: ADD_CERTIFICATE
+emitted: ADD_CERTIFICATE
+emitted: {"request_type":{"ADD_HTTPS_FRONTEND":{"address":{"ip":{"inner":{"V4":0}},"port":28881},"cluster_id":null,"header_predicates":[],"headers":[],"hostname":"app.example.com","hsts":null,"method":null,"path":{"kind":3,"value":"^/secure(?:[/?](?-u:.*))?$"},"position":2,"redirect":4,"redirect_scheme":null,"redirect_template":null,"required_auth":null,"rewrite_host":null,"rewrite_path":null,"rewrite_port":null,"tags":{}}}}
+emitted: {"request_type":{"ADD_HTTPS_FRONTEND":{"address":{"ip":{"inner":{"V4":0}},"port":28883},"cluster_id":null,"header_predicates":[],"headers":[],"hostname":"app.example.com","hsts":null,"method":null,"path":{"kind":3,"value":"^/secure(?:[/?](?-u:.*))?$"},"position":2,"redirect":4,"redirect_scheme":null,"redirect_template":null,"required_auth":null,"rewrite_host":null,"rewrite_path":null,"rewrite_port":8443,"tags":{}}}}
+emitted: {"request_type":{"ADD_HTTP_FRONTEND":{"address":{"ip":{"inner":{"V4":0}},"port":28880},"cluster_id":null,"header_predicates":[],"headers":[],"hostname":"*","hsts":null,"method":null,"path":{"kind":3,"value":"^/found(?:[/?](?-u:.*))?$"},"position":1,"redirect":3,"redirect_scheme":null,"redirect_template":null,"required_auth":null,"rewrite_host":null,"rewrite_path":null,"rewrite_port":null,"tags":{}}}}
+emitted: {"request_type":{"ADD_HTTP_FRONTEND":{"address":{"ip":{"inner":{"V4":0}},"port":28880},"cluster_id":null,"header_predicates":[],"headers":[],"hostname":"*","hsts":null,"method":null,"path":{"kind":3,"value":"^/moved(?:[/?](?-u:.*))?$"},"position":1,"redirect":1,"redirect_scheme":null,"redirect_template":null,"required_auth":null,"rewrite_host":null,"rewrite_path":null,"rewrite_port":null,"tags":{}}}}
+emitted: {"request_type":{"ADD_HTTP_FRONTEND":{"address":{"ip":{"inner":{"V4":0}},"port":28880},"cluster_id":null,"header_predicates":[],"headers":[],"hostname":"*","hsts":null,"method":null,"path":{"kind":3,"value":"^/permanent(?:[/?](?-u:.*))?$"},"position":1,"redirect":4,"redirect_scheme":null,"redirect_template":null,"required_auth":null,"rewrite_host":null,"rewrite_path":null,"rewrite_port":null,"tags":{}}}}
+emitted: {"request_type":{"ADD_HTTP_FRONTEND":{"address":{"ip":{"inner":{"V4":0}},"port":28880},"cluster_id":null,"header_predicates":[],"headers":[],"hostname":"root.example.com","hsts":null,"method":null,"path":{"kind":0,"value":"/"},"position":2,"redirect":4,"redirect_scheme":null,"redirect_template":null,"required_auth":null,"rewrite_host":null,"rewrite_path":null,"rewrite_port":null,"tags":{}}}}
+emitted: {"request_type":{"ADD_HTTP_FRONTEND":{"address":{"ip":{"inner":{"V4":0}},"port":28882},"cluster_id":null,"header_predicates":[],"headers":[],"hostname":"*","hsts":null,"method":null,"path":{"kind":3,"value":"^/permanent(?:[/?](?-u:.*))?$"},"position":1,"redirect":4,"redirect_scheme":null,"redirect_template":null,"required_auth":null,"rewrite_host":null,"rewrite_path":null,"rewrite_port":8080,"tags":{}}}}
+applied 9 requests
+### curl -H Host: example.com http://127.0.0.1:28880/permanent
+HTTP/1.1 308 Permanent Redirect
+Location: http://example.com/permanent
+### curl -H Host: example.com http://127.0.0.1:28880/permanent?x=1&y=2
+HTTP/1.1 308 Permanent Redirect
+Location: http://example.com/permanent?x=1&y=2
+### curl -H Host: example.com http://127.0.0.1:28880/permanent/sub
+HTTP/1.1 308 Permanent Redirect
+Location: http://example.com/permanent/sub
+### curl -H Host: example.com:28880 http://127.0.0.1:28880/permanent
+HTTP/1.1 308 Permanent Redirect
+Location: http://example.com/permanent
+### curl -X POST -H Host: example.com http://127.0.0.1:28880/permanent
+HTTP/1.1 308 Permanent Redirect
+Location: http://example.com/permanent
+### curl -H Host: example.com http://127.0.0.1:28880/permanentx
+HTTP/1.1 404 Not Found
+### curl -H Host: example.com http://127.0.0.1:28880/found
+HTTP/1.1 302 Found
+Location: http://example.com/found
+### curl -H Host: example.com http://127.0.0.1:28880/moved
+HTTP/1.1 301 Moved Permanently
+Location: http://example.com/moved
+### curl -H Host: example.com http://127.0.0.1:28880/seeother
+HTTP/1.1 404 Not Found
+### curl -k --resolve app.example.com:28881:127.0.0.1 https://app.example.com:28881/secure?q=1
+HTTP/2 308 
+location: https://app.example.com/secure?q=1
+### curl -k --http1.1 --resolve app.example.com:28881:127.0.0.1 https://app.example.com:28881/secure
+HTTP/1.1 308 Permanent Redirect
+Location: https://app.example.com/secure
+### curl -H Host: root.example.com http://127.0.0.1:28880/
+HTTP/1.1 308 Permanent Redirect
+Location: http://root.example.com/
+### curl -H Host: root.example.com http://127.0.0.1:28880/?q=1
+HTTP/1.1 308 Permanent Redirect
+Location: http://root.example.com/?q=1
+### curl -H Host: root.example.com http://127.0.0.1:28880/deep/path?x=1&y=2
+HTTP/1.1 308 Permanent Redirect
+Location: http://root.example.com/deep/path?x=1&y=2
+### curl -H Host: example.com:8080 http://127.0.0.1:28882/permanent?x=1&y=2
+HTTP/1.1 308 Permanent Redirect
+Location: http://example.com:8080/permanent?x=1&y=2
+### curl -H Host: example.com http://127.0.0.1:28882/permanent/sub
+HTTP/1.1 308 Permanent Redirect
+Location: http://example.com:8080/permanent/sub
+### curl -k --resolve app.example.com:28883:127.0.0.1 https://app.example.com:28883/secure?q=1
+HTTP/2 308 
+location: https://app.example.com:8443/secure?q=1
+### curl -k --http1.1 --resolve app.example.com:28883:127.0.0.1 https://app.example.com:28883/secure
+HTTP/1.1 308 Permanent Redirect
+Location: https://app.example.com:8443/secure

@@ -468,10 +468,11 @@ pub enum HeaderTarget {
 /// Every field is a *target* — what to replace in the request's own URL. A
 /// `None` keeps the request's value, which is Sōzu's `USE_SAME` for the scheme
 /// and its behaviour for an unset `rewrite_host`/`rewrite_path`; the port is
-/// the exception (see [`Redirect::port`]). The builder refuses a rule naming
-/// no target, whose `Location` would echo the request and loop the client. A
-/// target may still equal the request's own value — `port: 80` on an HTTP
-/// listener at 80 — and that `Location` echoes the request, as the rule asked.
+/// the exception (see [`Redirect::port`]). All of them may be `None`, as for
+/// a `RequestRedirect` naming only its status on a listener at its scheme's
+/// well-known port (elsewhere the builder sets `port`): the `Location` is then
+/// the request's own URL, as the Gateway API defines it, and a client that
+/// follows it comes back to the same route.
 ///
 /// The fields are additive, so an older controller reading a shadow that
 /// carries them ignores what it does not know — unlike a new enum *variant*,

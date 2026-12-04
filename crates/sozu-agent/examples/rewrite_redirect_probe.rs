@@ -19,8 +19,8 @@
 //!     under `PERMANENT`. `FOUND` and `PERMANENT_REDIRECT` say nothing, and
 //!     Gateway API's *default* `statusCode` is 302 → `FOUND`. If `FOUND` ignores
 //!     `rewrite_host`, a redirect would answer with a `Location` pointing at the
-//!     request itself: the self-redirect loop the current fail-closed branch
-//!     exists to prevent. All three policies are therefore probed.
+//!     request itself: the self-redirect loop the fail-closed branch of the
+//!     time existed to prevent. All three policies are therefore probed.
 //!
 //! It also checks the template grammar (`$HOST[n]` / `$PATH[n]`): a literal
 //! value containing `$` may be reinterpreted, which would need escaping or a

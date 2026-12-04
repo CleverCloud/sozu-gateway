@@ -941,9 +941,16 @@ fn a_redirect_status_sozu_cannot_emit_is_skipped_not_downgraded() {
     // v1.6.1 widened the allowed set from {301,302} to {301,302,303,307,308}.
     // 303 and 307 have no RedirectPolicy variant, and the catch-all used to
     // serve them as 302 — a different redirect than the one asked for, with no
-    // signal to the author.
-    for code in [303, 307] {
-        let out = build_with_redirect(json!({ "scheme": "https", "statusCode": code }));
+    // signal to the author. A redirect naming only its status is refused on
+    // that status too, now that such a redirect is otherwise programmed.
+    for body in [303, 307].into_iter().flat_map(|code| {
+        [
+            json!({ "scheme": "https", "statusCode": code }),
+            json!({ "statusCode": code }),
+        ]
+    }) {
+        let code = body["statusCode"].as_u64().expect("a status code");
+        let out = build_with_redirect(body.clone());
         assert!(
             out.ir.frontends.is_empty(),
             "statusCode {code} must not be served as something else"
@@ -1016,15 +1023,122 @@ fn redirect_port_matching_the_scheme_still_programs() {
 }
 
 #[test]
-fn redirect_without_scheme_is_skipped() {
-    // Nothing left to change: USE_SAME + same host + same path is the same
-    // self-redirect loop, just reached without any unsupported sub-field.
-    let out = build_with_redirect(json!({ "statusCode": 301 }));
+fn a_redirect_naming_only_its_status_is_programmed() {
+    // The Gateway API defines every unset target as the request's own value,
+    // so a redirect naming only its status answers with the URL the client
+    // asked for, under that status: what HTTPRoute308Redirect asserts. Sōzu
+    // builds that `Location` from the request when no rewrite field is set
+    // (measured on 2.3.7), so it is programmed as written, the status alone.
+    for (body, status) in [
+        (
+            json!({ "statusCode": 301 }),
+            ir::RedirectStatus::MovedPermanently,
+        ),
+        (json!({ "statusCode": 302 }), ir::RedirectStatus::Found),
+        (
+            json!({ "statusCode": 308 }),
+            ir::RedirectStatus::PermanentRedirect,
+        ),
+        // The CRD defaults `statusCode` to 302; a filter that reaches the
+        // builder without one means the same.
+        (json!({}), ir::RedirectStatus::Found),
+    ] {
+        let out = build_with_redirect(body.clone());
+        assert_eq!(out.ir.frontends.len(), 1, "must program {body}");
+        let frontend = &out.ir.frontends[0];
+        assert!(frontend.cluster_id.is_none(), "{body}");
+        assert_eq!(
+            frontend.filters.redirect,
+            Some(ir::Redirect {
+                scheme: None,
+                status,
+                hostname: None,
+                path: None,
+                port: None,
+            }),
+            "{body}"
+        );
+        let parent = &out.routes[0].parents[0];
+        assert!(parent.accepted, "{body}");
+        assert!(parent.problems.is_empty(), "{body}: {:?}", parent.problems);
+    }
+}
 
-    assert!(out.ir.frontends.is_empty());
+#[test]
+fn the_308_redirect_conformance_route_is_programmed() {
+    // HTTPRoute308Redirect's manifest (Gateway API v1.7.0), but for the names:
+    // no hostnames, one `PathPrefix /permanent` match, a redirect with
+    // `statusCode: 308` and nothing else. The suite wants the route Accepted
+    // with ResolvedRefs True, then `308` and the request URL as `Location`.
+    let route: HttpRoute = from_json(json!({
+        "metadata": { "name": "308-redirect", "namespace": "demo" },
+        "spec": {
+            "parentRefs": [{ "name": "gw" }],
+            "rules": [{
+                "matches": [{ "path": { "type": "PathPrefix", "value": "/permanent" } }],
+                "filters": [{
+                    "type": "RequestRedirect",
+                    "requestRedirect": { "statusCode": 308 }
+                }]
+            }]
+        }
+    }));
+    let inputs = Inputs {
+        gateway_classes: arcs(vec![gateway_class("sozu.io/gateway-controller")]),
+        gateways: arcs(vec![http_gateway()]),
+        http_routes: arcs(vec![route]),
+        ..Default::default()
+    };
+    let out = build(&BuildConfig::default(), &inputs);
+
     let parent = &out.routes[0].parents[0];
-    assert!(!parent.accepted);
-    assert_eq!(parent.accepted_reason, "UnsupportedValue");
+    assert!(parent.accepted, "{:?}", parent.problems);
+    assert!(parent.resolved_refs, "{:?}", parent.problems);
+    assert!(parent.problems.is_empty(), "{:?}", parent.problems);
+    assert_eq!(out.ir.frontends.len(), 1);
+    let frontend = &out.ir.frontends[0];
+    assert_eq!(frontend.path, ir::PathMatch::Prefix("/permanent".into()));
+    assert!(frontend.cluster_id.is_none());
+    assert_eq!(
+        frontend.filters.redirect,
+        Some(ir::Redirect {
+            scheme: None,
+            status: ir::RedirectStatus::PermanentRedirect,
+            hostname: None,
+            path: None,
+            port: None,
+        })
+    );
+}
+
+#[test]
+fn a_redirect_scheme_this_build_does_not_know_is_refused() {
+    // A newer CRD may admit a scheme the generated types cannot name; it lands
+    // on `Unknown`, and the spec asks for `Accepted=False`/`UnsupportedValue`.
+    // Folded into an unset scheme it would be the request's own: served as a
+    // redirect to itself when nothing else is set, and as a same-scheme
+    // redirect beside a hostname, a path or a port.
+    for body in [
+        json!({ "scheme": "ftp" }),
+        json!({ "scheme": "ftp", "statusCode": 301 }),
+        json!({ "scheme": "ftp", "hostname": "x.example.com" }),
+        json!({ "scheme": "ftp", "path": { "type": "ReplaceFullPath", "replaceFullPath": "/x" } }),
+        json!({ "scheme": "ftp", "port": 8443 }),
+    ] {
+        let out = build_with_redirect(body.clone());
+        assert!(out.ir.frontends.is_empty(), "must not program {body}");
+        let parent = &out.routes[0].parents[0];
+        assert!(!parent.accepted, "{body}");
+        assert_eq!(parent.accepted_reason, "UnsupportedValue", "{body}");
+        assert!(
+            parent.problems.iter().any(|p| matches!(
+                p,
+                Problem::FilterUnsupported { kind } if kind.contains("scheme")
+            )),
+            "{body}: {:?}",
+            parent.problems
+        );
+    }
 }
 
 #[test]
@@ -4272,6 +4386,308 @@ mod redirect_port {
             .collect();
         ports.sort();
         assert_eq!(ports, [(8080, None), (18080, Some(8080))]);
+    }
+
+    /// A redirect naming only its status (HTTPRoute308Redirect's shape) names
+    /// no scheme and no port either, so its `Location` is the request URL on
+    /// the listener's port: `:8080` on an HTTP listener declared at 8080 and
+    /// `:8443` on an HTTPS one at 8443, nothing on 80 and 443. Sōzu drops the
+    /// port the client sent, so a status-only redirect programmed without the
+    /// listener's sent a client of the 8080 listener to port 80.
+    #[test]
+    fn a_status_only_redirect_keeps_the_listener_port() {
+        let cases: &[(&str, &str, u16, &str, Option<u32>)] = &[
+            ("gw-80", "HTTP", 80, "http", None),
+            ("gw-8080", "HTTP", 8080, "http", Some(8080)),
+            ("gw-443", "HTTPS", 443, "https", None),
+            ("gw-8443", "HTTPS", 8443, "https", Some(8443)),
+        ];
+        for body in [json!({ "statusCode": 308 }), json!({})] {
+            let inputs = Inputs {
+                gateway_classes: arcs(vec![gateway_class("sozu.io/gateway-controller")]),
+                gateways: arcs(
+                    cases
+                        .iter()
+                        .map(|(gw, protocol, port, ..)| gateway(gw, protocol, *port))
+                        .collect(),
+                ),
+                http_routes: arcs(
+                    cases
+                        .iter()
+                        .map(|(gw, ..)| route(gw, &[("/permanent", body.clone())]))
+                        .collect(),
+                ),
+                secrets: arcs(vec![tls_secret()]),
+                ..Default::default()
+            };
+            let cfg = config();
+            let out = build(&cfg, &inputs);
+            for r in &out.routes {
+                let parent = &r.parents[0];
+                assert!(parent.accepted, "{body} {}: {parent:?}", r.name);
+                assert!(parent.problems.is_empty(), "{body} {}: {parent:?}", r.name);
+            }
+            assert_eq!(out.ir.frontends.len(), cases.len(), "{body}");
+
+            let requests =
+                sozu_gw_translator::reconcile(&ir::Ir::default(), &out.ir).expect("translates");
+            for (_, protocol, port, scheme, want) in cases {
+                let tls = *protocol == "HTTPS";
+                let bind = cfg
+                    .exposure
+                    .iter()
+                    .find(|e| e.port == *port && tls == (e.protocol == ExposedProtocol::Https))
+                    .expect("exposed")
+                    .bind;
+                let payload = requests
+                    .iter()
+                    .find_map(|r| match &r.request_type {
+                        Some(RequestType::AddHttpFrontend(p))
+                        | Some(RequestType::AddHttpsFrontend(p))
+                            if p.address.port == u32::from(bind) =>
+                        {
+                            Some(p)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{body} {protocol} {port}: no frontend"));
+                assert_eq!(payload.cluster_id, None, "{body} {protocol} {port}");
+                assert_eq!(payload.redirect_scheme, None, "{body} {protocol} {port}");
+                assert_eq!(payload.rewrite_host, None, "{body} {protocol} {port}");
+                assert_eq!(payload.rewrite_path, None, "{body} {protocol} {port}");
+                assert_eq!(payload.rewrite_port, *want, "{body} {protocol} {port}");
+                assert_eq!(
+                    location(payload, tls),
+                    (*scheme, *want),
+                    "{body} {protocol} listener on {port}"
+                );
+            }
+        }
+    }
+
+    /// The v1.7.0 conformance objects as a run applies them: hostname-less
+    /// routes (Sōzu's `*` host), the same paths on the 80 and the 8080
+    /// listener, the HTTPS Gateway's four listeners, and each test's routes
+    /// added, then deleted (`HTTPRoute308Redirect`, then
+    /// `HTTPRouteRedirectHostAndStatus`, then `HTTPRouteRedirectPortAndScheme`
+    /// beside a status-only redirect on the 8080 listener), every step diffed
+    /// against the last. A redirect naming neither scheme nor port, the
+    /// status-only one included, keeps its own listener's port whatever
+    /// shares its paths and whatever came before: `:8080` on the 8080
+    /// listener, none on 80 and 443.
+    #[test]
+    fn the_conformance_redirects_keep_the_listener_port_across_reconciles() {
+        let http = |name: &str, port: u16| -> Gateway {
+            from_json(json!({
+                "metadata": { "name": name, "namespace": "demo" },
+                "spec": { "gatewayClassName": "sozu", "listeners": [
+                    { "name": "http", "protocol": "HTTP", "port": port } ] }
+            }))
+        };
+        let https_listener = |name: &str, hostname: Option<&str>| {
+            let mut l = json!({ "name": name, "protocol": "HTTPS", "port": 443,
+                "tls": { "certificateRefs": [{ "name": "app-tls" }] } });
+            if let Some(h) = hostname {
+                l["hostname"] = json!(h);
+            }
+            l
+        };
+        let https: Gateway = from_json(json!({
+            "metadata": { "name": "same-namespace-with-https-listener", "namespace": "demo" },
+            "spec": { "gatewayClassName": "sozu", "listeners": [
+                https_listener("https", None),
+                https_listener("https-with-hostname", Some("second-example.org")),
+                https_listener("https-with-wildcard-hostname", Some("*.wildcard.org")),
+                https_listener("https-with-hostname-matching-wildcard",
+                    Some("fourth-example.wildcard.org")),
+            ]}
+        }));
+        let route = |name: &str, gateway: &str, rules: &[(&str, serde_json::Value)]| {
+            let rules: Vec<_> = rules
+                .iter()
+                .map(|(path, redirect)| {
+                    json!({
+                        "matches": [{ "path": { "type": "PathPrefix", "value": path } }],
+                        "filters": [{ "type": "RequestRedirect", "requestRedirect": redirect }]
+                    })
+                })
+                .collect();
+            from_json::<HttpRoute>(json!({
+                "metadata": { "name": name, "namespace": "demo" },
+                "spec": { "parentRefs": [{ "name": gateway }], "rules": rules }
+            }))
+        };
+        let to = |extra: serde_json::Value| {
+            let mut redirect = json!({ "hostname": "example.org" });
+            for (k, v) in extra.as_object().expect("object").iter() {
+                redirect[k] = v.clone();
+            }
+            redirect
+        };
+        let on_80 = route(
+            "http-route-for-listener-on-port-80",
+            "same-namespace",
+            &[
+                ("/scheme-nil-and-port-nil", to(json!({}))),
+                ("/scheme-nil-and-port-80", to(json!({ "port": 80 }))),
+                ("/scheme-nil-and-port-8080", to(json!({ "port": 8080 }))),
+                (
+                    "/scheme-https-and-port-nil",
+                    to(json!({ "scheme": "https" })),
+                ),
+                (
+                    "/scheme-https-and-port-443",
+                    to(json!({ "scheme": "https", "port": 443 })),
+                ),
+                (
+                    "/scheme-https-and-port-8443",
+                    to(json!({ "scheme": "https", "port": 8443 })),
+                ),
+            ],
+        );
+        let on_8080 = route(
+            "http-route-for-listener-on-port-8080",
+            "same-namespace-with-http-listener-on-8080",
+            &[
+                ("/scheme-nil-and-port-nil", to(json!({}))),
+                ("/scheme-nil-and-port-80", to(json!({ "port": 80 }))),
+                (
+                    "/scheme-https-and-port-nil",
+                    to(json!({ "scheme": "https" })),
+                ),
+            ],
+        );
+        let on_443 = route(
+            "http-route-for-listener-on-port-443",
+            "same-namespace-with-https-listener",
+            &[
+                ("/scheme-nil-and-port-nil", to(json!({}))),
+                ("/scheme-nil-and-port-443", to(json!({ "port": 443 }))),
+                ("/scheme-nil-and-port-8443", to(json!({ "port": 8443 }))),
+                ("/scheme-http-and-port-nil", to(json!({ "scheme": "http" }))),
+                (
+                    "/scheme-http-and-port-80",
+                    to(json!({ "scheme": "http", "port": 80 })),
+                ),
+                (
+                    "/scheme-http-and-port-8080",
+                    to(json!({ "scheme": "http", "port": 8080 })),
+                ),
+            ],
+        );
+        let status_only_8080 = route(
+            "308-redirect-on-8080",
+            "same-namespace-with-http-listener-on-8080",
+            &[("/permanent", json!({ "statusCode": 308 }))],
+        );
+        let gateways = vec![http("same-namespace", 80), https.clone()];
+        let mut with_8080 = gateways.clone();
+        with_8080.push(http("same-namespace-with-http-listener-on-8080", 8080));
+        let steps = [
+            (
+                gateways.clone(),
+                vec![route(
+                    "308-redirect",
+                    "same-namespace",
+                    &[("/permanent", json!({ "statusCode": 308 }))],
+                )],
+            ),
+            (gateways.clone(), vec![]),
+            (
+                gateways.clone(),
+                vec![route(
+                    "redirect-host-and-status",
+                    "same-namespace",
+                    &[
+                        ("/hostname-redirect", to(json!({}))),
+                        ("/host-and-status", to(json!({ "statusCode": 301 }))),
+                    ],
+                )],
+            ),
+            (with_8080, vec![on_80, on_8080, on_443, status_only_8080]),
+        ];
+
+        let cfg = config();
+        let mut shadow = ir::Ir::default();
+        let mut last = Vec::new();
+        for (gateways, routes) in steps {
+            let inputs = Inputs {
+                gateway_classes: arcs(vec![gateway_class("sozu.io/gateway-controller")]),
+                gateways: arcs(gateways),
+                http_routes: arcs(routes),
+                secrets: arcs(vec![tls_secret()]),
+                ..Default::default()
+            };
+            let out = build(&cfg, &inputs);
+            for r in &out.routes {
+                for parent in &r.parents {
+                    assert!(parent.accepted, "{}: {parent:?}", r.name);
+                    assert!(parent.problems.is_empty(), "{}: {parent:?}", r.name);
+                }
+            }
+            last = sozu_gw_translator::reconcile(&shadow, &out.ir).expect("translates");
+            shadow = out.ir;
+        }
+        // 6 rules on 80, 3 + 1 on 8080, 6 on each of the four HTTPS listeners.
+        assert_eq!(shadow.frontends.len(), 34);
+
+        // What the last step adds: every frontend, none of them held before.
+        let added: BTreeMap<String, (bool, &RequestHttpFrontend)> = last
+            .iter()
+            .filter_map(|r| match &r.request_type {
+                Some(RequestType::AddHttpFrontend(p)) => Some((p.to_string(), (false, p))),
+                Some(RequestType::AddHttpsFrontend(p)) => Some((p.to_string(), (true, p))),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(added.len(), shadow.frontends.len());
+        // The port a rule's path names: `…-and-port-8443` is 8443.
+        let rule_port = |path: &str| -> Option<u32> { path.rsplit('-').next()?.parse().ok() };
+        let mut from_listener = 0;
+        for f in &shadow.frontends {
+            let redirect = f.filters.redirect.as_ref().expect("a redirect");
+            let (tls, payload) = added[&f.sozu_route_key().key];
+            assert_eq!(tls, f.tls);
+            let ir::PathMatch::Prefix(path) = &f.path else {
+                panic!("a prefix: {:?}", f.path)
+            };
+            let (scheme, port) = match f.listener.port() {
+                // The 8080 listener, bound at 18080: the rule's own target,
+                // else the listener's port.
+                18080 => match (path.as_str(), redirect.scheme) {
+                    ("/scheme-https-and-port-nil", _) => ("https", None),
+                    ("/scheme-nil-and-port-80", _) => ("http", None),
+                    ("/scheme-nil-and-port-nil" | "/permanent", None) => {
+                        from_listener += 1;
+                        ("http", Some(8080))
+                    }
+                    other => panic!("unexpected rule on 8080: {other:?}"),
+                },
+                // 80 and 443, bound at 8080 and 8443: the rule's own port,
+                // left out when it is the well-known one of the `Location`'s
+                // scheme, and never the listener's.
+                8080 | 8443 => {
+                    let scheme = match (redirect.scheme, f.tls) {
+                        (Some(ir::Scheme::Https), _) | (None, true) => "https",
+                        _ => "http",
+                    };
+                    let port = rule_port(path)
+                        .filter(|p| !matches!((scheme, *p), ("http", 80) | ("https", 443)));
+                    (scheme, port)
+                }
+                other => panic!("unexpected bind {other}"),
+            };
+            assert_eq!(
+                location(payload, tls),
+                (scheme, port),
+                "{} {path} ({redirect:?})",
+                f.listener
+            );
+            assert_eq!(payload.address.port, u32::from(f.listener.port()));
+        }
+        // The conformance rule naming neither scheme nor port and the
+        // status-only redirect, both on the 8080 listener.
+        assert_eq!(from_listener, 2);
     }
 }
 
