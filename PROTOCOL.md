@@ -488,7 +488,12 @@ Reproduce: `bash .scratch/run-probe.sh` (will be promoted into the `justfile`).
    too, measured on the crate Sōzu builds against). The
    generated rules are written full-span for that reason — both anchors
    ours, plus a `(?-u:.*)` tail consuming the remainder as raw bytes, since Sōzu compiles with
-   `regex::bytes` and kawa's `tolerant-http1-parser` admits `0xA0`–`0xFF` in a target — and the
+   `regex::bytes` and kawa's tolerant parsing (Sōzu's opt-in `tolerant-http1-parser` build
+   feature) admits `0xA0`–`0xFF` in a target. On 2.3.7 the tail is defensive: Sōzu keeps a
+   target only if it is valid UTF-8 and answers any other with `503` before routing, which is
+   what HTTP/2, whose parser admits `0x80`–`0xFF`, gets; the stock image, built without the
+   feature, answers a byte above `0x7F` in an HTTP/1.1 target with `400` earlier ([measured on
+   2.3.7](docs/probes/host-underscore_sozu-2.3.7_2026-12-03.txt)) — and the
    `ir` crate tests each rule compiled both ways on Sōzu's `regex` version. Re-measured on
    2.2.1 (2026-09-21): a `RemoveHttpFrontend` for an `Equals` rule is acknowledged but the
    worker keeps matching it — the isolated-host control answered 503 on the removed path
@@ -497,8 +502,15 @@ Reproduce: `bash .scratch/run-probe.sh` (will be promoted into the `justfile`).
    stays a regex. Host matching (2.3.0, measured): case-insensitive (704b60d; a trailing dot
    still matches no host); `*.` covers exactly one label; and an exact host whose rules all miss
    the path or method hands the request to a covering `*.` host before the `POST` catch-all
-   (2ea35516; 2.2.1 went straight to `POST`, or 404). Since 2.3.4 a `REGEX_PATH` rule reads
-   the path alone, up to the first `?` (§4); every rule emitted here but the root prefix, an
+   (2ea35516; 2.2.1 went straight to `POST`, or 404). The stock parser admits in a request host
+   (`Host`, `:authority`) only ASCII letters, digits, `-` and `.`, then a `:port`. A host
+   holding another ASCII character (`_`, `~`, a bracketed IPv6 literal) gets the stock image's
+   own `400` before routing, a `POST` catch-all notwithstanding. Over HTTPS that holds once SNI
+   binding accepts the authority; a binding Sōzu rejects answers `421` first. An HTTP/2
+   `:authority` holding invalid UTF-8 leaves no host and gets `503` instead (read in the source). The
+   `tolerant-http1-parser` build adds `_` alone (read in the source; measured for `_`, `~` and
+   `[::1]` on 2.3.7, same record). Since 2.3.4 a `REGEX_PATH` rule reads the
+   path alone, up to the first `?` (§4); every rule emitted here but the root prefix, an
    Ingress `ImplementationSpecific` regex and a literal `?` is one.
 4. **Multi-worker fan-in**: with `worker_count > 1`, confirm whether to inspect per-worker
    `WorkerResponses` for partial failure (we'll add defensive handling in `sozu-agent`).

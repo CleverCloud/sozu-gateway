@@ -1,0 +1,292 @@
+# Request hosts holding '_' against docker clevercloud/sozu:2.3.7, 2026-12-03
+# Question: does the stock image answer a request whose `Host` (HTTP/1.1) or `:authority` (HTTP/2) holds '_' with
+# its own 400 before routing, whatever frontends exist — a hostname-less catch-all, a named host spelling the very
+# name, a `*.` host covering it — over HTTP/1.1, cleartext HTTP/2 by prior knowledge and HTTPS? Prompted by the
+# test cluster's GRPCRouteRequestHeaderModifier run (2026-12-03, same image), where every gRPC call dialled with
+# :authority `gateway_api_conformance.echo_basic.grpcecho.GrpcEcho` got Sōzu's 400. As controls: what a request
+# target that is not valid UTF-8 gets over HTTP/1.1 and over HTTP/2.
+# Source read (Sōzu 2.3.7, bca9c3f): `hostname_and_port` (lib/src/protocol/kawa_h1/parser.rs:182) takes the host
+# with `take_while(is_hostname_char)` and fails on whatever is left but a `:port`; `is_hostname_char` admits ASCII
+# letters, digits, '-' and '.', plus '_' alone under the `tolerant-http1-parser` feature (parser.rs:156-180), so an
+# IPv6 literal (`[`) fails in both builds. `frontend_from_request` (lib/src/http.rs:1083, lib/src/https.rs:1364)
+# calls it on every request's authority, and the mux maps its `HostParse` / `InvalidCharsAfterHost` to a 400
+# (lib/src/protocol/mux/mod.rs:4001-4013), on the H1 and H2 paths of both listener kinds. On HTTPS the SNI binding
+# check runs before it (mux/router.rs:1113-1211): when a certificate names the SNI, the authority must be one of that
+# certificate's names (else 421); when none does, Sōzu serves its built-in default certificate and the check falls
+# back to authority == SNI (lib/src/https.rs:675-687, router.rs:1162-1170). The Dockerfile builds
+# `--no-default-features --features jemallocator,crypto-ring`, without the feature, and the image's banner says so
+# (below). The feature maps to kawa's `tolerant-parsing` (lib/Cargo.toml:133), which only admits 0xA0-0xFF in
+# tokens and targets; '_' is a token and target byte in both kawa modes. The editor keeps the request target only
+# if it is valid UTF-8 (lib/src/protocol/kawa_h1/editor.rs:1395-1398); otherwise routing gets `NoPath` (:2435),
+# which the mux answers 503 as an "unexpected RetrieveClusterError variant" (mux/mod.rs:4081-4088). The HTTP/2
+# parser admits 0x80-0xFF in `:path` (mux/pkawa.rs:231-233 refuses C0 controls and DEL only).
+# Image: clevercloud/sozu:2.3.7 @sha256:662aaaa1495fd143c92d1b4363033523975fe1feb361e8b9f4d4a6b51dbc9907,
+# `sozu --version`: "sozu 2.3.7 ()" / "+jemallocator +crypto-ring -crypto-aws-lc-rs -crypto-openssl -fips -simd
+# -splice -opentelemetry -tolerant-http1-parser -logs-debug -logs-trace -unstable -tui".
+# Sōzu: docker run -d --network host --user 1000:1000 --log-opt max-size=20m, the run directory bind-mounted at
+# /run/sozu, `start -c /run/sozu/config.toml`; config = deploy/sozu/config.toml at 7edc47b (2 workers,
+# worker_automatic_restart, buffer_size 16_393, connect_timeout 2) with its listeners replaced by:
+#   HTTP  127.0.0.1:37180 (no option: the deploy default)
+#   HTTP  127.0.0.1:37181 with `h2c_prior_knowledge = true`
+#   HTTPS 127.0.0.1:37443, tls_versions TLS_V12 + TLS_V13 (`strict_sni_binding` unset: Sōzu's default, on, as
+#         the chart leaves it)
+# and one static cluster `app` (round robin, backend 127.0.0.1:37190) whose frontends are, on :37180,
+# app.example and *.wild.example at position TREE and `*` at position POST (the controller's catch-all: hostname
+# `*`, POST), all prefix `/`; on :37181, app.example (TREE) and `*` (POST). The rest is programmed over the command
+# socket with the image's own CLI (`docker exec ... sozu -c /run/sozu/config.toml`, output below): a self-signed
+# P-256 certificate naming app.example, a_b.example and under_score.example (empty chain), HTTPS frontends
+# app.example and a_b.example, and HTTP frontends under_score.example on :37180 and :37181. The main process accepts
+# every one of them, '_' included. No certificate names x_y.example or other.example, and the HTTPS listener has no
+# catch-all.
+# Backend: a Python 3.12.3 http.server on 127.0.0.1:37190 answering 200 with the Host and path it received (it reads
+# the request line as ISO-8859-1, so the two UTF-8 bytes of 'é' show as 'Ã©'); its log, at the end, holds the 14
+# controls and none of the requests whose host holds '_', '~' or an IPv6 literal.
+# Clients: curl 8.5.0 (nghttp2 1.59.0, OpenSSL 3.0.13; `-H "Host: ..."`, which curl sends as `:authority` over
+# HTTP/2, as its verbose output quoted per line shows; HTTPS with `--resolve <sni>:37443:127.0.0.1 -k`, so the SNI
+# is the URL host, and the subject of the certificate Sōzu served read from curl's verbose output); raw HTTP/1.x
+# requests from a Python socket client (status line, bytes, first body line); raw cleartext HTTP/2 requests by prior
+# knowledge from a Python socket client (literal header fields without Huffman coding, as Sōzu's own encoder sends
+# them, lib/src/protocol/mux/hpack/encoder.rs; :status, body bytes, first body line).
+# The 400 for a host with '_' is the routing-stage answer: the access log carries the parsed route
+# (`a_b.example GET /probe`) and the body Sōzu's fixed template with null parse fields (mux/answers.rs:153-159).
+# The first control section after it — a byte above 0x7F in an HTTP/1.1 target, refused by kawa's strict parser —
+# is a parse-stage 400: no route in the access log, a shorter body, and an ERROR-ACCESS `session close` line after
+# it. In the second, over HTTP/2, such a target is admitted by the parser, kept by the editor only when it is valid
+# UTF-8, and otherwise answered 503 with no path in the access log's route and the "No path given" error line.
+# Sōzu's access log lines for the refused requests follow the requests, verbatim but for the timestamp prefix.
+
+== host-underscore probe ==
+## programming over the command socket (the image's own CLI)
+$ sozu certificate add --address 127.0.0.1:37443 --certificate /run/sozu/cert.pem --certificate-chain /run/sozu/chain.pem --key /run/sozu/key.pem
+  Success: Successfully applied request to all workers
+  No content
+$ sozu frontend https add --address 127.0.0.1:37443 --hostname app.example -p / id app
+  Success: Successfully applied request to all workers
+  No content
+$ sozu frontend https add --address 127.0.0.1:37443 --hostname a_b.example -p / id app
+  Success: Successfully applied request to all workers
+  No content
+$ sozu frontend http add --address 127.0.0.1:37180 --hostname under_score.example -p / id app
+  Success: Successfully applied request to all workers
+  No content
+$ sozu frontend http add --address 127.0.0.1:37181 --hostname under_score.example -p / id app
+  Success: Successfully applied request to all workers
+  No content
+## frontends held by the main process
+$ sozu frontend list
+  Success: Successfully listed frontends
+  ┌─────────────────┬─────────────────┬─────────────────────┬───────────────────────────────────────┬────────┬──────────┬───────────────────┬──────┐
+  │ HTTP frontends  │                 │                     │                                       │        │          │                   │      │
+  ├─────────────────┼─────────────────┼─────────────────────┼───────────────────────────────────────┼────────┼──────────┼───────────────────┼──────┤
+  │ cluster_id      │ address         │ hostname            │ path                                  │ method │ position │ header_predicates │ tags │
+  ├─────────────────┼─────────────────┼─────────────────────┼───────────────────────────────────────┼────────┼──────────┼───────────────────┼──────┤
+  │ app             │ 127.0.0.1:37180 │ *.wild.example      │ PathRule { kind: Prefix, value: "/" } │ None   │ 2        │ 0                 │      │
+  ├─────────────────┼─────────────────┼─────────────────────┼───────────────────────────────────────┼────────┼──────────┼───────────────────┼──────┤
+  │ app             │ 127.0.0.1:37180 │ *                   │ PathRule { kind: Prefix, value: "/" } │ None   │ 1        │ 0                 │      │
+  ├─────────────────┼─────────────────┼─────────────────────┼───────────────────────────────────────┼────────┼──────────┼───────────────────┼──────┤
+  │ app             │ 127.0.0.1:37180 │ app.example         │ PathRule { kind: Prefix, value: "/" } │ None   │ 2        │ 0                 │      │
+  ├─────────────────┼─────────────────┼─────────────────────┼───────────────────────────────────────┼────────┼──────────┼───────────────────┼──────┤
+  │ app             │ 127.0.0.1:37180 │ under_score.example │ PathRule { kind: Prefix, value: "/" } │ None   │ 2        │ 0                 │      │
+  ├─────────────────┼─────────────────┼─────────────────────┼───────────────────────────────────────┼────────┼──────────┼───────────────────┼──────┤
+  │ app             │ 127.0.0.1:37181 │ *                   │ PathRule { kind: Prefix, value: "/" } │ None   │ 1        │ 0                 │      │
+  ├─────────────────┼─────────────────┼─────────────────────┼───────────────────────────────────────┼────────┼──────────┼───────────────────┼──────┤
+  │ app             │ 127.0.0.1:37181 │ app.example         │ PathRule { kind: Prefix, value: "/" } │ None   │ 2        │ 0                 │      │
+  ├─────────────────┼─────────────────┼─────────────────────┼───────────────────────────────────────┼────────┼──────────┼───────────────────┼──────┤
+  │ app             │ 127.0.0.1:37181 │ under_score.example │ PathRule { kind: Prefix, value: "/" } │ None   │ 2        │ 0                 │      │
+  └─────────────────┴─────────────────┴─────────────────────┴───────────────────────────────────────┴────────┴──────────┴───────────────────┴──────┘
+  ┌─────────────────┬─────────────────┬─────────────┬───────────────────────────────────────┬────────┬──────────┬───────────────────┬──────┐
+  │ HTTPS frontends │                 │             │                                       │        │          │                   │      │
+  ├─────────────────┼─────────────────┼─────────────┼───────────────────────────────────────┼────────┼──────────┼───────────────────┼──────┤
+  │ cluster_id      │ address         │ hostname    │ path                                  │ method │ position │ header_predicates │ tags │
+  ├─────────────────┼─────────────────┼─────────────┼───────────────────────────────────────┼────────┼──────────┼───────────────────┼──────┤
+  │ app             │ 127.0.0.1:37443 │ a_b.example │ PathRule { kind: Prefix, value: "/" } │ None   │ 2        │ 0                 │      │
+  ├─────────────────┼─────────────────┼─────────────┼───────────────────────────────────────┼────────┼──────────┼───────────────────┼──────┤
+  │ app             │ 127.0.0.1:37443 │ app.example │ PathRule { kind: Prefix, value: "/" } │ None   │ 2        │ 0                 │      │
+  └─────────────────┴─────────────────┴─────────────┴───────────────────────────────────────┴────────┴──────────┴───────────────────┴──────┘
+## certificates held by the main process
+$ sozu certificate list
+  Success: Successfully queried certificates from the state of main process
+   fingeprint                                                        valid not before                valide not after                domain names 
+   a566673c1b1eedb7755ac2a0334eb1d3702e7ef8209f47937570b39bc656e42b  2026-12-03T22:33:28.000000000Z  2027-01-02T22:33:28.000000000Z  app.example, a_b.example, under_score.example 
+
+## HTTP/1.1, listener 127.0.0.1:37180 (no option): frontends app.example, *.wild.example, under_score.example (TREE), * (POST)
+  control: named host (Host: app.example)                    -> HTTP/1.1 200 | backend saw Host='app.example' path='/probe'
+  control: no frontend for it, catch-all (Host: a-b.example) -> HTTP/1.1 200 | backend saw Host='a-b.example' path='/probe'
+  control: wildcard (Host: ok.wild.example)                  -> HTTP/1.1 200 | backend saw Host='ok.wild.example' path='/probe'
+  '_' in the name, catch-all would take it (Host: a_b.example) -> HTTP/1.1 400 | <html><head><meta charset='utf-8'><head><body>
+  '_' in the name, with its own named frontend (Host: under_score.example) -> HTTP/1.1 400 | <html><head><meta charset='utf-8'><head><body>
+  '_' in the label the wildcard covers (Host: x_y.wild.example) -> HTTP/1.1 400 | <html><head><meta charset='utf-8'><head><body>
+  '_' in the name, with a port (Host: a_b.example:37180)     -> HTTP/1.1 400 | <html><head><meta charset='utf-8'><head><body>
+  '_' upper case (Host: A_B.EXAMPLE)                         -> HTTP/1.1 400 | <html><head><meta charset='utf-8'><head><body>
+  '~' (an RFC 3986 reg-name char too) (Host: a~b.example)    -> HTTP/1.1 400 | <html><head><meta charset='utf-8'><head><body>
+  control: upper case, no '_' (Host: A-B.EXAMPLE)            -> HTTP/1.1 200 | backend saw Host='A-B.EXAMPLE' path='/probe'
+  IPv6 literal (Host: [::1]:37180)                           -> HTTP/1.1 400 | <html><head><meta charset='utf-8'><head><body>
+## raw HTTP/1.1 on 127.0.0.1:37180
+  origin-form, Host: a_b.example                             -> HTTP/1.1 400 Bad Request | 1499 bytes | body: <html><head><meta charset='utf-8'><head><body>
+  absolute-form http://a_b.example/probe, Host: a_b.example  -> HTTP/1.1 400 Bad Request | 1499 bytes | body: <html><head><meta charset='utf-8'><head><body>
+  control: absolute-form http://a-b.example/probe            -> HTTP/1.1 200 OK | 238 bytes | body: backend saw Host='a-b.example' path='http://a-b.example/probe'
+  HTTP/1.0, no Host header                                   -> HTTP/1.1 400 Bad Request | 1481 bytes | body: <html><head><meta charset='utf-8'><head><body>
+## cleartext HTTP/2 by prior knowledge, listener 127.0.0.1:37181 (h2c_prior_knowledge = true): app.example, under_score.example (TREE), * (POST)
+  control: named host (Host: app.example)                    -> HTTP/2 200 | backend saw Host='app.example' path='/probe' | curl sent [:authority: app.example]
+  control: no frontend for it, catch-all (Host: a-b.example) -> HTTP/2 200 | backend saw Host='a-b.example' path='/probe' | curl sent [:authority: a-b.example]
+  '_' in the name, catch-all would take it (Host: a_b.example) -> HTTP/2 400 | <html><head><meta charset='utf-8'><head><body> | curl sent [:authority: a_b.example]
+  '_' in the name, with its own named frontend (Host: under_score.example) -> HTTP/2 400 | <html><head><meta charset='utf-8'><head><body> | curl sent [:authority: under_score.example]
+  the conformance test's :authority (Host: gateway_api_conformance.echo_basic.grpcecho.GrpcEcho) -> HTTP/2 400 | <html><head><meta charset='utf-8'><head><body> | curl sent [:authority: gateway_api_conformance.echo_basic.grpcecho.GrpcEcho]
+  control: that :authority with '-' for '_' (Host: gateway-api-conformance.echo-basic.grpcecho.GrpcEcho) -> HTTP/2 200 | backend saw Host='gateway-api-conformance.echo-basic.grpcecho.GrpcEcho' path='/probe' | curl sent [:authority: gateway-api-conformance.echo-basic.grpcecho.GrpcEcho]
+  HTTP/1.1 on the same listener, '_' (Host: a_b.example)     -> HTTP/1.1 400 | <html><head><meta charset='utf-8'><head><body>
+  HTTP/1.1 on the same listener, control (Host: a-b.example) -> HTTP/1.1 200 | backend saw Host='a-b.example' path='/probe'
+## HTTPS, listener 127.0.0.1:37443: certificate naming app.example, a_b.example, under_score.example; frontends app.example, a_b.example (TREE)
+  control: named host (--http1.1, SNI app.example, Host: app.example) -> HTTP/1.1 200 | backend saw Host='app.example' path='/probe' | served cert subject: CN=app.example
+  control: named host (--http2, SNI app.example, Host: app.example) -> HTTP/2 200 | backend saw Host='app.example' path='/probe' | served cert subject: CN=app.example
+  '_' in SNI and Host, both named by the cert and a frontend (--http1.1, SNI a_b.example, Host: a_b.example) -> HTTP/1.1 400 | <html><head><meta charset='utf-8'><head><body> | served cert subject: CN=app.example
+  '_' in SNI and :authority, both named by the cert and a frontend (--http2, SNI a_b.example, Host: a_b.example) -> HTTP/2 400 | <html><head><meta charset='utf-8'><head><body> | served cert subject: CN=app.example
+  SNI app.example, Host with '_' the cert names (--http1.1, SNI app.example, Host: a_b.example) -> HTTP/1.1 400 | <html><head><meta charset='utf-8'><head><body> | served cert subject: CN=app.example
+  SNI app.example, :authority with '_' the cert names (--http2, SNI app.example, Host: a_b.example) -> HTTP/2 400 | <html><head><meta charset='utf-8'><head><body> | served cert subject: CN=app.example
+  control: SNI app.example, Host the cert does not name (--http1.1, SNI app.example, Host: other.example) -> HTTP/1.1 421 | <html><head><meta charset='utf-8'><head><body> | served cert subject: CN=app.example
+  control: SNI app.example, :authority the cert does not name (--http2, SNI app.example, Host: other.example) -> HTTP/2 421 | <html><head><meta charset='utf-8'><head><body> | served cert subject: CN=app.example
+  '_' in SNI and Host, no certificate names it (--http1.1, SNI x_y.example, Host: x_y.example) -> HTTP/1.1 400 | <html><head><meta charset='utf-8'><head><body> | served cert subject: C=FR; CN=lolcatho.st
+  '_' in SNI and :authority, no certificate names it (--http2, SNI x_y.example, Host: x_y.example) -> HTTP/2 400 | <html><head><meta charset='utf-8'><head><body> | served cert subject: C=FR; CN=lolcatho.st
+  control: SNI and Host no certificate names, no frontend (--http1.1, SNI other.example, Host: other.example) -> HTTP/1.1 404 | <html><head><meta charset='utf-8'><head><body> | served cert subject: C=FR; CN=lolcatho.st
+
+## Sōzu's whole answer to the first refused request, sent again (curl -si --http1.1 -H 'Host: a_b.example' http://127.0.0.1:37180/probe, CR stripped)
+  HTTP/1.1 400 Bad Request
+  Cache-Control: no-cache
+  Connection: close
+  Sozu-Id: 01M8Z240Q8YFRFYZPRBDMPMKX6
+  
+  <html><head><meta charset='utf-8'><head><body>
+  <style>pre{background:#EEE;padding:10px;border:1px solid #AAA;border-radius: 5px;}</style>
+  <h1>400 Bad Request</h1>
+  <pre>
+  {
+      "status_code": 400,
+      "route": "GET a_b.example/probe",
+      "request_id": "01M8Z240Q8YFRFYZPRBDMPMKX6",
+      "parsing_phase": "Error",
+      "successfully_parsed": null,
+      "partially_parsed": null,
+      "invalid": null
+  }
+  </pre>
+  <p>Request could not be parsed. </p>
+  <div id=details hidden=true>
+  <p>While parsing Error, this was reported as invalid:</p>
+  <pre>
+  <span id=p1 style='background:rgba(0,255,0,0.2)'></span><span id=p2 style='background:rgba(255,255,0,0.2)'></span><span id=p3 style='background:rgba(255,0,0,0.2)'></span>
+  </pre>
+  </div>
+  <script>
+  function display(id, chunks) {
+      let [start, end] = chunks.split(' … ');
+      let dec = new TextDecoder('utf8');
+      let decode = chunk => dec.decode(new Uint8Array(chunk.split(' ').filter(e => e).map(e => parseInt(e, 16))));
+      document.getElementById(id).innerText = JSON.stringify(end ? `${decode(start)} […] ${decode(end)}` : `${decode(start)}`).slice(1,-1);
+  }
+  let p1 = null;
+  let p2 = null;
+  let p3 = null;
+  if (p1 !== null) {
+      document.getElementById('details').hidden=false;
+      display('p1', p1);display('p2', p2);display('p3', p3);
+  }
+  </script>
+  <footer>This is an automatic answer by Sōzu.</footer></body></html>
+
+## control: a byte above 0x7F in an HTTP/1.1 request target on 127.0.0.1:37180 (raw Python client)
+  HTTP/1.1 target GET /probe/caf\xc3\xa9, Host: a-b.example  -> HTTP/1.1 400 Bad Request | 1478 bytes | body: <html><head><meta charset='utf-8'><head><body>
+  HTTP/1.1 target GET /probe/\xa9, Host: a-b.example         -> HTTP/1.1 400 Bad Request | 1478 bytes | body: <html><head><meta charset='utf-8'><head><body>
+  HTTP/1.1 target GET /probe/\xff, Host: a-b.example         -> HTTP/1.1 400 Bad Request | 1478 bytes | body: <html><head><meta charset='utf-8'><head><body>
+  HTTP/1.1 target GET /probe/caf%C3%A9, Host: a-b.example    -> HTTP/1.1 200 OK | 230 bytes | body: backend saw Host='a-b.example' path='/probe/caf%C3%A9'
+  whole answer to GET /probe/\xa9, sent again, first 25 lines (CR stripped):
+    HTTP/1.1 400 Bad Request
+    Cache-Control: no-cache
+    Connection: close
+    Sozu-Id: 01M8Z240SPWCJWH9KGXBBJGAJ6
+    
+    <html><head><meta charset='utf-8'><head><body>
+    <style>pre{background:#EEE;padding:10px;border:1px solid #AAA;border-radius: 5px;}</style>
+    <h1>400 Bad Request</h1>
+    <pre>
+    {
+        "status_code": 400,
+        "route": "",
+        "request_id": "01M8Z240SPWCJWH9KGXBBJGAJ6",
+        "parsing_phase": "Error",
+        "successfully_parsed": null,
+        "partially_parsed": null,
+        "invalid": null
+    }
+    </pre>
+    <p>Request could not be parsed. </p>
+    <div id=details hidden=true>
+    <p>While parsing Error, this was reported as invalid:</p>
+    <pre>
+    <span id=p1 style='background:rgba(0,255,0,0.2)'></span><span id=p2 style='background:rgba(255,255,0,0.2)'></span><span id=p3 style='background:rgba(255,0,0,0.2)'></span>
+    </pre>
+
+## control: the same bytes in an HTTP/2 :path on 127.0.0.1:37181, prior knowledge (raw Python client)
+  :path /probe, :authority a-b.example                       -> HTTP/2 200 | 45 body bytes | end of stream | body: backend saw Host='a-b.example' path='/probe'
+  :path /probe/caf\xc3\xa9, :authority a-b.example           -> HTTP/2 200 | 53 body bytes | end of stream | body: backend saw Host='a-b.example' path='/probe/cafÃ©'
+  :path /probe/\xa9, :authority a-b.example                  -> HTTP/2 503 | 424 body bytes | end of stream | body: <html><head><meta charset='utf-8'><head><body>
+  :path /probe/\xff, :authority a-b.example                  -> HTTP/2 503 | 424 body bytes | end of stream | body: <html><head><meta charset='utf-8'><head><body>
+  :path /probe/\x80, :authority a-b.example                  -> HTTP/2 503 | 424 body bytes | end of stream | body: <html><head><meta charset='utf-8'><head><body>
+  Sōzu's error log for them (docker logs, timestamp prefix cut):
+    ERROR WRK-00	MUX	 >>> unexpected RetrieveClusterError variant: No path given
+    ERROR WRK-00	MUX	 >>> unexpected RetrieveClusterError variant: No path given
+    ERROR WRK-00	MUX	 >>> unexpected RetrieveClusterError variant: No path given
+
+## Sōzu's access log, every 400, 404, 421 and 503 of the run (docker logs, timestamp prefix cut)
+  INFO-ACCESS  WRK-00	[01M8Z2404HD30XJ6G06BT790KV 01M8Z2404HMJZ88XZP79B34M8J - -] 127.0.0.1:45416 - 231μs/141μs/-/27μs/- 79 1499 [user-agent=curl/8.5.0] None http a_b.example GET /probe 400 | H1::Complete
+  INFO-ACCESS  WRK-01	[01M8Z24055NCPZYX2E5T9MP5PF 01M8Z24055BQ5CRTMVCKMRA07G - -] 127.0.0.1:45418 - 361μs/252μs/-/37μs/- 87 1507 [user-agent=curl/8.5.0] None http under_score.example GET /probe 400 | H1::Complete
+  INFO-ACCESS  WRK-01	[01M8Z2405R9WK9M4A34AX6GERE 01M8Z2405RP9H3YB06WQPE4SMG - -] 127.0.0.1:45428 - 363μs/263μs/-/45μs/- 84 1504 [user-agent=curl/8.5.0] None http x_y.wild.example GET /probe 400 | H1::Complete
+  INFO-ACCESS  WRK-01	[01M8Z2406E1TMF7564G6THPGFT 01M8Z2406EC3NAFKCGHHJRW3AB - -] 127.0.0.1:45440 - 328μs/237μs/-/39μs/- 85 1505 [user-agent=curl/8.5.0] None http a_b.example:37180 GET /probe 400 | H1::Complete
+  INFO-ACCESS  WRK-01	[01M8Z24070KGYB9G3F22CPJ766 01M8Z240703QWG62KN4T6Y496G - -] 127.0.0.1:45448 - 215μs/118μs/-/44μs/- 79 1499 [user-agent=curl/8.5.0] None http A_B.EXAMPLE GET /probe 400 | H1::Complete
+  INFO-ACCESS  WRK-01	[01M8Z2407BNRPNXM2S69MX24WM 01M8Z2407B5WT4EPTPNSHWMA1C - -] 127.0.0.1:45464 - 116μs/74μs/-/30μs/- 79 1499 [user-agent=curl/8.5.0] None http a~b.example GET /probe 400 | H1::Complete
+  INFO-ACCESS  WRK-01	[01M8Z24085SM86FRV7DRJF9ZE9 01M8Z240858VF4MG7109NA7124 - -] 127.0.0.1:45482 - 138μs/87μs/-/27μs/- 79 1499 [user-agent=curl/8.5.0] None http [::1]:37180 GET /probe 400 | H1::Complete
+  INFO-ACCESS  WRK-00	[01M8Z240918M2JY04JXK5DDTR4 01M8Z24091M32R97PTJCVG2CY0 - -] 127.0.0.1:45484 - 93μs/59μs/-/21μs/- 42 1499 [] None http a_b.example GET /probe 400 | H1::Complete
+  INFO-ACCESS  WRK-00	[01M8Z2409JFY46C8AKNNG2H9N4 01M8Z2409JR0DBXJSNR5ZNXCYF - -] 127.0.0.1:45498 - 105μs/74μs/-/15μs/- 60 1499 [] None http a_b.example GET /probe 400 | H1::Complete
+  INFO-ACCESS  WRK-01	[01M8Z240AWGYDYTCS00SHR9704 01M8Z240AWPRRA53GZ1KVA9XWP - -] 127.0.0.1:45510 - 147μs/0ns/-/16μs/- 23 1481 [] None http - GET /probe 400 | H1::Complete
+  INFO-ACCESS  WRK-01	[01M8Z240CA3FCR3M94PK2NNC0X 01M8Z240CA1SDRY5ZSRWBNBHVT - -] 127.0.0.1:53052 - 191μs/128μs/-/34μs/- 116 1742 [user-agent=curl/8.5.0] None http a_b.example GET /probe 400 | H2::Complete
+  INFO-ACCESS  WRK-00	[01M8Z240CSQQ3Q5ZKC3T8ASYMZ 01M8Z240CSSX9QDWDEK8PN9ZKY - -] 127.0.0.1:53064 - 69μs/48μs/-/14μs/- 122 1750 [user-agent=curl/8.5.0] None http under_score.example GET /probe 400 | H2::Complete
+  INFO-ACCESS  WRK-01	[01M8Z240DA04TYBMCGSTQFWZFT 01M8Z240DAFKKCEWGAK8YFZW82 - -] 127.0.0.1:53074 - 209μs/132μs/-/30μs/- 145 1783 [user-agent=curl/8.5.0] None http gateway_api_conformance.echo_basic.grpcecho.GrpcEcho GET /probe 400 | H2::Complete
+  INFO-ACCESS  WRK-01	[01M8Z240EZX4BXC03Y6SE3DNRC 01M8Z240EZRPDTV6FMRNJEE104 - -] 127.0.0.1:53090 - 168μs/114μs/-/61μs/- 79 1499 [user-agent=curl/8.5.0] None http a_b.example GET /probe 400 | H1::Complete
+  INFO-ACCESS  WRK-01	[01M8Z240H5R1X8A4H2FTYCD590 01M8Z240H1PTRZ1C0RKFZZDRJY - -] 127.0.0.1:56890 - 127μs/77μs/-/44μs/- 79 1499 [user-agent=curl/8.5.0] None https a_b.example GET /probe 400 | H1::Complete
+  INFO-ACCESS  WRK-01	[01M8Z240HTREB4D9P9S3BZ7E50 01M8Z240HTJ6PSCPF9VP0Y8BFM - -] 127.0.0.1:56898 - 114μs/80μs/-/22μs/- 107 1742 [user-agent=curl/8.5.0] None https a_b.example GET /probe 400 | H2::Complete
+  INFO-ACCESS  WRK-00	[01M8Z240J753E0Z36PA3RZ56SX 01M8Z240J4SFYHNBZ7J7VJB3QX - -] 127.0.0.1:56904 - 134μs/65μs/-/41μs/- 79 1499 [user-agent=curl/8.5.0] None https a_b.example GET /probe 400 | H1::Complete
+  INFO-ACCESS  WRK-01	[01M8Z240JZD3WZE6WDPNC0JP2K 01M8Z240JZ68ARA8T63BQ5QAA9 - -] 127.0.0.1:56914 - 246μs/168μs/-/64μs/- 107 1742 [user-agent=curl/8.5.0] None https a_b.example GET /probe 400 | H2::Complete
+  INFO-ACCESS  WRK-01	[01M8Z240KY0BTT5M67VK1P6WCV 01M8Z240KTNQC7W9SEG9CM05XN - -] 127.0.0.1:56928 - 210μs/131μs/-/50μs/- 81 652 [user-agent=curl/8.5.0] None https other.example GET /probe 421 | H1::Complete
+  INFO-ACCESS  WRK-01	[01M8Z240MJCQNNTGRCF9SJT5JC 01M8Z240MJKRXBJF846FNSW2ES - -] 127.0.0.1:56940 - 228μs/164μs/-/43μs/- 109 729 [user-agent=curl/8.5.0] None https other.example GET /probe 421 | H2::Complete
+  INFO-ACCESS  WRK-01	[01M8Z240NSPJJBCNM1XKPNJ210 01M8Z240NED7BXBDYYXE0QBTDB - -] 127.0.0.1:56950 - 228μs/42μs/-/57μs/- 79 1499 [user-agent=curl/8.5.0] None https x_y.example GET /probe 400 | H1::Complete
+  INFO-ACCESS  WRK-00	[01M8Z240PJGAMEYM3D3AW3Y2A7 01M8Z240PJR8QD9SFS8XTDY6GK - -] 127.0.0.1:56958 - 168μs/114μs/-/37μs/- 108 1742 [user-agent=curl/8.5.0] None https x_y.example GET /probe 400 | H2::Complete
+  INFO-ACCESS  WRK-01	[01M8Z240Q0SE821WM0H9YD8M97 01M8Z240PW0QYKKAWF3PMXV90F - -] 127.0.0.1:56974 - 94μs/31μs/-/18μs/- 81 474 [user-agent=curl/8.5.0] None https other.example GET /probe 404 | H1::Complete
+  INFO-ACCESS  WRK-01	[01M8Z240Q8CYNCBZMCV0VEN497 01M8Z240Q8YFRFYZPRBDMPMKX6 - -] 127.0.0.1:45516 - 60μs/39μs/-/13μs/- 79 1499 [user-agent=curl/8.5.0] None http a_b.example GET /probe 400 | H1::Complete
+  INFO-ACCESS  WRK-00	[01M8Z240QNMDBTQ18F0WAM49SW 01M8Z240QNYGFT9X1EHCF9C87R - -] 127.0.0.1:45528 - 111μs/0ns/-/15μs/- 48 1478 [] None http - - - 400 | H1::Complete
+  ERROR-ACCESS WRK-00	[01M8Z240QNMDBTQ18F0WAM49SW 01M8Z240QNYGFT9X1EHCF9C87R - -] 127.0.0.1:45528 - 539μs/27μs/-/15μs/- 0 0 [] None http - - - 400 | session close
+  INFO-ACCESS  WRK-01	[01M8Z240R9GXF5PSKKNXESFV9D 01M8Z240R98VPHQQ6Q4V9BJ5K7 - -] 127.0.0.1:45530 - 61μs/0ns/-/23μs/- 44 1478 [] None http - - - 400 | H1::Complete
+  ERROR-ACCESS WRK-01	[01M8Z240R9GXF5PSKKNXESFV9D 01M8Z240R98VPHQQ6Q4V9BJ5K7 - -] 127.0.0.1:45530 - 1036μs/11μs/-/23μs/- 0 0 [] None http - - - 400 | session close
+  INFO-ACCESS  WRK-01	[01M8Z240RRJFGFM9517MEKV7RC 01M8Z240RRM04N3Q5K1J21AXWP - -] 127.0.0.1:45540 - 78μs/0ns/-/15μs/- 44 1478 [] None http - - - 400 | H1::Complete
+  ERROR-ACCESS WRK-01	[01M8Z240RRJFGFM9517MEKV7RC 01M8Z240RRM04N3Q5K1J21AXWP - -] 127.0.0.1:45540 - 560μs/5624ns/-/15μs/- 0 0 [] None http - - - 400 | session close
+  INFO-ACCESS  WRK-01	[01M8Z240SP9EAD47V21MTVKA8R 01M8Z240SPWCJWH9KGXBBJGAJ6 - -] 127.0.0.1:45556 - 81μs/0ns/-/20μs/- 44 1478 [] None http - - - 400 | H1::Complete
+  ERROR-ACCESS WRK-01	[01M8Z240SP9EAD47V21MTVKA8R 01M8Z240SPWCJWH9KGXBBJGAJ6 - -] 127.0.0.1:45556 - 531μs/5957ns/-/20μs/- 0 0 [] None http - - - 400 | session close
+  INFO-ACCESS  WRK-00	[01M8Z240VFMXXY8P7DVBCCV287 01M8Z240VFKXBEH86P5RX0KRHZ - -] 127.0.0.1:53110 - 133μs/105μs/-/20μs/- 118 672 [] None http a-b.example GET - 503 | H2::Complete
+  INFO-ACCESS  WRK-00	[01M8Z240W0XX9SW3ZFH8XE41QW 01M8Z240W0TY9QRY7SP7PGNQTW - -] 127.0.0.1:53124 - 106μs/79μs/-/14μs/- 118 672 [] None http a-b.example GET - 503 | H2::Complete
+  INFO-ACCESS  WRK-00	[01M8Z240WQR5NC5VC4HMEE6RC1 01M8Z240WQCS0FDEAHT4SQGYW8 - -] 127.0.0.1:53140 - 122μs/93μs/-/22μs/- 118 672 [] None http a-b.example GET - 503 | H2::Complete
+
+## backend log, every request that reached it (stderr of the Python backend)
+  backend: "GET /probe HTTP/1.1" 200 - Host='app.example'
+  backend: "GET /probe HTTP/1.1" 200 - Host='a-b.example'
+  backend: "GET /probe HTTP/1.1" 200 - Host='ok.wild.example'
+  backend: "GET /probe HTTP/1.1" 200 - Host='A-B.EXAMPLE'
+  backend: "GET http://a-b.example/probe HTTP/1.1" 200 - Host='a-b.example'
+  backend: "GET /probe HTTP/1.1" 200 - Host='app.example'
+  backend: "GET /probe HTTP/1.1" 200 - Host='a-b.example'
+  backend: "GET /probe HTTP/1.1" 200 - Host='gateway-api-conformance.echo-basic.grpcecho.GrpcEcho'
+  backend: "GET /probe HTTP/1.1" 200 - Host='a-b.example'
+  backend: "GET /probe HTTP/1.1" 200 - Host='app.example'
+  backend: "GET /probe HTTP/1.1" 200 - Host='app.example'
+  backend: "GET /probe/caf%C3%A9 HTTP/1.1" 200 - Host='a-b.example'
+  backend: "GET /probe HTTP/1.1" 200 - Host='a-b.example'
+  backend: "GET /probe/cafÃ© HTTP/1.1" 200 - Host='a-b.example'
+
+cleanup: container and backend removed
+== done
