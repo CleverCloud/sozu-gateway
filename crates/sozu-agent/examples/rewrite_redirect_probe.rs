@@ -2,7 +2,8 @@
 //! `rewrite_path`, on the forwarding path and under each redirect policy.
 //! First written against 2.2.0; the later cases (`prefix-cap3*`, `exact-cap`,
 //! `redirect-path-query*`, `hdr-host-*`, `*-crlf`) were added for the 2.3.2
-//! bump and run against 2.2.1 and 2.3.2 alike.
+//! bump and run against 2.2.1 and 2.3.2 alike, and the `redirect-port-*` ones,
+//! a request on a port that is not the scheme's own, against 2.3.7.
 //!
 //! Two questions the project has been answering from the proto's doc comments
 //! rather than from the wire, and both gate a user-visible feature:
@@ -62,6 +63,8 @@ fn env_or(key: &str, default: &str) -> String {
 /// One scenario: a hostname, the frontend fields under test, and what we want
 /// to learn from the answer.
 struct Case {
+    /// The frontend's hostname. A `:port` suffix goes into the request's
+    /// `Host` line only, as a client dialling that port writes it.
     host: &'static str,
     question: &'static str,
     redirect: RedirectPolicy,
@@ -513,6 +516,113 @@ const CASES: &[Case] = &[
         headers: &[],
         send: &[],
     },
+    Case {
+        host: "redirect-port-unset.probe:8080",
+        question: "no rewrite_port, the request on port 8080 (Host carries :8080): does the Location keep \
+                   the client's port? The Gateway API keeps a listener's port when a redirect names \
+                   neither scheme nor port",
+        redirect: RedirectPolicy::Found,
+        scheme: RedirectScheme::UseSame,
+        rewrite_host: Some("example.org"),
+        rewrite_path: None,
+        rewrite_port: None,
+        path: None,
+        target: None,
+        headers: &[],
+        send: &[],
+    },
+    Case {
+        host: "redirect-port-bare.probe:8080",
+        question: "same, with no rewrite at all: the request's own host, its port stripped or kept?",
+        redirect: RedirectPolicy::Found,
+        scheme: RedirectScheme::UseSame,
+        rewrite_host: None,
+        rewrite_path: None,
+        rewrite_port: None,
+        path: None,
+        target: None,
+        headers: &[],
+        send: &[],
+    },
+    Case {
+        host: "redirect-port-listener.probe:8080",
+        question: "rewrite_port=8080 beside rewrite_host, the request on 8080: the port the builder now sends",
+        redirect: RedirectPolicy::Found,
+        scheme: RedirectScheme::UseSame,
+        rewrite_host: Some("example.org"),
+        rewrite_path: None,
+        rewrite_port: Some(8080),
+        path: None,
+        target: None,
+        headers: &[],
+        send: &[],
+    },
+    Case {
+        host: "redirect-port-same-host.probe:8080",
+        question: "rewrite_port=8080 and no rewrite_host: the request's host, its port stripped, then 8080",
+        redirect: RedirectPolicy::Found,
+        scheme: RedirectScheme::UseSame,
+        rewrite_host: None,
+        rewrite_path: None,
+        rewrite_port: Some(8080),
+        path: None,
+        target: None,
+        headers: &[],
+        send: &[],
+    },
+    Case {
+        host: "redirect-port-80.probe:8080",
+        question: "rewrite_port=80 on an http Location: written or left out?",
+        redirect: RedirectPolicy::Found,
+        scheme: RedirectScheme::UseSame,
+        rewrite_host: Some("example.org"),
+        rewrite_path: None,
+        rewrite_port: Some(80),
+        path: None,
+        target: None,
+        headers: &[],
+        send: &[],
+    },
+    Case {
+        host: "redirect-port-https-443.probe:8080",
+        question: "USE_HTTPS with rewrite_port=443: left out? The omission must follow the Location's scheme, \
+                   not the listener's",
+        redirect: RedirectPolicy::Found,
+        scheme: RedirectScheme::UseHttps,
+        rewrite_host: Some("example.org"),
+        rewrite_path: None,
+        rewrite_port: Some(443),
+        path: None,
+        target: None,
+        headers: &[],
+        send: &[],
+    },
+    Case {
+        host: "redirect-port-https-80.probe:8080",
+        question: "USE_HTTPS with rewrite_port=80: 80 is not https's own port, so it must be written",
+        redirect: RedirectPolicy::Found,
+        scheme: RedirectScheme::UseHttps,
+        rewrite_host: Some("example.org"),
+        rewrite_path: None,
+        rewrite_port: Some(80),
+        path: None,
+        target: None,
+        headers: &[],
+        send: &[],
+    },
+    Case {
+        host: "redirect-port-http-443.probe:8080",
+        question: "USE_HTTP with rewrite_port=443: 443 is not http's own port, so it must be written",
+        redirect: RedirectPolicy::Found,
+        scheme: RedirectScheme::UseHttp,
+        rewrite_host: Some("example.org"),
+        rewrite_path: None,
+        rewrite_port: Some(443),
+        path: None,
+        target: None,
+        headers: &[],
+        send: &[],
+    },
 ];
 
 /// The prefix rule `ir::PathMatch::sozu_rule` emits for `/foo` today.
@@ -588,6 +698,12 @@ fn apply(channel: &mut Channel<Request, Response>, label: &str, req: Request) ->
             }
         }
     }
+}
+
+/// The frontend hostname of a case's `host`: without the port its `Host` line
+/// carries.
+fn frontend_host(host: &str) -> &str {
+    host.split_once(':').map_or(host, |(name, _)| name)
 }
 
 /// Send one request through Sōzu and return the raw response (headers + body).
@@ -702,7 +818,7 @@ fn main() -> Result<()> {
         let front = RequestHttpFrontend {
             cluster_id: Some(cluster_id.to_string()),
             address: http_bind.into(),
-            hostname: case.host.to_string(),
+            hostname: frontend_host(case.host).to_string(),
             path: match case.path {
                 Some((kind, value)) => PathRule {
                     kind: kind as i32,

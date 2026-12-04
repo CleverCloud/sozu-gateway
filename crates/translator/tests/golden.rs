@@ -1702,6 +1702,47 @@ fn reconcile_redirect_only_frontend_folds() {
     assert_eq!(reqs.len(), 1);
 }
 
+/// A redirect whose `Location` port changes is sent again: `rewrite_port` is
+/// part of the frontend Sōzu holds, so a shadow from before the builder gave
+/// a listener's redirects its port diffs onto the new one rather than to
+/// nothing, the removal first as for any frontend changed in place. Both ways.
+#[test]
+fn a_redirect_port_change_sends_the_frontend_again() {
+    let redirect = |port: Option<u16>| {
+        let mut f = frontend(
+            "app.example.com",
+            ir::PathMatch::Prefix("/".into()),
+            "x",
+            false,
+        );
+        f.cluster_id = None;
+        f.filters.redirect = Some(ir::Redirect {
+            scheme: None,
+            status: ir::RedirectStatus::Found,
+            hostname: Some("example.org".into()),
+            path: None,
+            port,
+        });
+        ir::Ir {
+            frontends: vec![f],
+            ..Default::default()
+        }
+    };
+    for (from, to) in [(None, Some(8080)), (Some(8080), None)] {
+        let reqs = tr::reconcile(&redirect(from), &redirect(to)).expect("reconcile");
+        assert_eq!(reqs.len(), 2, "{}", dump(&reqs));
+        let Some(RequestType::RemoveHttpFrontend(removed)) = &reqs[0].request_type else {
+            panic!("the removal comes first: {}", dump(&reqs));
+        };
+        assert_eq!(removed.rewrite_port, from.map(u32::from));
+        let (https, added) = added_frontend(&reqs[1]).expect("then the add");
+        assert!(!https);
+        assert_eq!(added.rewrite_port, to.map(u32::from));
+        assert_eq!(added.rewrite_host.as_deref(), Some("example.org"));
+        assert_eq!(added.redirect_scheme, None, "the request's own scheme");
+    }
+}
+
 #[test]
 fn cluster_connection_limit_maps_to_request() {
     let mut c = cluster("app", ir::LbAlgorithm::RoundRobin, false);

@@ -40,6 +40,27 @@ this controller included, updates that status in between, the controller reads
 it again and merges into it, up to three attempts. Beyond removing leftovers
 you do not want, nothing to do.
 
+## A redirect keeps the port of its listener
+
+A `RequestRedirect` that sets neither `scheme` nor `port` now sends the client
+back to the port of the Gateway listener the request came in on, as the
+Gateway API requires: on an HTTP listener declared at 8080, the `Location`
+names `:8080`. It used to name no port at all, which sent the client to 80
+(443 on an HTTPS listener). Every other redirect is programmed exactly as
+before: those on listeners declared at 80 (HTTP) and 443 (HTTPS), and those
+that set a `scheme` or a `port`.
+
+Nothing to do. On the first reconcile after the upgrade, each redirect that
+changes — no `scheme`, no `port`, on a listener declared at another port — is
+removed and added again in one batch, the removal first. Sōzu then holds it
+after every rule it added before: where its path and another rule without a
+method on the same hostname and listener both match a request (a
+`PathPrefix /foo` redirect and an `Exact /foo/bar` route, say), which of the
+two Sōzu serves follows the order it added them
+([#80](https://github.com/CleverCloud/sozu-gateway/issues/80)), as after any
+edit of that redirect. A downgrade re-sends them the other way and needs no
+Sōzu restart.
+
 ## Sōzu 2.3.7
 
 The chart deploys Sōzu 2.3.7 and the controller links the matching command library.

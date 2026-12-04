@@ -1237,9 +1237,15 @@ fn attach_rule(
                 // the route attaches on a different listener, not a problem.
                 continue;
             }
-            let (Some(bind), Some(protocol)) = (l.bind, l.protocol) else {
-                continue; // unreachable: a programmed listener resolved both
+            let (Some(bind), Some(protocol), Ok(port)) =
+                (l.bind, l.protocol, u16::try_from(l.port))
+            else {
+                // unreachable: a programmed listener resolved its bind and
+                // protocol from the exposure entry its port matched
+                continue;
             };
+            let tls = protocol == ListenerProtocol::Https;
+            let listener_filters = filters_on_listener(&filters, tls, port);
             for hostname in hosts {
                 // Checked on the name actually emitted, not on the route's
                 // spelling: the intersection with a wildcard listener can be
@@ -1257,8 +1263,8 @@ fn attach_rule(
                         path: path.clone(),
                         method: method.clone(),
                         cluster_id: cluster_id.clone(),
-                        tls: protocol == ListenerProtocol::Https,
-                        filters: filters.clone(),
+                        tls,
+                        filters: listener_filters.clone(),
                         listener: bind,
                         header_matches: header_matches.clone(),
                         // The Gateway API matches a path, never its query.
@@ -1427,12 +1433,40 @@ fn header_matches(
 /// A rule's parsed filters, plus whether one of them makes the rule
 /// unprogrammable.
 struct ParsedFilters {
+    /// The rule's filters before a listener is known: a redirect's `port` is
+    /// the one the rule names, if any, but for the well-known port of its own
+    /// `scheme`. A frontend carries [`filters_on_listener`] of these.
     filters: ir::FrontendFilters,
     /// A filter that determines the *response* could not be honoured. Dropping
     /// just that sub-field and programming the rest would answer requests with
     /// something the route author never asked for, so the whole rule is skipped
     /// (`Accepted=False`, `UnsupportedValue`) instead.
     unprogrammable: bool,
+}
+
+/// `filters` as a frontend on one listener carries them. A redirect naming
+/// neither `scheme` nor `port` keeps the request's scheme and, as the Gateway
+/// API derives it (`HTTPRequestRedirectFilter.port`), the port of the listener
+/// the request came in on. Sōzu derives neither: it strips the port from the
+/// request's authority and writes back `rewrite_port` alone, leaving out the
+/// well-known port of the `Location`'s scheme (measured on 2.3.7, PROTOCOL.md
+/// §13), so a redirect on a listener at 8080 sent clients to port 80. That
+/// port is set here, `port` being the one the listener's Gateway declared —
+/// the exposure entry's advertised port, never the bind Sōzu listens on in the
+/// Pod — and only off the well-known port of the listener's scheme (80 for
+/// HTTP, 443 for HTTPS): there the `Location` was already right, and the
+/// frontend stays the one Sōzu holds, its place in Sōzu's rule order
+/// included (#80). Every other redirect's port is the rule's own, or the
+/// well-known one of its `scheme`, as [`parse_filters`] settled it.
+fn filters_on_listener(filters: &ir::FrontendFilters, tls: bool, port: u16) -> ir::FrontendFilters {
+    let mut filters = filters.clone();
+    if let Some(redirect) = filters.redirect.as_mut() {
+        let well_known = if tls { 443 } else { 80 };
+        if redirect.scheme.is_none() && redirect.port.is_none() && port != well_known {
+            redirect.port = Some(port);
+        }
+    }
+    filters
 }
 
 /// Append a non-empty header value, removing previous occurrences for `set`.
@@ -1702,9 +1736,11 @@ fn parse_filters(
             }
             HttpRouteRulesFiltersType::RequestRedirect => {
                 if let Some(r) = &filter.request_redirect {
-                    // `Unknown` folds to None, which the scheme-less branch
-                    // below then refuses: a scheme this build cannot name is
-                    // not a scheme it may guess at.
+                    // `Unknown` folds to None: the scheme-less guard below
+                    // refuses it only when no other target is set; beside a
+                    // hostname, path or port the redirect is served as if
+                    // the rule named no scheme (the Gateway API asks for
+                    // `Accepted: False` / `UnsupportedValue` instead).
                     let scheme = r.scheme.as_ref().and_then(|s| match s {
                         HttpRouteRulesFiltersRequestRedirectScheme::Http => Some(ir::Scheme::Http),
                         HttpRouteRulesFiltersRequestRedirectScheme::Https => {
@@ -1804,6 +1840,8 @@ fn parse_filters(
                         continue;
                     }
 
+                    // With neither a scheme nor a port, the port is the
+                    // listener's, settled per listener (`filters_on_listener`).
                     let port = match r.port {
                         None => None,
                         Some(p) => match u16::try_from(p) {
@@ -1826,7 +1864,10 @@ fn parse_filters(
                     // Every target unset means the `Location` is the request's
                     // own scheme, host and path — a redirect to itself, which
                     // the client follows forever. Nothing about that is
-                    // expressible *or* desirable, so it stays refused.
+                    // expressible *or* desirable, so it stays refused. This
+                    // reads the rule as written: a target that equals the
+                    // request's own value on one listener (`port: 80` on an
+                    // HTTP listener at 80) is the author's, and served.
                     if scheme.is_none() && hostname.is_none() && path.is_none() && port.is_none() {
                         refuse(
                             "RequestRedirect that changes nothing (it would redirect to itself)",
