@@ -11,15 +11,45 @@ import sys
 import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
-UPSTREAM = "ca6c2a65454737236fb7a937bd9b17e42b07e9de"
+UPSTREAM = "e26d183dbbc1bb782b78addbd26faba03955c152"
+SUITE_VERSION = "v1.7.0"
 RUN_NAMESPACE = "sozu-gateway-conformance"
 OWNER = "conformance.sozu.io/run-id"
-# The only cluster-scoped fixture in the pinned suite. Namespace annotations
-# do not establish ownership of it, so outer cleanup must never delete it.
+# The suite deletes whole fixture namespaces: the base ones and those of the
+# ListenerSet tests. The runner's catalog lists every one the pinned manifests
+# declare, and a run stops before the suite if any escapes these prefixes.
+FIXTURE_NAMESPACE_PREFIXES = ("gateway-conformance-", "gateway-api-")
+# The only other cluster-scoped object the pinned manifests declare. Namespace
+# annotations do not establish ownership of it, so outer cleanup must never
+# delete it, and a run stops before the suite if the catalog lists any other.
 FIXTURE_GATEWAY_CLASSES = {"gatewayclass-observed-generation-bump"}
 PROFILES = "GATEWAY-HTTP,GATEWAY-TCP,GATEWAY-UDP"
-EXTENDED = ["HTTPRouteResponseHeaderModification", "HTTPRouteSchemeRedirect", "HTTPRouteMethodMatching"]
+# Claimed features: every test each one selects passed against 7edc47b on the
+# v1.7.0 suite (2026-12-01: a full run with h2c off, plus a focused run with
+# h2c on for the h2c test).
+EXTENDED = ["HTTPRouteResponseHeaderModification", "HTTPRouteSchemeRedirect", "HTTPRouteHostRewrite",
+            "HTTPRouteNamedRouteRule", "HTTPRouteParentRefPort", "HTTPRouteBackendProtocolWebSocket",
+            "HTTPRouteBackendProtocolH2C"]
+# The core features of PROFILES, which the suite enables on its own; checked
+# against the runner's catalog before every run.
 CORE = {"Gateway", "HTTPRoute", "ReferenceGrant", "TCPRoute", "UDPRoute"}
+# Since v1.7.0 the suite waits for every fixture it deletes, namespaces
+# included, for at most DeleteTimeout (30 s), and a namespace holding several
+# Deployments outlasts that, failing the whole run in cleanup. It bounds no
+# wait on the controller, which sets no finalizers.
+TIMEOUT_OVERRIDES = "DeleteTimeout:120"
+# The PreserveForeign tests write status as another controller would, and a
+# grant on a resource never extends to its subresources. v1.7.0 writes that of
+# Gateways, HTTPRoutes and BackendTLSPolicies; the other route kinds and
+# ListenerSets, whose objects the runner already creates and deletes, are
+# granted ahead on purpose, so a later suite seeding theirs does not read as a
+# controller failure. GatewayClass status is not: it belongs to the class under
+# test, which every run records as evidence, and no test writes it.
+STATUS_RESOURCES = ["gateways/status", "httproutes/status", "grpcroutes/status", "tlsroutes/status",
+                    "tcproutes/status", "udproutes/status", "backendtlspolicies/status", "listenersets/status"]
+SEMVER = re.compile(r"v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+                    r"(-(0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(\.(0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*)?"
+                    r"(\+[0-9a-zA-Z-]+(\.[0-9a-zA-Z-]+)*)?", re.ASCII)
 VERDICT = re.compile(r"^\s*--- (PASS|FAIL|SKIP): TestGatewayConformance/([^/\s]+) \(")
 
 
@@ -66,7 +96,13 @@ def check_results(exit_code, log, expected, report_exists):
                   "selected_skipped": skipped, "failed": failed, "wrapper_pass": wrapper_pass}
 
 
-def implementation_identity(controller_revision, pods):
+def image_tag(image):
+    name = image.split("@", 1)[0]
+    _, colon, tag = name.rpartition(":")
+    return tag if colon and "/" not in tag else ""
+
+
+def implementation_identity(controller_revision, pods, version=""):
     images = []
     for pod in pods:
         statuses = {c["name"]: c for c in pod.get("status", {}).get("containerStatuses", [])}
@@ -77,12 +113,51 @@ def implementation_identity(controller_revision, pods):
     if len(sozu_images) != 1:
         raise RuntimeError("the publish Service must select Pods with exactly one Sōzu image version")
     sozu_image = sozu_images.pop()
+    # A release reports its semver, which the deployed controller image must
+    # carry as its tag; the revision and images stay in metadata.
+    if version:
+        controllers = sorted({c["image"] for pod in images for c in pod["containers"] if c["name"] == "controller"})
+        if not controllers or any(image_tag(i).removeprefix("v") != version.removeprefix("v") for i in controllers):
+            raise RuntimeError(f"--implementation-version {version} is not the tag of the deployed controller "
+                               "image (" + (", ".join(controllers) or "none found") + "); deploy the release by its tag")
     return {"controller_revision": controller_revision, "sozu_image": sozu_image,
-            "implementation_version": f"{controller_revision} ({sozu_image})", "gateway_images": images}
+            "implementation_version": version or f"{controller_revision} ({sozu_image})", "gateway_images": images}
+
+
+def fixture_namespaces(namespaces):
+    return [obj["metadata"]["name"] for obj in namespaces
+            if obj["metadata"]["name"].startswith(FIXTURE_NAMESPACE_PREFIXES)]
 
 
 def fixture_gateway_classes(classes):
     return [obj for obj in classes if obj["metadata"]["name"] in FIXTURE_GATEWAY_CLASSES]
+
+
+def unguarded_fixtures(catalog):
+    fixtures = catalog.get("fixtures")
+    if not fixtures or "clusterScoped" not in fixtures:
+        raise RuntimeError("runner catalog does not list the suite's cluster-scoped fixtures")
+    def guarded(obj):
+        return (obj["kind"] == "GatewayClass" and obj["apiVersion"].startswith("gateway.networking.k8s.io/")
+                and obj["name"] in FIXTURE_GATEWAY_CLASSES)
+    return sorted(["Namespace/" + name for name in fixtures["namespaces"]
+                   if not name.startswith(FIXTURE_NAMESPACE_PREFIXES)]
+                  + [obj["kind"] + "/" + obj["name"] for obj in fixtures["clusterScoped"] if not guarded(obj)])
+
+
+def profile_drift(catalog):
+    profiles = catalog.get("profiles", {})
+    selected = PROFILES.split(",")
+    if any(name not in profiles for name in selected):
+        raise RuntimeError("runner catalog does not list the features of " + PROFILES)
+    core = set().union(*(profiles[name]["core"] for name in selected))
+    extended = set().union(*(profiles[name]["extended"] for name in selected))
+    drift = []
+    if core != CORE:
+        drift.append("core features are " + ", ".join(sorted(core)))
+    if set(EXTENDED) - extended:
+        drift.append("no selected profile extends " + ", ".join(sorted(set(EXTENDED) - extended)))
+    return drift
 
 
 def report_name(selected):
@@ -105,11 +180,13 @@ def resources(run_id, image):
     rw = ["get", "list", "watch", "create", "update", "patch", "delete"]
     role = obj("rbac.authorization.k8s.io/v1", "ClusterRole", name, rules=[
         {"apiGroups": [""], "resources": ["namespaces", "services", "secrets", "configmaps", "pods"], "verbs": rw},
+        {"apiGroups": [""], "resources": ["serviceaccounts"], "verbs": ["get", "list", "watch"]},
         {"apiGroups": [""], "resources": ["pods/log"], "verbs": ["get"]},
         {"apiGroups": [""], "resources": ["pods/exec"], "verbs": ["get", "create"]},
         {"apiGroups": ["apps"], "resources": ["deployments"], "verbs": rw},
         {"apiGroups": ["discovery.k8s.io"], "resources": ["endpointslices"], "verbs": rw},
         {"apiGroups": ["gateway.networking.k8s.io"], "resources": ["gatewayclasses", "gateways", "httproutes", "tcproutes", "udproutes", "grpcroutes", "tlsroutes", "referencegrants", "backendtlspolicies", "listenersets"], "verbs": rw},
+        {"apiGroups": ["gateway.networking.k8s.io"], "resources": STATUS_RESOURCES, "verbs": ["get", "update", "patch"]},
         {"apiGroups": ["apiextensions.k8s.io"], "resources": ["customresourcedefinitions"], "verbs": ["get", "list", "watch"]},
     ])
     binding = obj("rbac.authorization.k8s.io/v1", "ClusterRoleBinding", name,
@@ -144,6 +221,10 @@ def main():
     parser.add_argument("--output", required=True, type=Path, help="new directory for immutable run artifacts")
     parser.add_argument("--controller-revision", required=True, help="Git SHA of the checkout used to build the deployed controller")
     parser.add_argument("--pr-head-revision", default="", help="PR head SHA for traceability; does not replace the built checkout SHA")
+    parser.add_argument("--implementation-version", default="",
+                        help="semver of the release under test, which the deployed controller image must carry "
+                             "as its tag, reported as the implementation version; "
+                             "defaults to the controller revision and the observed Sōzu image")
     args = parser.parse_args()
     if not re.fullmatch(r"[a-z0-9][a-z0-9.-]*/[a-z0-9][a-z0-9.-]*", args.gateway_service):
         parser.error("--gateway-service must be namespace/name")
@@ -151,15 +232,18 @@ def main():
         parser.error("--controller-revision must be the full Git SHA of the built checkout")
     if args.pr_head_revision and not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", args.pr_head_revision):
         parser.error("--pr-head-revision must be a full Git SHA")
+    if args.implementation_version and not SEMVER.fullmatch(args.implementation_version):
+        parser.error("--implementation-version must be a semantic version such as v0.6.0")
     args.output.mkdir(parents=True, exist_ok=False)
     run_id = uuid.uuid4().hex
     kube = ["kubectl", "--context", args.context]
     metadata = {"started_at": now(), "run_id": run_id, "upstream_revision": UPSTREAM,
-                "suite_version": "v1.6.2", "context": args.context, "gateway_class": args.gateway_class,
+                "suite_version": SUITE_VERSION, "context": args.context, "gateway_class": args.gateway_class,
                 "gateway_service": args.gateway_service, "controller_revision": args.controller_revision,
                 "pr_head_revision": args.pr_head_revision or None,
                 "report_scope": "focused" if args.tests else "full", "report_file": report_name(args.tests),
                 "runner_image": args.runner_image, "tests": args.tests, "qps": 100, "burst": 200,
+                "timeout_overrides": TIMEOUT_OVERRIDES,
                 "profiles": PROFILES.split(","), "extended_features": EXTENDED, "exit_code": 2}
     created = []
     code = 2
@@ -187,9 +271,8 @@ def main():
     save()
     try:
         existing = get("get", "namespaces")["items"]
-        conflicts = [n["metadata"]["name"] for n in existing
-                     if n["metadata"]["name"].startswith("gateway-conformance-")
-                     or n["metadata"]["name"] == RUN_NAMESPACE]
+        conflicts = fixture_namespaces(existing) + [n["metadata"]["name"] for n in existing
+                                                    if n["metadata"]["name"] == RUN_NAMESPACE]
         if conflicts:
             raise RuntimeError("suite cleanup deletes whole namespaces; refusing existing namespaces: " + ", ".join(conflicts))
         check_fixture_classes()
@@ -209,7 +292,7 @@ def main():
         if not selector:
             raise RuntimeError("the publish Service must have a Pod selector to identify the Sōzu image")
         pods = get("get", "pods", "-n", ns, "-l", selector)["items"]
-        metadata.update(implementation_identity(args.controller_revision, pods))
+        metadata.update(implementation_identity(args.controller_revision, pods, args.implementation_version))
         if not args.skip_build:
             subprocess.run(["docker", "build", "--tag", args.runner_image, str(ROOT / "tests/conformance")], check=True)
             if args.kind_name:
@@ -229,12 +312,17 @@ def main():
         catalog = json.loads(command(remote + ["/usr/local/bin/gateway-api.test", "--catalog"]))
         if catalog["revision"] != UPSTREAM:
             raise RuntimeError("runner catalog does not match the pinned upstream revision")
+        unguarded = unguarded_fixtures(catalog)
+        if unguarded:
+            raise RuntimeError("the pinned suite deletes cluster-scoped fixtures this script does not guard: "
+                               + ", ".join(unguarded))
+        drift = profile_drift(catalog)
+        if drift:
+            raise RuntimeError("the pinned suite's profiles no longer match this script: " + "; ".join(drift))
         names = requested_names(args.tests, catalog)
         # Image builds can take minutes. Recheck after acquiring the runner
         # namespace, immediately before the suite can create/delete fixtures.
-        existing = get("get", "namespaces")["items"]
-        conflicts = [n["metadata"]["name"] for n in existing
-                     if n["metadata"]["name"].startswith("gateway-conformance-")]
+        conflicts = fixture_namespaces(get("get", "namespaces")["items"])
         if conflicts:
             raise RuntimeError("fixture namespaces appeared before execution: " + ", ".join(conflicts))
         check_fixture_classes()
@@ -245,6 +333,7 @@ def main():
             "-test.timeout=150m", "--gateway-class=" + args.gateway_class,
             "--conformance-profiles=" + PROFILES, "--supported-features=" + ",".join(EXTENDED),
             "--disable-parallel-tests=true", "--cleanup-base-resources=true", "--cleanup-test-resources=true",
+            "--timeout-config-overrides=" + TIMEOUT_OVERRIDES,
             "--namespace-annotations=" + OWNER + "=" + run_id, "--selected-tests=" + args.tests,
             "--probe-addresses=" + ",".join(addresses), "--organization=clevercloud", "--project=sozu-gateway",
             "--url=https://github.com/CleverCloud/sozu-gateway", "--contact=https://github.com/CleverCloud/sozu-gateway/issues",
@@ -298,7 +387,7 @@ def main():
         try:
             namespaces = get("get", "namespaces")["items"] if runner_stopped else []
             for namespace in namespaces:
-                if owned(namespace, run_id) and namespace["metadata"]["name"].startswith("gateway-conformance-"):
+                if owned(namespace, run_id) and namespace["metadata"]["name"].startswith(FIXTURE_NAMESPACE_PREFIXES):
                     raw_delete(namespace)
                     command(kube + ["wait", "--for=delete", "namespace/" + namespace["metadata"]["name"], "--timeout=120s"])
         except subprocess.CalledProcessError as error:
