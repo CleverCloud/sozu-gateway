@@ -41,7 +41,8 @@ use serde_json::{json, Value};
 use tracing::{debug, warn};
 
 use sozu_gw_builder::{
-    GatewayClassResult, GatewayResult, IngressResult, Inputs, Problem, RouteKind, RouteResult,
+    ExposedPort, ExposedProtocol, GatewayClassResult, GatewayResult, IngressResult, Inputs,
+    Problem, RouteKind, RouteResult,
 };
 use sozu_gw_gateway_api::gateway::{GatewayStatusAddresses, GatewayStatusListenersSupportedKinds};
 use sozu_gw_gateway_api::gatewayclass::GatewayClassStatusSupportedFeatures;
@@ -79,6 +80,8 @@ fn problems_message(problems: &[&Problem], fallback: &str) -> String {
     msg
 }
 
+/// `features` is the GatewayClass feature list, from [`supported_features`].
+#[allow(clippy::too_many_arguments)]
 pub async fn write_status(
     client: &Client,
     controller_name: &str,
@@ -87,12 +90,13 @@ pub async fn write_status(
     routes: &[RouteStatusUpdate],
     published: &Publication,
     scope: &GatewayScope,
+    features: &[GatewayClassStatusSupportedFeatures],
 ) {
     for gc in gateway_classes
         .iter()
         .filter(|gc| gc.accepted && scope.is_default())
     {
-        if let Err(e) = write_gatewayclass(client, gc).await {
+        if let Err(e) = write_gatewayclass(client, gc, features).await {
             warn!(name = %gc.name, error = %e, "failed to write GatewayClass status");
         }
     }
@@ -313,29 +317,117 @@ fn crowded_out(level: &[&str], conditions: &[RawCondition], at: &str) -> Result<
     ))))
 }
 
-/// The Gateway API features published in `GatewayClass.status.supportedFeatures`.
+/// A feature `GatewayClass.status.supportedFeatures` may claim, with what its
+/// tests needed of the deployment to pass in the recorded run.
 ///
 /// `FeatureName` is an **upstream, boolean-per-feature** vocabulary, and the
-/// conformance tooling cross-checks it. A name here whose tests do not pass is a
-/// lie told in the one machine-readable channel that exists for honesty — and a
-/// lie the next conformance run contradicts on the spot. So an entry is added
-/// only when a **recorded run** in `docs/E2E-RESULTS.md` §6 shows its tests
-/// passing, never because the code appears to implement the feature.
+/// conformance tooling cross-checks it: GEP-2162 wants conformance reports
+/// generated from this very list, a run given conformance profiles and no
+/// feature flag runs every test of a listed feature, and one failure fails
+/// the profile. A name here whose tests do not pass is a lie told in the one
+/// machine-readable channel that exists for honesty — and a lie the next
+/// conformance run contradicts on the spot. So an entry is added only when a
+/// **recorded run** shows *every* test of the feature passing, never because
+/// the code appears to implement the feature, and it is published only on a
+/// deployment that offers what those tests needed.
 ///
-/// The list is empty today, and that is a result rather than a placeholder: at
-/// the last recorded run no feature's tests passed cleanly. Publishing it empty
-/// is the statement "we claim nothing", which is different from saying nothing
-/// at all — and it is what makes a later addition visible as a change.
+/// These are the features whose every Gateway API v1.7.0 test passed in the
+/// run of 2026-12-01 (Sōzu 2.3.7, recorded in `docs/conformance/`
+/// `gateway-http-tls-grpc-tcp-udp_crd-v1.7.0_2026-12-01.md`). Left
+/// out although their tests passed there: `HTTPRouteDestinationPortMatching`,
+/// experimental; `GatewayAddressEmpty`, which passed only because
+/// `spec.addresses` is ignored; `HTTPRouteRetryConnectionError`, which passed
+/// on Sōzu's own connect failover while `retry` is reported, not applied. Core
+/// features (`Gateway`, `HTTPRoute`, …) are not listed either: a conformance
+/// profile adds its own, and no profile passes in full here.
 ///
-/// **Must stay sorted**: the CRD requires ascending order by name and keys the
-/// list on it (`x-kubernetes-list-type: map`).
-const SUPPORTED_FEATURES: &[&str] = &[];
+/// What every test shares is not a feature's requirement: the suite's base
+/// Gateways declare HTTP on 80 and HTTPS on 443, the chart's default
+/// exposure, and the suite stops in setup without them.
+struct Claim {
+    name: &'static str,
+    /// Advertised HTTP ports, beyond the base 80, its tests declare Gateway
+    /// listeners on. A listener on a port the exposure does not advertise is
+    /// refused (`PortUnavailable`), and its routes with it.
+    http_ports: &'static [u16],
+    /// Its test reaches the gateway over cleartext HTTP/2 by prior knowledge,
+    /// which Sōzu's HTTP listeners take only with `h2c_prior_knowledge`.
+    prior_knowledge: bool,
+}
+
+impl Claim {
+    const fn plain(name: &'static str) -> Self {
+        Claim {
+            name,
+            http_ports: &[],
+            prior_knowledge: false,
+        }
+    }
+}
+
+/// **Kept sorted and unique by name**: the specification requires ascending
+/// order, the CRD keys the list on it (`x-kubernetes-list-type: map`, so a
+/// duplicate is refused) and caps it at 64 entries.
+const CLAIMS: &[Claim] = &[
+    // Failed on 2026-12-01 with the option off (Sōzu reads the preface as
+    // HTTP/1 and answers `400`) and passed in a focused re-run with it on. The
+    // other claims were recorded with it off only. Their tests speak HTTP/1.1,
+    // which a prior-knowledge listener hands to the same HTTP/1 handling:
+    // WebSocket upgrade, response header edit, scheme redirect and host
+    // rewrite measured alike with and without the option
+    // (`docs/probes/h2c-prior-knowledge-http1_sozu-2.3.7_2026-12-03.txt`), not
+    // in a conformance run.
+    Claim {
+        prior_knowledge: true,
+        ..Claim::plain("HTTPRouteBackendProtocolH2C")
+    },
+    Claim::plain("HTTPRouteBackendProtocolWebSocket"),
+    Claim::plain("HTTPRouteHostRewrite"),
+    Claim::plain("HTTPRouteNamedRouteRule"),
+    // HTTPRouteListenerPortMatching declares listeners on 80, 8080 and 8090;
+    // the run passed it with HTTP exposed on all three.
+    Claim {
+        http_ports: &[8080, 8090],
+        ..Claim::plain("HTTPRouteParentRefPort")
+    },
+    Claim::plain("HTTPRouteResponseHeaderModification"),
+    Claim::plain("HTTPRouteSchemeRedirect"),
+];
+
+/// The feature list to publish for this deployment, sorted and unique:
+/// `exposure` is the chart's table and `h2c_prior_knowledge` whether Sōzu's
+/// HTTP listeners take cleartext HTTP/2 by prior knowledge
+/// (`sozu.h2cPriorKnowledge`).
+pub fn supported_features(
+    exposure: &[ExposedPort],
+    h2c_prior_knowledge: bool,
+) -> Vec<GatewayClassStatusSupportedFeatures> {
+    let serves_http = |port: u16| {
+        exposure
+            .iter()
+            .any(|e| e.protocol == ExposedProtocol::Http && e.port == port)
+    };
+    let mut names: Vec<&str> = CLAIMS
+        .iter()
+        .filter(|c| h2c_prior_knowledge || !c.prior_knowledge)
+        .filter(|c| c.http_ports.iter().all(|&port| serves_http(port)))
+        .map(|c| c.name)
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+        .into_iter()
+        .map(|name| GatewayClassStatusSupportedFeatures {
+            name: name.to_string(),
+        })
+        .collect()
+}
 
 /// Is the published feature list already what we want?
 ///
-/// A GatewayClass that has never been written carries `None`, which is *not*
-/// equal to an empty list: "we claim nothing" is a statement and has to be
-/// published once, or the field would stay absent forever.
+/// A GatewayClass that has never been written carries `None`, which matches
+/// no list, the empty one included: the first pass writes the field even when
+/// the conditions are already right, or it would stay absent forever.
 fn features_equal(
     current: Option<&[Value]>,
     desired: &[GatewayClassStatusSupportedFeatures],
@@ -343,14 +435,12 @@ fn features_equal(
     current.is_some() && list_unchanged(current, desired)
 }
 
-async fn write_gatewayclass(client: &Client, gc: &GatewayClassResult) -> Result<(), kube::Error> {
+async fn write_gatewayclass(
+    client: &Client,
+    gc: &GatewayClassResult,
+    features: &[GatewayClassStatusSupportedFeatures],
+) -> Result<(), kube::Error> {
     let api = raw_api::<GatewayClass>(client, None);
-    let features: Vec<GatewayClassStatusSupportedFeatures> = SUPPORTED_FEATURES
-        .iter()
-        .map(|name| GatewayClassStatusSupportedFeatures {
-            name: name.to_string(),
-        })
-        .collect();
     let mut conflicts = 0;
     loop {
         let current = api.get(&gc.name).await?;
@@ -371,9 +461,10 @@ async fn write_gatewayclass(client: &Client, gc: &GatewayClassResult) -> Result<
         );
         // The no-op guard has to cover the features too. Comparing conditions
         // alone means a list changed by a version bump — the whole reason it is
-        // versioned against the run log — would be computed and then never
-        // written, because the conditions it travels with did not move.
-        let features_unchanged = features_equal(raw_list(status, "supportedFeatures"), &features);
+        // versioned against the run log — or by a change of exposure or of h2c
+        // prior knowledge would be computed and then never written, because
+        // the conditions it travels with did not move.
+        let features_unchanged = features_equal(raw_list(status, "supportedFeatures"), features);
         if cur == Some(desired.as_slice()) && features_unchanged {
             return Ok(());
         }
@@ -1836,21 +1927,226 @@ mod tests {
             Some(&read(&["A", "B"])),
             &features(&["A", "C"])
         ));
-        // Never written before: `None` is not an empty list. Claiming nothing is
-        // a statement, and it has to reach the object once.
+        // Never written before: `None` matches no list, the empty one included,
+        // so the first pass writes the field.
         assert!(!features_equal(None, &features(&[])));
         assert!(features_equal(Some(&[]), &features(&[])));
     }
 
-    /// The CRD keys `supportedFeatures` on `name` and requires ascending order.
-    /// Enforced here because the constant is hand-maintained against the
-    /// conformance run log, and a misordered patch is rejected by the apiserver.
+    /// An exposure entry, as the chart renders one.
+    fn exposed(name: &str, port: u16, protocol: ExposedProtocol) -> ExposedPort {
+        ExposedPort {
+            name: name.into(),
+            port,
+            bind: port + 10_000,
+            protocol,
+            transport: Some("TCP".into()),
+            owner: None,
+        }
+    }
+
+    /// The chart's default exposure: HTTP on 80, HTTPS on 443.
+    fn default_exposure() -> Vec<ExposedPort> {
+        vec![
+            exposed("http", 80, ExposedProtocol::Http),
+            exposed("https", 443, ExposedProtocol::Https),
+        ]
+    }
+
+    /// The default exposure plus HTTP on 8080 and 8090, as the 2026-12-01 run
+    /// had it.
+    fn conformance_exposure() -> Vec<ExposedPort> {
+        let mut exposure = default_exposure();
+        exposure.push(exposed("http-8080", 8080, ExposedProtocol::Http));
+        exposure.push(exposed("http-8090", 8090, ExposedProtocol::Http));
+        exposure
+    }
+
+    fn feature_names(exposure: &[ExposedPort], h2c: bool) -> Vec<String> {
+        supported_features(exposure, h2c)
+            .into_iter()
+            .map(|f| f.name)
+            .collect()
+    }
+
+    /// The specification requires ascending order by `name`, and the CRD keys
+    /// `supportedFeatures` on it and caps it at 64 entries. Enforced here
+    /// because the table is hand-maintained against the conformance run log:
+    /// the apiserver refuses a duplicate or a 65th entry, and does not check
+    /// the order at all.
     #[test]
     fn declared_features_are_sorted_and_unique() {
-        let mut sorted = SUPPORTED_FEATURES.to_vec();
+        let declared: Vec<&str> = CLAIMS.iter().map(|c| c.name).collect();
+        let mut sorted = declared.clone();
         sorted.sort_unstable();
         sorted.dedup();
-        assert_eq!(sorted.as_slice(), SUPPORTED_FEATURES);
+        assert_eq!(sorted, declared);
+        assert!(declared.len() <= 64);
+        for exposure in [default_exposure(), conformance_exposure()] {
+            for h2c in [false, true] {
+                let published = feature_names(&exposure, h2c);
+                let mut sorted = published.clone();
+                sorted.sort_unstable();
+                sorted.dedup();
+                assert_eq!(sorted, published);
+            }
+        }
+    }
+
+    /// The chart's defaults claim only what needs nothing more of the
+    /// deployment, and the 2026-12-01 run's setup claims every recorded pass.
+    #[test]
+    fn the_claims_follow_the_deployment() {
+        let plain = [
+            "HTTPRouteBackendProtocolWebSocket",
+            "HTTPRouteHostRewrite",
+            "HTTPRouteNamedRouteRule",
+            "HTTPRouteResponseHeaderModification",
+            "HTTPRouteSchemeRedirect",
+        ];
+        assert_eq!(feature_names(&default_exposure(), false), plain);
+        assert_eq!(
+            feature_names(&conformance_exposure(), true),
+            [
+                "HTTPRouteBackendProtocolH2C",
+                "HTTPRouteBackendProtocolWebSocket",
+                "HTTPRouteHostRewrite",
+                "HTTPRouteNamedRouteRule",
+                "HTTPRouteParentRefPort",
+                "HTTPRouteResponseHeaderModification",
+                "HTTPRouteSchemeRedirect",
+            ]
+        );
+    }
+
+    /// The h2c feature's test reaches the gateway by prior knowledge, so the
+    /// listener option decides it, and nothing else in the list moves with it.
+    #[test]
+    fn the_h2c_feature_follows_prior_knowledge() {
+        for exposure in [default_exposure(), conformance_exposure()] {
+            let off = feature_names(&exposure, false);
+            let mut on = feature_names(&exposure, true);
+            assert!(!off.iter().any(|n| n == "HTTPRouteBackendProtocolH2C"));
+            assert_eq!(on.remove(0), "HTTPRouteBackendProtocolH2C");
+            assert_eq!(on, off);
+        }
+    }
+
+    /// The parentRef port feature's test declares HTTP listeners on 8080 and
+    /// 8090, so it is claimed only when the exposure advertises both for HTTP.
+    #[test]
+    fn the_parent_ref_port_feature_follows_the_exposure() {
+        let claims = |exposure: &[ExposedPort]| {
+            feature_names(exposure, false)
+                .iter()
+                .any(|n| n == "HTTPRouteParentRefPort")
+        };
+        assert!(!claims(&default_exposure()));
+        assert!(claims(&conformance_exposure()));
+
+        let mut only_8080 = default_exposure();
+        only_8080.push(exposed("http-8080", 8080, ExposedProtocol::Http));
+        assert!(!claims(&only_8080));
+
+        // The ports have to serve HTTP: a TCP or HTTPS entry there would leave
+        // the test's HTTP listeners refused all the same.
+        let mut other_protocols = default_exposure();
+        other_protocols.push(exposed("tcp-8080", 8080, ExposedProtocol::Tcp));
+        other_protocols.push(exposed("https-8090", 8090, ExposedProtocol::Https));
+        assert!(!claims(&other_protocols));
+
+        // The advertised port counts, not where Sōzu binds it.
+        let mut bound_elsewhere = default_exposure();
+        bound_elsewhere.push(ExposedPort {
+            bind: 8090,
+            ..exposed("http-18080", 18080, ExposedProtocol::Http)
+        });
+        bound_elsewhere.push(ExposedPort {
+            bind: 8080,
+            ..exposed("http-18090", 18090, ExposedProtocol::Http)
+        });
+        assert!(!claims(&bound_elsewhere));
+    }
+
+    /// The list reaches the object, a second pass with the same list writes
+    /// nothing (our own write must not re-trigger a reconcile), and a changed
+    /// list is written although the conditions did not move.
+    #[tokio::test]
+    async fn gatewayclass_features_are_written_once_and_follow_the_deployment() {
+        let (client, state) = mock_client(
+            json!({
+                "apiVersion":"gateway.networking.k8s.io/v1","kind":"GatewayClass",
+                "metadata":{"name":"sozu","generation":1,"resourceVersion":"1"},
+                "spec":{"controllerName":"sozu.io/gateway-controller"}
+            }),
+            false,
+            false,
+        );
+        let classes = [GatewayClassResult {
+            name: "sozu".into(),
+            accepted: true,
+        }];
+        let published = |state: &Arc<std::sync::Mutex<MockApi>>| -> Vec<String> {
+            state.lock().unwrap().object["status"]["supportedFeatures"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let scope = GatewayScope::default();
+        let not_published = Publication::NotPublished;
+        let defaults = supported_features(&default_exposure(), false);
+        let with_h2c = supported_features(&default_exposure(), true);
+        let conformance = supported_features(&conformance_exposure(), true);
+        let pass = |features: &[GatewayClassStatusSupportedFeatures]| {
+            let features = features.to_vec();
+            let (client, classes, not_published, scope) =
+                (&client, &classes, &not_published, &scope);
+            async move {
+                write_status(
+                    client,
+                    "sozu.io/gateway-controller",
+                    classes,
+                    &[],
+                    &[],
+                    not_published,
+                    scope,
+                    &features,
+                )
+                .await
+            }
+        };
+
+        pass(&defaults).await;
+        assert_eq!(state.lock().unwrap().patches, 1);
+        assert_eq!(published(&state), feature_names(&default_exposure(), false));
+
+        pass(&defaults).await;
+        assert_eq!(
+            state.lock().unwrap().patches,
+            1,
+            "an unchanged list is a no-op"
+        );
+
+        pass(&with_h2c).await;
+        assert_eq!(state.lock().unwrap().patches, 2);
+        assert!(published(&state).contains(&"HTTPRouteBackendProtocolH2C".to_string()));
+
+        pass(&with_h2c).await;
+        assert_eq!(
+            state.lock().unwrap().patches,
+            2,
+            "an unchanged list is a no-op"
+        );
+
+        pass(&conformance).await;
+        assert_eq!(state.lock().unwrap().patches, 3);
+        assert!(published(&state).contains(&"HTTPRouteParentRefPort".to_string()));
+
+        pass(&defaults).await;
+        assert_eq!(state.lock().unwrap().patches, 4);
+        assert_eq!(published(&state), feature_names(&default_exposure(), false));
     }
 
     #[test]
@@ -2586,6 +2882,7 @@ mod tests {
             &[],
             &Publication::NotPublished,
             &scoped,
+            &supported_features(&default_exposure(), false),
         )
         .await;
         assert_eq!(state.lock().unwrap().gets, 0);
@@ -2597,6 +2894,7 @@ mod tests {
             &[],
             &Publication::NotPublished,
             &GatewayScope::default(),
+            &supported_features(&default_exposure(), false),
         )
         .await;
         assert_eq!(state.lock().unwrap().gets, 1);
@@ -2836,7 +3134,7 @@ mod tests {
             accepted: true,
         };
         let (client, state) = mock_client(current_gatewayclass(), false, false);
-        write_gatewayclass(&client, &class).await.unwrap();
+        write_gatewayclass(&client, &class, &[]).await.unwrap();
         {
             let state = state.lock().unwrap();
             assert_eq!(state.patches, 1);
@@ -2853,7 +3151,7 @@ mod tests {
             assert_eq!(conditions[1]["type"], "Accepted");
             assert_eq!(conditions[1]["status"], "True");
         }
-        write_gatewayclass(&client, &class).await.unwrap();
+        write_gatewayclass(&client, &class, &[]).await.unwrap();
         assert_eq!(state.lock().unwrap().patches, 1, "a second pass is a no-op");
 
         let (client, state) = mock_client(current_gatewayclass(), false, false);
@@ -2864,7 +3162,7 @@ mod tests {
             .unwrap()
             .push(foreign_condition("example.net/Later", 1));
         state.lock().unwrap().replace_before_patch = Some(newer.clone());
-        write_gatewayclass(&client, &class).await.unwrap();
+        write_gatewayclass(&client, &class, &[]).await.unwrap();
         let state = state.lock().unwrap();
         assert_eq!((state.gets, state.patches, state.conflicts), (2, 2, 1));
         assert_eq!(
@@ -2891,12 +3189,12 @@ mod tests {
             accepted: true,
         };
         let (other, written) = mock_client(current_gatewayclass(), false, false);
-        write_gatewayclass(&other, &class).await.unwrap();
+        write_gatewayclass(&other, &class, &[]).await.unwrap();
         let by_the_other_replica = written.lock().unwrap().object.clone();
 
         let (client, state) = mock_client(current_gatewayclass(), false, false);
         state.lock().unwrap().replace_before_patch = Some(by_the_other_replica.clone());
-        write_gatewayclass(&client, &class).await.unwrap();
+        write_gatewayclass(&client, &class, &[]).await.unwrap();
         {
             let state = state.lock().unwrap();
             assert_eq!((state.gets, state.patches, state.conflicts), (2, 1, 1));
@@ -2906,7 +3204,7 @@ mod tests {
         // A writer that keeps getting in is given up on after three attempts,
         // as on a route; the next pass tries again.
         let (client, state) = mock_client(current_gatewayclass(), false, true);
-        let result = write_gatewayclass(&client, &class).await;
+        let result = write_gatewayclass(&client, &class, &[]).await;
         assert!(matches!(result, Err(kube::Error::Api(error)) if error.code == 409));
         assert_eq!(state.lock().unwrap().patches, 3);
     }
@@ -3173,7 +3471,7 @@ mod tests {
             name: "sozu".into(),
             accepted: true,
         };
-        let error = write_gatewayclass(&client, &class).await.unwrap_err();
+        let error = write_gatewayclass(&client, &class, &[]).await.unwrap_err();
         let message = error.to_string();
         assert!(
             message.contains("limit of 8") && message.contains("example.net/Check7"),

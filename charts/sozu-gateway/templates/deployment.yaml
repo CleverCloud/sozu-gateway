@@ -157,6 +157,13 @@ spec:
             - name: SOZU_GW_SOZU_X_REAL_IP
               value: "true"
             {{- end }}
+            {{- if eq (include "sozu-gateway.h2cPriorKnowledge" .) "true" }}
+            # Sōzu's HTTP listeners take cleartext HTTP/2 by prior knowledge
+            # (sozu.h2cPriorKnowledge), so GatewayClass status may claim
+            # HTTPRouteBackendProtocolH2C, whose test reaches the gateway that way.
+            - name: SOZU_GW_SOZU_H2C_PRIOR_KNOWLEDGE
+              value: "true"
+            {{- end }}
             - name: SOZU_GW_DEBOUNCE_MS
               value: {{ .Values.controller.debounceMs | quote }}
             - name: SOZU_GW_RESYNC_SECS

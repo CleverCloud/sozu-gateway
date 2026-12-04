@@ -442,8 +442,12 @@ splits; no HTTP 500, which eight v1.7.0 core tests need; header matches Sōzu ca
 insertion are refused — HTTPRouteHeaderMatching loses three of its matches; query matching is only
 an extended test), so don't chase the "Conformant" badge — and don't read the recorded failures as
 regressions.
-`GatewayClass.status.supportedFeatures` is published **empty** on purpose: an entry goes in only
-when a recorded run shows its tests passing. [docs/features.md](docs/features.md) is the
+`GatewayClass.status.supportedFeatures` (`status.rs`, `CLAIMS`) lists only features whose
+**every** test passed in a recorded run (the v1.7.0 run of 2026-12-01), each only on a deployment
+offering what its tests needed there: five HTTPRoute extended features always,
+`HTTPRouteParentRefPort` with HTTP on 8080 and 8090 in `exposure`, `HTTPRouteBackendProtocolH2C`
+with the chart's `sozu.h2cPriorKnowledge`; a pass by side effect (`GatewayAddressEmpty`) or with
+the field reported but not applied (`HTTPRouteRetryConnectionError`) does not count. [docs/features.md](docs/features.md) is the
 user-facing support matrix (supported / planned / not supported); keep it in sync when support
 changes.
 

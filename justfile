@@ -132,6 +132,11 @@ chart-lint:
     helm template {{HELM_RELEASE}} {{CHART}} --set sozu.hardening.sozuIdHeader=X-Trace-Id | grep -A1 SOZU_GW_SOZU_ID_HEADER | grep -q '"X-Trace-Id"'
     helm template {{HELM_RELEASE}} {{CHART}} --set sozu.hardening.sendXRealIp=true | grep -q SOZU_GW_SOZU_X_REAL_IP
     helm template {{HELM_RELEASE}} {{CHART}} --set sozu.hardening.elideXRealIp=true | grep -q SOZU_GW_SOZU_X_REAL_IP
+    # GatewayClass status claims h2c only with prior knowledge on, so the
+    # controller hears the same value Sōzu's listeners are rendered from.
+    ! helm template {{HELM_RELEASE}} {{CHART}} | grep -q SOZU_GW_SOZU_H2C_PRIOR_KNOWLEDGE
+    ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.h2cPriorKnowledge=null | grep -q SOZU_GW_SOZU_H2C_PRIOR_KNOWLEDGE
+    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.h2cPriorKnowledge=true | grep -A1 SOZU_GW_SOZU_H2C_PRIOR_KNOWLEDGE | grep -q '"true"'
     # Both sides of the metrics switch, asserted rather than merely rendered.
     helm template {{HELM_RELEASE}} {{CHART}} | grep -q SOZU_GW_METRICS_LISTEN
     ! helm template {{HELM_RELEASE}} {{CHART}} --set metrics.enabled=false | grep -q SOZU_GW_METRICS_LISTEN
