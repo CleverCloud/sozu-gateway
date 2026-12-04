@@ -5973,6 +5973,406 @@ mod header_modifiers {
             .any(|m| m.value.as_deref() == Some("a\tb"))));
     }
 
+    /// The edit as a filter list: `operation` of `name` on one side.
+    fn edit(filter: &str, field: &str, operation: &str, name: &str) -> serde_json::Value {
+        let edit = if operation == "remove" {
+            json!([name])
+        } else {
+            json!([{ "name": name, "value": "5" }])
+        };
+        json!([{ "type": filter, (field): { (operation): edit } }])
+    }
+
+    /// Sōzu writes a header edit as given, so an edit of a header that frames
+    /// the message or governs the connection puts what it writes out of step
+    /// with the body it forwards: after a response `set Content-Length: 5` the
+    /// client reads the rest of the body as the next response, after a request
+    /// `remove Content-Length` the backend reads the body as a request of its
+    /// own (measured on 2.3.7, `docs/probes/framing-headers_*`). Those names
+    /// are refused in every operation, on both sides, in any case, the rule
+    /// with them; the route's other rules keep serving.
+    #[test]
+    fn a_framing_or_hop_by_hop_header_refuses_the_rule() {
+        for (filter, field) in [
+            ("RequestHeaderModifier", "requestHeaderModifier"),
+            ("ResponseHeaderModifier", "responseHeaderModifier"),
+        ] {
+            for operation in ["set", "add", "remove"] {
+                for name in [
+                    "Content-Length",
+                    "transfer-encoding",
+                    "TRAILER",
+                    "Connection",
+                    "Proxy-Connection",
+                    "Keep-Alive",
+                    "TE",
+                    "Upgrade",
+                ] {
+                    let out = build(
+                        &BuildConfig::default(),
+                        &inputs(edit(filter, field, operation, name)),
+                    );
+                    let parent = &out.routes[0].parents[0];
+                    assert!(!parent.accepted, "{filter}.{operation} {name}");
+                    assert_eq!(parent.accepted_reason, "UnsupportedValue");
+                    assert!(
+                        parent.problems.iter().any(|p| matches!(p,
+                            Problem::FilterUnsupported { kind }
+                                if kind.starts_with(&format!("{filter}.{operation} {name}:"))
+                                    && kind.contains("frames the message"))),
+                        "{:?}",
+                        parent.problems
+                    );
+                    assert_eq!(
+                        out.ir.frontends.len(),
+                        1,
+                        "{filter}.{operation} {name}: only the unfiltered rule remains"
+                    );
+                    assert_eq!(
+                        out.ir.frontends[0].path,
+                        ir::PathMatch::Prefix("/plain".into())
+                    );
+                    assert!(out.ir.frontends[0].filters.header_mods.is_empty());
+                }
+            }
+        }
+    }
+
+    /// The list is exact names, not prefixes or substrings, and `Host` keeps
+    /// its documented meaning (Sōzu ≥ 2.3.4 makes a request edit of it the
+    /// backend authority).
+    #[test]
+    fn headers_merely_resembling_framing_ones_and_host_stay_editable() {
+        for operation in ["set", "add", "remove"] {
+            for name in [
+                "Host",
+                "Content-Type",
+                "Content-Length-Hint",
+                "X-Content-Length",
+                "Tes",
+                "Upgrade-Insecure-Requests",
+                "Connection-Id",
+            ] {
+                let out = build(
+                    &BuildConfig::default(),
+                    &inputs(edit(
+                        "RequestHeaderModifier",
+                        "requestHeaderModifier",
+                        operation,
+                        name,
+                    )),
+                );
+                let parent = &out.routes[0].parents[0];
+                assert!(
+                    parent.accepted && parent.problems.is_empty(),
+                    "{operation} {name}: {:?}",
+                    parent.problems
+                );
+                assert!(
+                    out.ir.frontends.iter().any(|f| f
+                        .filters
+                        .header_mods
+                        .iter()
+                        .any(|m| m.key == name)),
+                    "{operation} {name} must be programmed"
+                );
+            }
+        }
+    }
+
+    /// `Expect` is refused where a request edit writes it: a `100-continue`
+    /// the client never sent tells the backend to wait for an interim answer
+    /// before the body Sōzu has already forwarded. A removal writes nothing
+    /// and stays a common workaround for a backend that mishandles
+    /// `100-continue`, and the field means nothing on a response, so both are
+    /// programmed as before.
+    #[test]
+    fn expect_is_refused_only_where_a_request_edit_writes_it() {
+        for operation in ["set", "add"] {
+            for name in ["Expect", "EXPECT"] {
+                let out = build(
+                    &BuildConfig::default(),
+                    &inputs(edit(
+                        "RequestHeaderModifier",
+                        "requestHeaderModifier",
+                        operation,
+                        name,
+                    )),
+                );
+                let parent = &out.routes[0].parents[0];
+                assert!(!parent.accepted, "{operation} {name}");
+                assert_eq!(parent.accepted_reason, "UnsupportedValue");
+                assert!(
+                    parent.problems.iter().any(|p| matches!(p,
+                        Problem::FilterUnsupported { kind }
+                            if kind.starts_with(&format!(
+                                "RequestHeaderModifier.{operation} {name}:"
+                            )) && kind.contains("expectation"))),
+                    "{:?}",
+                    parent.problems
+                );
+                assert!(out
+                    .ir
+                    .frontends
+                    .iter()
+                    .all(|f| f.filters.header_mods.is_empty()));
+            }
+        }
+        for (filter, field, operation) in [
+            ("RequestHeaderModifier", "requestHeaderModifier", "remove"),
+            ("ResponseHeaderModifier", "responseHeaderModifier", "set"),
+            ("ResponseHeaderModifier", "responseHeaderModifier", "add"),
+            ("ResponseHeaderModifier", "responseHeaderModifier", "remove"),
+        ] {
+            let out = build(
+                &BuildConfig::default(),
+                &inputs(edit(filter, field, operation, "Expect")),
+            );
+            let parent = &out.routes[0].parents[0];
+            assert!(
+                parent.accepted && parent.problems.is_empty(),
+                "{filter}.{operation} Expect: {:?}",
+                parent.problems
+            );
+            assert!(
+                out.ir.frontends.iter().any(|f| f
+                    .filters
+                    .header_mods
+                    .iter()
+                    .any(|m| m.key == "Expect")),
+                "{filter}.{operation} Expect must be programmed"
+            );
+        }
+    }
+
+    /// The CRD holds a `set` or `add` name to an RFC 9110 `token`; a name past
+    /// an older or hand-edited CRD that is not one is refused too, since Sōzu
+    /// writes it unchecked: a CR/LF in it would write a framing header of its
+    /// own past the list above.
+    #[test]
+    fn a_written_header_name_that_is_not_a_token_refuses_the_rule() {
+        for operation in ["set", "add"] {
+            for name in [
+                "X-Env\r\nContent-Length",
+                "X-Env\n",
+                "Content-Length ",
+                "X:Env",
+                "X Env",
+                "",
+                "X-Énv",
+            ] {
+                let out = build(
+                    &BuildConfig::default(),
+                    &inputs(edit(
+                        "ResponseHeaderModifier",
+                        "responseHeaderModifier",
+                        operation,
+                        name,
+                    )),
+                );
+                let parent = &out.routes[0].parents[0];
+                assert!(!parent.accepted, "{operation} {name:?}");
+                assert_eq!(parent.accepted_reason, "UnsupportedValue");
+                assert!(
+                    parent.problems.iter().any(|p| matches!(p,
+                        Problem::FilterUnsupported { kind }
+                            if kind.starts_with(&format!(
+                                "ResponseHeaderModifier.{operation} {name:?}:"
+                            )) && kind.contains("not an RFC 9110 header name"))),
+                    "{:?}",
+                    parent.problems
+                );
+                assert!(out
+                    .ir
+                    .frontends
+                    .iter()
+                    .all(|f| f.filters.header_mods.is_empty()));
+            }
+        }
+    }
+
+    /// A `remove` name has no pattern in the CRD, and Sōzu never writes the
+    /// name of a removal: one that is not a token writes nothing, so it is
+    /// programmed as it was before names were checked. Only the exact
+    /// framing names are refused there.
+    #[test]
+    fn a_removed_name_that_is_not_a_token_is_programmed_as_before() {
+        for (filter, field, on) in [
+            (
+                "RequestHeaderModifier",
+                "requestHeaderModifier",
+                ir::HeaderTarget::Request,
+            ),
+            (
+                "ResponseHeaderModifier",
+                "responseHeaderModifier",
+                ir::HeaderTarget::Response,
+            ),
+        ] {
+            for name in [
+                "X Env",
+                "",
+                "Content-Length ",
+                "X-Env\n",
+                "Connection\n",
+                "X-Énv",
+            ] {
+                let out = build(
+                    &BuildConfig::default(),
+                    &inputs(edit(filter, field, "remove", name)),
+                );
+                let parent = &out.routes[0].parents[0];
+                assert!(
+                    parent.accepted && parent.problems.is_empty(),
+                    "{filter}.remove {name:?}: {:?}",
+                    parent.problems
+                );
+                assert!(
+                    out.ir.frontends.iter().any(|f| f.filters.header_mods
+                        == vec![ir::HeaderMod {
+                            on,
+                            key: name.to_string(),
+                            value: None,
+                        }]),
+                    "{filter}.remove {name:?} must be programmed"
+                );
+            }
+        }
+    }
+
+    /// One refused name takes the whole rule out, the admissible edits beside
+    /// it included: serving the rule with only part of its filter would answer
+    /// with something its author never asked for.
+    #[test]
+    fn a_refused_name_takes_the_rule_out_with_its_other_edits() {
+        let out = build(
+            &BuildConfig::default(),
+            &inputs(json!([
+                { "type": "RequestHeaderModifier", "requestHeaderModifier": {
+                    "set": [{ "name": "X-Tenant", "value": "a" }],
+                    "remove": ["X-Debug", "Connection"]
+                } },
+                { "type": "ResponseHeaderModifier", "responseHeaderModifier": {
+                    "add": [{ "name": "X-Served", "value": "b" }]
+                } }
+            ])),
+        );
+        let parent = &out.routes[0].parents[0];
+        assert!(!parent.accepted);
+        assert_eq!(parent.accepted_reason, "UnsupportedValue");
+        assert_eq!(
+            parent
+                .problems
+                .iter()
+                .filter(|p| matches!(p, Problem::FilterUnsupported { .. }))
+                .count(),
+            1,
+            "{:?}",
+            parent.problems
+        );
+        assert_eq!(out.ir.frontends.len(), 1);
+        assert_eq!(
+            out.ir.frontends[0].path,
+            ir::PathMatch::Prefix("/plain".into())
+        );
+        assert!(out.ir.frontends[0].filters.header_mods.is_empty());
+    }
+
+    /// A refusal quotes the header name, which nothing bounds past a CRD
+    /// without `HeaderName`'s 256 bytes, and which escaping grows. Quoted
+    /// whole, it would make an Event note the apiserver refuses past 1 kB and,
+    /// five such, a condition message past its 32 768 bytes, so the route
+    /// would never say why its rule is gone. The name is cut, on a character
+    /// boundary and once escaped, and the reason survives the cut.
+    #[test]
+    fn a_refusal_quoting_an_oversized_header_name_stays_publishable() {
+        let long = "X".repeat(40_000);
+        for (operation, name, value, why) in [
+            (
+                "set",
+                format!("{long}:"),
+                "5",
+                ": not an RFC 9110 header name",
+            ),
+            // Each control byte is quoted as `\u{1}`, five bytes for one.
+            (
+                "add",
+                "\u{1}".repeat(40_000),
+                "5",
+                ": not an RFC 9110 header name",
+            ),
+            // Three-byte characters: no cut at a fixed offset lands between two.
+            (
+                "set",
+                "€".repeat(20_000),
+                "5",
+                ": not an RFC 9110 header name",
+            ),
+            // A token, refused for its value.
+            ("set", long.clone(), "", " with an empty value"),
+            (
+                "add",
+                long.clone(),
+                "a\r\nb",
+                " with a control character in its value",
+            ),
+        ] {
+            let out = build(
+                &BuildConfig::default(),
+                &inputs(json!([{
+                    "type": "ResponseHeaderModifier",
+                    "responseHeaderModifier": {
+                        (operation): [{ "name": name, "value": value }]
+                    }
+                }])),
+            );
+            let parent = &out.routes[0].parents[0];
+            assert!(!parent.accepted, "{operation}{why}");
+            assert_eq!(parent.accepted_reason, "UnsupportedValue");
+            let [problem] = parent.problems.as_slice() else {
+                panic!("{operation}{why}: {} problems", parent.problems.len());
+            };
+            let Problem::FilterUnsupported { kind } = problem else {
+                panic!("{operation}{why}: {problem:?}");
+            };
+            assert!(kind.len() <= 900, "{operation}{why}: {} bytes", kind.len());
+            assert!(
+                problem.to_string().len() <= 1024,
+                "{operation}{why}: the Event note takes {} bytes",
+                problem.to_string().len()
+            );
+            assert!(
+                kind.starts_with(&format!("ResponseHeaderModifier.{operation} ")),
+                "{kind}"
+            );
+            assert!(kind.contains(&format!("…{why}")), "{kind}");
+            assert!(out
+                .ir
+                .frontends
+                .iter()
+                .all(|f| f.filters.header_mods.is_empty()));
+        }
+        // Nor does a long `remove` name, unbounded by the CRD, make a report:
+        // it frames nothing, and Sōzu never writes it.
+        let name = format!("{long}:");
+        let out = build(
+            &BuildConfig::default(),
+            &inputs(edit(
+                "ResponseHeaderModifier",
+                "responseHeaderModifier",
+                "remove",
+                &name,
+            )),
+        );
+        let parent = &out.routes[0].parents[0];
+        assert!(parent.accepted && parent.problems.is_empty());
+        assert!(out.ir.frontends.iter().any(|f| f
+            .filters
+            .header_mods
+            .iter()
+            .any(|m| m.key == name)));
+    }
+
     #[test]
     fn replacing_a_legacy_append_filter_updates_the_frontend_once() {
         let desired = build(

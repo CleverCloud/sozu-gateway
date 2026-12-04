@@ -350,7 +350,13 @@ while `add` appends and `remove` deletes. Empty Gateway `set`/`add` values are r
 values holding a control character other than a tab, which Sōzu writes raw into the header (a
 CR/LF writes header lines of its own, measured for a request edit in
 [docs/probes/](docs/probes/) `rewrite-redirect_sozu-2.3.6_*`; `gateway::push_header_value`).
-Unsupported
+So is a `set`, `add` or `remove` naming a header that frames the message or governs the
+connection (`gateway::FRAMING_HEADERS`, which with `gateway::EXPECT` — refused fail-closed, in a
+request `set`/`add` only — is Sōzu's own health-check list but `Host`), or a `set`/`add` name
+that is no RFC 9110 token (a `remove` name is never written, and the CRD leaves it free): Sōzu
+writes the edit as given and keeps the framing it received, so a response `Content-Length`
+desynchronises the client connection and a request one smuggles the body to the backend as a
+request (measured, `framing-headers_sozu-2.3.7_*`). Unsupported
 sub-fields (`RequestMirror`, for example) are reported, never half-applied. A `RequestRedirect`
 rule has no `backendRef` (the API forbids it), so it becomes a **cluster-less frontend** — hence `ir::Frontend::cluster_id` is
 `Option<String>`. **`URLRewrite.hostname` and `path.replaceFullPath` are wired**, as

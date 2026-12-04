@@ -431,6 +431,79 @@ back on the first entry.
 
 ---
 
+## Header edits may no longer touch framing or connection headers
+
+An HTTPRoute `RequestHeaderModifier` or `ResponseHeaderModifier` that names
+`Content-Length`, `Transfer-Encoding`, `Trailer`, `Connection`, `Keep-Alive`,
+`Proxy-Connection`, `TE` or `Upgrade`, in any case, in `set`, `add` or
+`remove`, or `Expect` in a request `set` or `add`, is now refused:
+`Accepted: False` / `UnsupportedValue`, a `FilterUnsupported` Warning Event,
+and the rule carrying it is no longer programmed. The route's other rules keep
+serving, and the requests that rule matched go to whatever else matches them
+on that hostname — a shorter prefix or `/` of the same route, another route or
+an Ingress — or get Sōzu's 404 when nothing does, until the entry is removed
+from the filter. Such an edit used to be programmed, and Sōzu writes it as
+given while it frames the body as it received it
+([measured on 2.3.7](probes/framing-headers_sozu-2.3.7_2026-12-03.txt)):
+
+- after a response `set Content-Length: 5` Sōzu still sends the whole body,
+  so the client reads the rest of it as the answer to its next request on
+  that connection: in the record, a forged response sits ahead of the answer
+  to a request for another host. Behind an intermediary that pools client
+  connections, that next request can be another user's;
+- after a request `set Content-Length: 0` or `remove Content-Length` the
+  backend reads the body as a request of its own; after the removal, the
+  client's next request on the connection got that smuggled request's answer;
+- an added `Transfer-Encoding: chunked` goes out beside the `Content-Length`
+  of a body that is not chunked, and a removed response `Content-Length`
+  leaves a keep-alive response with no length at all;
+- `Connection`, `Keep-Alive`, `Proxy-Connection`, `TE` and `Upgrade` belong
+  to one connection, and RFC 9110 has an intermediary remove them before
+  forwarding: a response `Connection: close` went out while Sōzu kept the
+  connection open, and `Connection: Upgrade` with `Upgrade: websocket` reached
+  the backend on a plain `GET`. `Trailer` announces a trailer section the
+  framing may not have.
+
+`Expect` is refused fail-closed, not on a measurement (the recorded backend
+ignored it): a `100-continue` the client never sent tells the backend the body
+waits for an interim answer, while Sōzu has already forwarded it, so a backend
+that answers before reading the body and keeps the connection would read the
+body as the next request. `remove: [Expect]`, a common workaround for a backend
+that mishandles `100-continue`, is still programmed, and so is any edit of it
+on a response, where it means nothing.
+
+The list is the one Sōzu itself refuses in a health check's headers, but for
+`Host`, whose `set` and `add` keep replacing the host the backend receives
+(Sōzu ≥ 2.3.4). A `set` or `add` name that is not an RFC 9110 token is refused
+the same way, since Sōzu writes the name unchecked; the CRD's `HeaderName`
+pattern already rejects one, so only a route admitted past a CRD without that
+pattern meets it. A `remove` name, which the CRD leaves unconstrained, is not
+held to a token: Sōzu never writes it, and it is programmed as before. There
+is no replacement: these headers are Sōzu's to write, so drop the entry from
+the filter. To list the HTTPRoutes affected, non-token `set` and `add` names
+included:
+
+```sh
+kubectl get httproute -A -o json | jq -r '
+  ["content-length", "transfer-encoding", "trailer", "connection", "keep-alive",
+   "proxy-connection", "te", "upgrade"] as $framing
+  | .items[]
+  | select(any(.spec.rules[]?.filters[]?;
+      (.requestHeaderModifier // {}) as $q | (.responseHeaderModifier // {}) as $r
+      | any(($q, $r) | (.set // [])[].name, (.add // [])[].name, (.remove // [])[];
+            ascii_downcase | IN($framing[]))
+        or any(($q.set // [])[].name, ($q.add // [])[].name;
+            ascii_downcase == "expect")
+        or any(($q, $r) | (.set // [])[].name, (.add // [])[].name;
+            test("\\A[-A-Za-z0-9!#$%&\\x27*+.^_`|~]+\\z") | not)))
+  | "\(.metadata.namespace)/\(.metadata.name)"'
+```
+
+The IR and the shadow format are unchanged: a downgraded controller programs
+those rules again on its first reconcile.
+
+---
+
 ## Sōzu 2.3.7
 
 The chart deploys Sōzu 2.3.7 and the controller links the matching command library.

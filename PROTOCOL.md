@@ -666,6 +666,21 @@ tab, and a path target outside the Gateway API's path character set (§13 item 5
 `:authority`, and a Gateway `add` of `Host` acts as a `set`; a delete still removes nothing. The
 CR/LF half is unchanged.
 
+An edit of a header that frames the message is written as given while Sōzu keeps the framing it
+received (2.3.7, 2026-12-03,
+[docs/probes/framing-headers_sozu-2.3.7_2026-12-03.txt](docs/probes/framing-headers_sozu-2.3.7_2026-12-03.txt)):
+a response `Content-Length` set below the body's length still precedes the whole body, so the
+client reads the rest as the answer to its next request; a removed one leaves a keep-alive
+response without any length; an added `Transfer-Encoding: chunked` goes out beside the
+`Content-Length` of an unchunked body. On the request side a `Content-Length: 0` or a removed
+`Content-Length` makes the backend read the body as a request of its own, and an added
+`Transfer-Encoding: chunked` makes it read the body as chunks. `Connection` and `Upgrade` edits
+are forwarded as given, and a response `Connection: close` leaves Sōzu's connection open. An added
+request `Expect: 100-continue` is forwarded with the body already sent; the probe's backend read
+that body and nothing went out of step. The builder refuses these names, with the rest of the
+framing and connection headers (`gateway::FRAMING_HEADERS`), and `Expect` in a request `set` or
+`add`, fail-closed (`gateway::EXPECT`).
+
 ### A redirect carries none of the frontend's response edits — measured on 2.3.7
 
 A frontend whose `redirect` is `PERMANENT`, `FOUND` or `PERMANENT_REDIRECT` is answered by Sōzu

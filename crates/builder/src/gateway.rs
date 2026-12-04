@@ -1566,6 +1566,158 @@ fn filters_on_listener(filters: &ir::FrontendFilters, tls: bool, port: u16) -> i
     filters
 }
 
+/// The header fields a route may not edit, lowercase: those that frame an
+/// HTTP message or govern the connection it travels on, which are Sōzu's to
+/// write on each of its two connections.
+///
+/// - `Content-Length` and `Transfer-Encoding` delimit the body (RFC 9112
+///   §6), and `Trailer` announces the trailer section, which exists only
+///   where that framing provides one (RFC 9110 §6.5.1, §6.6.2);
+/// - `Connection` and the fields RFC 9110 §7.6.1 has an intermediary remove
+///   before forwarding: `Proxy-Connection`, `Keep-Alive`, `TE`,
+///   `Transfer-Encoding` and `Upgrade`.
+///
+/// Sōzu writes such an edit as given and frames the body as it received it
+/// (measured on 2.3.7, `docs/probes/framing-headers_sozu-2.3.7_2026-12-03.txt`):
+/// after a response `set Content-Length: 5` it still sends the whole body, so
+/// the client reads its rest as the answer to its next request; after a
+/// request `set Content-Length: 0` or `remove Content-Length` the backend
+/// reads the body as a request of its own; an added `Transfer-Encoding:
+/// chunked` goes out beside the `Content-Length` of an unchunked body. With
+/// [`EXPECT`], the list is Sōzu's own `HEALTH_CHECK_FORBIDDEN_HEADERS`
+/// (sozu-command-lib 2.3.7: the names that "would change the connection
+/// framing") without `Host`, whose request edit Sōzu ≥ 2.3.4 turns into the
+/// authority it forwards.
+const FRAMING_HEADERS: [&str; 8] = [
+    "content-length",
+    "transfer-encoding",
+    "trailer",
+    "connection",
+    "proxy-connection",
+    "keep-alive",
+    "te",
+    "upgrade",
+];
+
+/// `Expect`, refused in a request `set` or `add` only. Its `100-continue`
+/// tells the backend the content waits for an interim answer (RFC 9110
+/// §10.1.1), while Sōzu forwards the content as it arrives, so a backend that
+/// answers a final status before reading the content and keeps the
+/// connection would read that content as the next request. Not measured (the
+/// recorded probe's backend ignores `Expect` and reads the body): refused
+/// fail-closed, as Sōzu's own health-check list refuses it. A removal stays
+/// admitted, a common workaround for a backend that mishandles
+/// `100-continue`: Sōzu never writes the name it deletes, and a client that
+/// sent the expectation only waits out its own delay before sending the
+/// content. On a response the field has no meaning (RFC 9110 §10.1.1 defines
+/// it for requests) and frames nothing.
+const EXPECT: &str = "expect";
+
+/// Whether `name` is an RFC 9110 field name: a non-empty `token`.
+fn is_header_token(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+/// Admit the header name of an edit on side `on`, or report it under `label`
+/// (`RequestHeaderModifier.set`, …) and return false. `removal` tells a
+/// `remove`, whose name Sōzu only compares, lowercased, with the names it
+/// parsed, from a `set` or `add`, whose name it writes into the message.
+/// Refused: one of [`FRAMING_HEADERS`], in any case, whatever the edit; and,
+/// where the name is written, a name that is not an RFC 9110 field name and,
+/// on a request, [`EXPECT`]. The CRD's `HeaderName` pattern already holds a
+/// `set` or `add` name to a `token`; it is checked here anyway, since Sōzu
+/// writes the name unchecked and a CR/LF in it would write header lines of
+/// its own. A `remove` name has no pattern in the CRD (a plain string list)
+/// and is not held to one here either: Sōzu never writes the name of a
+/// removal, so one that is no token writes no header line, and it stays
+/// programmed as it was.
+fn admit_header_name(
+    label: &str,
+    on: ir::HeaderTarget,
+    removal: bool,
+    key: &str,
+    problems: &mut Vec<Problem>,
+) -> bool {
+    let why = if !removal && !is_header_token(key) {
+        ": not an RFC 9110 header name (Sōzu would write it unchecked into the message)"
+    } else if FRAMING_HEADERS
+        .iter()
+        .any(|framing| key.eq_ignore_ascii_case(framing))
+    {
+        ": a header that frames the message or governs the connection, which only Sōzu may \
+         write (an edit would desynchronise the connection from the body it carries)"
+    } else if !removal && on == ir::HeaderTarget::Request && key.eq_ignore_ascii_case(EXPECT) {
+        ": an expectation Sōzu does not hold the request body back for (a backend answering \
+         before reading the body would read it as the next request)"
+    } else {
+        return true;
+    };
+    refuse_header_edit(label, key, why, problems);
+    false
+}
+
+/// The most bytes of a header name a refusal quotes. A `set` or `add` name is
+/// held to 256 bytes by the CRD, but a `remove` name, or any name past an
+/// older or hand-edited CRD, is not, and quoting a control character escaped
+/// takes several bytes for one.
+const HEADER_NAME_SHOWN: usize = 200;
+
+/// The most bytes a header-edit refusal takes. It is published as a Warning
+/// Event note, which the apiserver refuses past 1 kB (kube-runtime's
+/// `Event::note`) and the controller never retries, and as one of at most
+/// five lines of a condition message, which the apiserver refuses past
+/// 32 768 bytes, leaving the route's previous status standing. With the
+/// Event's `unsupported filter: ` prefix, this fits both.
+const HEADER_EDIT_MESSAGE_BUDGET: usize = 900;
+
+/// Report a refused edit of header `key` under `label`: the name, then `why`,
+/// within [`HEADER_EDIT_MESSAGE_BUDGET`]. A name that is a token is quoted as
+/// it is; any other is escaped (`{:?}`), so a CR/LF in it cannot break the
+/// line, and cut to [`HEADER_NAME_SHOWN`] once escaped, so escaping cannot
+/// grow it past the cut. Cuts fall on a character boundary and are marked.
+fn refuse_header_edit(label: &str, key: &str, why: &str, problems: &mut Vec<Problem>) {
+    let quoted = if is_header_token(key) {
+        key.to_string()
+    } else {
+        format!("{key:?}")
+    };
+    let kind = format!("{label} {}{why}", crate::clip(&quoted, HEADER_NAME_SHOWN));
+    problems.push(Problem::FilterUnsupported {
+        kind: crate::clip(&kind, HEADER_EDIT_MESSAGE_BUDGET).into_owned(),
+    });
+}
+
+/// The filter and operation a header edit is reported under.
+fn header_edit_label(on: ir::HeaderTarget, operation: &str) -> String {
+    let filter = match on {
+        ir::HeaderTarget::Request => "RequestHeaderModifier",
+        ir::HeaderTarget::Response => "ResponseHeaderModifier",
+    };
+    format!("{filter}.{operation}")
+}
+
+/// Delete every occurrence of a header. Returns false when the name is
+/// refused ([`admit_header_name`]).
+fn push_header_removal(
+    mods: &mut Vec<ir::HeaderMod>,
+    on: ir::HeaderTarget,
+    key: &str,
+    problems: &mut Vec<Problem>,
+) -> bool {
+    if !admit_header_name(&header_edit_label(on, "remove"), on, true, key, problems) {
+        return false;
+    }
+    mods.push(ir::HeaderMod {
+        on,
+        key: key.to_string(),
+        value: None,
+    });
+    true
+}
+
 /// Append a non-empty header value, removing previous occurrences for `set`.
 /// Returns false when the requested edit cannot be represented.
 fn push_header_value(
@@ -1576,15 +1728,12 @@ fn push_header_value(
     replace: bool,
     problems: &mut Vec<Problem>,
 ) -> bool {
-    let filter = match on {
-        ir::HeaderTarget::Request => "RequestHeaderModifier",
-        ir::HeaderTarget::Response => "ResponseHeaderModifier",
-    };
-    let operation = if replace { "set" } else { "add" };
+    let label = header_edit_label(on, if replace { "set" } else { "add" });
+    if !admit_header_name(&label, on, false, key, problems) {
+        return false;
+    }
     if value.is_empty() {
-        problems.push(Problem::FilterUnsupported {
-            kind: format!("{filter}.{operation} {key} with an empty value"),
-        });
+        refuse_header_edit(&label, key, " with an empty value", problems);
         return false;
     }
     // Sōzu writes the value unchecked into the request or response, where a
@@ -1597,12 +1746,13 @@ fn push_header_value(
         .bytes()
         .any(|b| matches!(b, 0x00..=0x08 | 0x0A..=0x1F | 0x7F))
     {
-        problems.push(Problem::FilterUnsupported {
-            kind: format!(
-                "{filter}.{operation} {key} with a control character in its value (Sōzu would \
-                 write it unchecked into the header)"
-            ),
-        });
+        refuse_header_edit(
+            &label,
+            key,
+            " with a control character in its value (Sōzu would write it unchecked into the \
+             header)",
+            problems,
+        );
         return false;
     }
     // Sōzu's legacy Header encoding appends non-empty values and deletes on
@@ -1794,11 +1944,12 @@ fn parse_filters(
                         );
                     }
                     for r in m.remove.iter().flatten() {
-                        ff.header_mods.push(ir::HeaderMod {
-                            on: ir::HeaderTarget::Request,
-                            key: r.clone(),
-                            value: None,
-                        });
+                        unprogrammable |= !push_header_removal(
+                            &mut ff.header_mods,
+                            ir::HeaderTarget::Request,
+                            r,
+                            problems,
+                        );
                     }
                 }
             }
@@ -1825,11 +1976,12 @@ fn parse_filters(
                         );
                     }
                     for r in m.remove.iter().flatten() {
-                        ff.header_mods.push(ir::HeaderMod {
-                            on: ir::HeaderTarget::Response,
-                            key: r.clone(),
-                            value: None,
-                        });
+                        unprogrammable |= !push_header_removal(
+                            &mut ff.header_mods,
+                            ir::HeaderTarget::Response,
+                            r,
+                            problems,
+                        );
                     }
                 }
             }
