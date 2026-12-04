@@ -4033,6 +4033,70 @@ fn a_route_sharing_no_hostname_with_its_listener_is_not_accepted() {
     assert_eq!(out.ir.frontends[0].hostname, "foo.example.com");
 }
 
+#[test]
+fn an_empty_hostname_list_attaches_like_an_absent_one() {
+    // The apiserver keeps an explicit `hostnames: []`, and a chart rendering
+    // `{{ toYaml .Values.hostnames }}` writes one. The Gateway API reads it as
+    // a route that specifies no hostname: it must bind, count and route exactly
+    // as the same route without the field — it used to read
+    // `NoMatchingListenerHostname` with nothing programmed.
+    let build_with = |listener_hostname: Option<&str>, hostnames: Option<serde_json::Value>| {
+        let mut listener = json!({ "name": "http", "protocol": "HTTP", "port": 80 });
+        if let Some(h) = listener_hostname {
+            listener["hostname"] = json!(h);
+        }
+        let gw: Gateway = from_json(json!({
+            "metadata": { "name": "gw", "namespace": "demo" },
+            "spec": { "gatewayClassName": "sozu", "listeners": [listener] }
+        }));
+        let mut route = json!({
+            "metadata": { "name": "route", "namespace": "demo" },
+            "spec": {
+                "parentRefs": [{ "name": "gw" }],
+                "rules": [{
+                    "matches": [{ "path": { "type": "PathPrefix", "value": "/app" } }],
+                    "backendRefs": [{ "name": "web", "port": 80 }]
+                }]
+            }
+        });
+        if let Some(h) = hostnames {
+            route["spec"]["hostnames"] = h;
+        }
+        let route: HttpRoute = from_json(route);
+        let inputs = Inputs {
+            gateway_classes: arcs(vec![gateway_class("sozu.io/gateway-controller")]),
+            gateways: arcs(vec![gw]),
+            http_routes: arcs(vec![route]),
+            services: arcs(vec![web_service()]),
+            endpointslices: arcs(vec![web_slice()]),
+            ..Default::default()
+        };
+        (
+            inputs.http_routes[0].spec.hostnames.clone(),
+            build(&BuildConfig::default(), &inputs),
+        )
+    };
+
+    for (listener_hostname, served) in [
+        (None, "*"),
+        (Some("app.example.com"), "app.example.com"),
+        (Some("*.example.com"), "*.example.com"),
+    ] {
+        let (absent_spec, absent) = build_with(listener_hostname, None);
+        let (empty_spec, empty) = build_with(listener_hostname, Some(json!([])));
+        assert_eq!(absent_spec, None);
+        assert_eq!(empty_spec, Some(vec![]), "the empty list survives decoding");
+
+        assert_eq!(empty, absent, "listener hostname {listener_hostname:?}");
+        let parent = &empty.routes[0].parents[0];
+        assert!(parent.accepted, "listener hostname {listener_hostname:?}");
+        assert_eq!(parent.accepted_reason, "Accepted");
+        assert_eq!(empty.gateways[0].listeners[0].attached_routes, 1);
+        assert_eq!(empty.ir.frontends.len(), 1);
+        assert_eq!(empty.ir.frontends[0].hostname, served);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // RequestRedirect targets (hostname / path / port)
 // ---------------------------------------------------------------------------

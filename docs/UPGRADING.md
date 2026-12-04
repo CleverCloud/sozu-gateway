@@ -604,6 +604,63 @@ Gateway and route from the apiserver, as often as every debounce
 back and forth, and that load lasts until the last old Pod is gone. The same
 happens while `sozu.h2cPriorKnowledge` or `exposure` is being changed.
 
+## An HTTPRoute with `hostnames: []` attaches
+
+An HTTPRoute whose spec carries an explicit empty list, `hostnames: []`, was
+read as sharing no hostname with any listener: every parent it could otherwise
+bind to read `Accepted: False` / `NoMatchingListenerHostname`, no listener
+counted it in `attachedRoutes`, and nothing was programmed, so its requests got
+Sōzu's `404` (measured on the test cluster against Sōzu 2.3.7, on a listener
+without hostname; the same route without the field was served). The apiserver
+keeps such an explicit empty array, and a chart rendering
+`hostnames: {{ toYaml .Values.hostnames }}` from an empty value writes one.
+The Gateway API defines attachment for routes that "have not specified any
+hostnames", and an empty list specifies none, so such a route is now read
+exactly as if the field were absent: it inherits its listener's hostname, or,
+on a listener without one, serves the requests no route naming their host
+matches. On the first reconcile after the upgrade it attaches and starts
+serving.
+
+A route that starts serving also starts competing, on what it inherits from
+its listener:
+
+- **Behind a listener with a hostname**, it competes on that hostname. Routes
+  on one Sōzu route key (listener, hostname, path, method, header conditions)
+  are arbitrated by age, oldest `creationTimestamp` first, so such a route
+  older than one serving the same hostname and path today takes that key over.
+  The newer route, when it routes elsewhere or with other filters, turns
+  `Accepted: False` / `RouteCollision` (an Ingress gets a Warning Event); one
+  with the same match, backend and filters is folded in silently.
+- **Behind a listener without hostname**, its key names no hostname. It
+  competes the same way, but only with the other hostname-less routes on the
+  same port (HTTPRoutes without hostnames behind such a listener, Ingress
+  rules without `host`), never with a route naming a host. What changes for every host is the fallback: a
+  request that no route for its host matches, which got `404` until now, is
+  answered by this route.
+
+Header matches are weighed on that same ground, the hostname or the
+hostname-less routes: a header match there may now be skipped where Sōzu's
+order would decide between it and this route (`HeaderMatchOverlap` or
+`HeaderMatchOutranksRoute`), and an older such route's header matches count
+first towards the 64 weighed per hostname, so a newer route's may now read
+`HeaderMatchLimit`. List these routes before upgrading, with their age and
+parents, and check each against the routes it will compete with; delete one
+you do not want served, or give it the hostnames it should serve:
+
+```sh
+kubectl get httproute -A -o json | jq -r '.items[]
+  | select(.spec.hostnames == [])
+  | .metadata.namespace as $ns
+  | "\($ns)/\(.metadata.name) \(.metadata.creationTimestamp) \([.spec.parentRefs[]?
+      | "\(.namespace // $ns)/\(.name)\(if .sectionName then "/" + .sectionName else "" end)"]
+      | join(","))"'
+```
+
+The IR and the shadow format are unchanged. A downgraded controller removes
+those routes' frontends again on its first reconcile.
+
+---
+
 ## Sōzu 2.3.7
 
 The chart deploys Sōzu 2.3.7 and the controller links the matching command library.
