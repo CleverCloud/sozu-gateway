@@ -1,0 +1,97 @@
+# redirect_template_probe (ad hoc: a Rust example, crates/sozu-agent/examples/redirect_template_probe.rs, built on the ir, translator and agent crates of 7edc47b; its source is not in this repository) against docker clevercloud/sozu:2.3.7, 2026-12-03
+== image clevercloud/sozu:2.3.7 (sozu 2.3.7 () +jemallocator +crypto-ring) sha256:662aaaa1495fd143c92d1b4363033523975fe1feb361e8b9f4d4a6b51dbc9907; probe built with sozu-command-lib =2.3.7 (cargo build -p sozu-gw-agent --example redirect_template_probe)
+== run: docker run -d --network host --user 1000:1000 -v <socket dir>:<same path> clevercloud/sozu:2.3.7 start -c <socket dir>/config.toml
+== config = deploy/sozu/config.toml at 7edc47b with only command_socket/pid_file_path moved under the bind-mounted socket dir and the listeners moved to http 127.0.0.1:32991 / https 127.0.0.1:32993 (2 workers)
+== env SOZU_SOCK=<socket dir>/sozu.sock PROBE_HTTP=127.0.0.1:32991 PROBE_HTTPS=127.0.0.1:32993
+== client: curl 8.5.0 (OpenSSL 3.0.13, nghttp2 1.59.0) -sS -k -D - with --resolve app.example.com:<port>:127.0.0.1, response header lines only, Date and Content-Length elided; the HTTPS listener serves crates/translator/tests/fixtures/cert_a.pem (app.example.com)
+== question: Sōzu has a per-frontend redirect answer, RequestHttpFrontend.redirect_template (field 11), which the controller never sets. Four cluster-less 302 redirect frontends per listener, built by the translator as for a RequestRedirect rule, the probe then setting redirect_template on three of them before sending: /plain none; /tpl a template with fixed headers (X-Route, Cache-Control), a header whose whole value is a template variable (X-Var: %ROUTE) and one that only starts with % (X-Pct: %OFF); /tpl-bad-status a template whose status line (301) is not the frontend's policy (FOUND); /tpl-bad-twice one spelling the once-only %REDIRECT_LOCATION twice. Does the answer carry the template's headers, and what happens to a template Sōzu cannot compile?
+== sozu log: 6 ERROR lines "MUX-ANSWERS >>> frontend redirect_template failed to compile, falling back to default 302 template" (WRK-00 and WRK-01), one per request to /tpl-bad-status and /tpl-bad-twice; no other ERROR line
+== frontend redirect_template probe ==
+sending 9 requests; the frontends as sent:
+  {"request_type":{"ADD_HTTPS_FRONTEND":{"address":{"ip":{"inner":{"V4":2130706433}},"port":32993},"cluster_id":null,"header_predicates":[],"headers":[],"hostname":"app.example.com","hsts":null,"method":null,"path":{"kind":3,"value":"^/plain(?:[/?](?-u:.*))?$"},"position":2,"redirect":3,"redirect_scheme":null,"redirect_template":null,"required_auth":null,"rewrite_host":null,"rewrite_path":"/elsewhere","rewrite_port":null,"tags":{}}}}
+  {"request_type":{"ADD_HTTPS_FRONTEND":{"address":{"ip":{"inner":{"V4":2130706433}},"port":32993},"cluster_id":null,"header_predicates":[],"headers":[],"hostname":"app.example.com","hsts":null,"method":null,"path":{"kind":3,"value":"^/tpl(?:[/?](?-u:.*))?$"},"position":2,"redirect":3,"redirect_scheme":null,"redirect_template":"HTTP/1.1 302 Found\r\nLocation: %REDIRECT_LOCATION\r\nX-Route: redirect\r\nCache-Control: no-store\r\nX-Var: %ROUTE\r\nX-Pct: %OFF\r\nConnection: close\r\nSozu-Id: %REQUEST_ID\r\n\r\n","required_auth":null,"rewrite_host":null,"rewrite_path":"/elsewhere","rewrite_port":null,"tags":{}}}}
+  {"request_type":{"ADD_HTTPS_FRONTEND":{"address":{"ip":{"inner":{"V4":2130706433}},"port":32993},"cluster_id":null,"header_predicates":[],"headers":[],"hostname":"app.example.com","hsts":null,"method":null,"path":{"kind":3,"value":"^/tpl-bad-status(?:[/?](?-u:.*))?$"},"position":2,"redirect":3,"redirect_scheme":null,"redirect_template":"HTTP/1.1 301 Moved Permanently\r\nLocation: %REDIRECT_LOCATION\r\nX-Route: redirect\r\nConnection: close\r\n\r\n","required_auth":null,"rewrite_host":null,"rewrite_path":"/elsewhere","rewrite_port":null,"tags":{}}}}
+  {"request_type":{"ADD_HTTPS_FRONTEND":{"address":{"ip":{"inner":{"V4":2130706433}},"port":32993},"cluster_id":null,"header_predicates":[],"headers":[],"hostname":"app.example.com","hsts":null,"method":null,"path":{"kind":3,"value":"^/tpl-bad-twice(?:[/?](?-u:.*))?$"},"position":2,"redirect":3,"redirect_scheme":null,"redirect_template":"HTTP/1.1 302 Found\r\nLocation: %REDIRECT_LOCATION\r\nX-Route: redirect\r\nX-Echo: %REDIRECT_LOCATION\r\nConnection: close\r\n\r\n","required_auth":null,"rewrite_host":null,"rewrite_path":"/elsewhere","rewrite_port":null,"tags":{}}}}
+  {"request_type":{"ADD_HTTP_FRONTEND":{"address":{"ip":{"inner":{"V4":2130706433}},"port":32991},"cluster_id":null,"header_predicates":[],"headers":[],"hostname":"app.example.com","hsts":null,"method":null,"path":{"kind":3,"value":"^/plain(?:[/?](?-u:.*))?$"},"position":2,"redirect":3,"redirect_scheme":null,"redirect_template":null,"required_auth":null,"rewrite_host":null,"rewrite_path":"/elsewhere","rewrite_port":null,"tags":{}}}}
+  {"request_type":{"ADD_HTTP_FRONTEND":{"address":{"ip":{"inner":{"V4":2130706433}},"port":32991},"cluster_id":null,"header_predicates":[],"headers":[],"hostname":"app.example.com","hsts":null,"method":null,"path":{"kind":3,"value":"^/tpl(?:[/?](?-u:.*))?$"},"position":2,"redirect":3,"redirect_scheme":null,"redirect_template":"HTTP/1.1 302 Found\r\nLocation: %REDIRECT_LOCATION\r\nX-Route: redirect\r\nCache-Control: no-store\r\nX-Var: %ROUTE\r\nX-Pct: %OFF\r\nConnection: close\r\nSozu-Id: %REQUEST_ID\r\n\r\n","required_auth":null,"rewrite_host":null,"rewrite_path":"/elsewhere","rewrite_port":null,"tags":{}}}}
+  {"request_type":{"ADD_HTTP_FRONTEND":{"address":{"ip":{"inner":{"V4":2130706433}},"port":32991},"cluster_id":null,"header_predicates":[],"headers":[],"hostname":"app.example.com","hsts":null,"method":null,"path":{"kind":3,"value":"^/tpl-bad-status(?:[/?](?-u:.*))?$"},"position":2,"redirect":3,"redirect_scheme":null,"redirect_template":"HTTP/1.1 301 Moved Permanently\r\nLocation: %REDIRECT_LOCATION\r\nX-Route: redirect\r\nConnection: close\r\n\r\n","required_auth":null,"rewrite_host":null,"rewrite_path":"/elsewhere","rewrite_port":null,"tags":{}}}}
+  {"request_type":{"ADD_HTTP_FRONTEND":{"address":{"ip":{"inner":{"V4":2130706433}},"port":32991},"cluster_id":null,"header_predicates":[],"headers":[],"hostname":"app.example.com","hsts":null,"method":null,"path":{"kind":3,"value":"^/tpl-bad-twice(?:[/?](?-u:.*))?$"},"position":2,"redirect":3,"redirect_scheme":null,"redirect_template":"HTTP/1.1 302 Found\r\nLocation: %REDIRECT_LOCATION\r\nX-Route: redirect\r\nX-Echo: %REDIRECT_LOCATION\r\nConnection: close\r\n\r\n","required_auth":null,"rewrite_host":null,"rewrite_path":"/elsewhere","rewrite_port":null,"tags":{}}}}
+apply: every request acknowledged (main process and workers)
+
+--- /plain ---
+  HTTP listener, HTTP/1.1:
+    < HTTP/1.1 302 Found
+    < Location: http://app.example.com/elsewhere?q=1
+    < Connection: close
+    < Sozu-Id: 01M8YPYYX9J2PTFM3XRJ8Y3Z0G
+  HTTPS listener, HTTP/1.1:
+    < HTTP/1.1 302 Found
+    < Location: https://app.example.com/elsewhere?q=1
+    < Connection: close
+    < Sozu-Id: 01M8YPYYXKSRXWG5D0VB5ZHRS0
+  HTTPS listener, HTTP/2:
+    < HTTP/2 302
+    < location: https://app.example.com/elsewhere?q=1
+    < sozu-id: 01M8YPYYZRHH96H1YTD8VVMWN3
+
+--- /tpl ---
+  HTTP listener, HTTP/1.1:
+    < HTTP/1.1 302 Found
+    < Location: http://app.example.com/elsewhere?q=1
+    < X-Route: redirect
+    < Cache-Control: no-store
+    < X-Var: GET app.example.com:32991/tpl?q=1
+    < X-Pct: %OFF
+    < Connection: close
+    < Sozu-Id: 01M8YPYZ01KEFD5QRCA164CCXN
+  HTTPS listener, HTTP/1.1:
+    < HTTP/1.1 302 Found
+    < Location: https://app.example.com/elsewhere?q=1
+    < X-Route: redirect
+    < Cache-Control: no-store
+    < X-Var: GET app.example.com:32993/tpl?q=1
+    < X-Pct: %OFF
+    < Connection: close
+    < Sozu-Id: 01M8YPYZ0621T866TC9NNAGGC6
+  HTTPS listener, HTTP/2:
+    < HTTP/2 302
+    < location: https://app.example.com/elsewhere?q=1
+    < x-route: redirect
+    < cache-control: no-store
+    < x-var: GET app.example.com:32993/tpl?q=1
+    < x-pct: %OFF
+    < sozu-id: 01M8YPYZ0G3SPKSE9XBKD8R633
+
+--- /tpl-bad-status ---
+  HTTP listener, HTTP/1.1:
+    < HTTP/1.1 302 Found
+    < Location: http://app.example.com/elsewhere?q=1
+    < Connection: close
+    < Sozu-Id: 01M8YPYZ0N721FQ3B30MEZ6J0M
+  HTTPS listener, HTTP/1.1:
+    < HTTP/1.1 302 Found
+    < Location: https://app.example.com/elsewhere?q=1
+    < Connection: close
+    < Sozu-Id: 01M8YPYZ0TVHNEZHZ37ZX757TP
+  HTTPS listener, HTTP/2:
+    < HTTP/2 302
+    < location: https://app.example.com/elsewhere?q=1
+    < sozu-id: 01M8YPYZ157A1Y29Q2QXJ9BJ8E
+
+--- /tpl-bad-twice ---
+  HTTP listener, HTTP/1.1:
+    < HTTP/1.1 302 Found
+    < Location: http://app.example.com/elsewhere?q=1
+    < Connection: close
+    < Sozu-Id: 01M8YPYZ1AF7724HQSQETBYXEC
+  HTTPS listener, HTTP/1.1:
+    < HTTP/1.1 302 Found
+    < Location: https://app.example.com/elsewhere?q=1
+    < Connection: close
+    < Sozu-Id: 01M8YPYZ1G7XHXJET5MMN5D2WZ
+  HTTPS listener, HTTP/2:
+    < HTTP/2 302
+    < location: https://app.example.com/elsewhere?q=1
+    < sozu-id: 01M8YPYZ1TV240Q886RFAZJV56
+
+== done ==

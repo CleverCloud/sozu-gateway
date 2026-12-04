@@ -4275,6 +4275,209 @@ mod redirect_port {
     }
 }
 
+/// A redirect is Sōzu's own answer, which never carries the frontend's
+/// response header edits (measured on 2.3.7,
+/// `docs/probes/redirect-response-headers_sozu-2.3.7_2026-12-03.txt`): a rule
+/// asking for both is refused rather than served without the edits. Request
+/// edits have no request to apply to beside a redirect, and stay programmed.
+mod redirect_beside_header_modifiers {
+    use super::*;
+
+    const REFUSAL: &str = "ResponseHeaderModifier beside a RequestRedirect";
+
+    /// One redirect rule carrying `filters` (and `backend_refs`, which the CRD
+    /// forbids beside a redirect but an older one let through), followed, with
+    /// `sibling`, by a plain rule that must keep routing whatever happens to
+    /// the first.
+    fn build_route(
+        filters: serde_json::Value,
+        backend_refs: serde_json::Value,
+        sibling: bool,
+    ) -> sozu_gw_builder::BuildOutput {
+        let mut rules = vec![json!({
+            "matches": [{ "path": { "type": "PathPrefix", "value": "/old" } }],
+            "filters": filters,
+            "backendRefs": backend_refs
+        })];
+        if sibling {
+            rules.push(json!({
+                "matches": [{ "path": { "type": "PathPrefix", "value": "/plain" } }],
+                "backendRefs": [{ "name": "web", "port": 80 }]
+            }));
+        }
+        let route: HttpRoute = from_json(json!({
+            "metadata": { "name": "route", "namespace": "demo" },
+            "spec": {
+                "parentRefs": [{ "name": "gw" }],
+                "hostnames": ["app.example.com"],
+                "rules": rules
+            }
+        }));
+        build(&BuildConfig::default(), &inputs_with(route))
+    }
+
+    fn build_rule(
+        filters: serde_json::Value,
+        backend_refs: serde_json::Value,
+    ) -> sozu_gw_builder::BuildOutput {
+        build_route(filters, backend_refs, true)
+    }
+
+    fn redirected(out: &sozu_gw_builder::BuildOutput) -> Option<&ir::Frontend> {
+        out.ir
+            .frontends
+            .iter()
+            .find(|f| f.path == ir::PathMatch::Prefix("/old".into()))
+    }
+
+    fn plain_routes(out: &sozu_gw_builder::BuildOutput) -> bool {
+        out.ir
+            .frontends
+            .iter()
+            .any(|f| f.path == ir::PathMatch::Prefix("/plain".into()))
+    }
+
+    fn redirect() -> serde_json::Value {
+        json!({ "type": "RequestRedirect", "requestRedirect": {
+            "path": { "type": "ReplaceFullPath", "replaceFullPath": "/new" } } })
+    }
+
+    #[test]
+    fn response_header_edits_beside_a_redirect_refuse_the_rule() {
+        for modifier in [
+            json!({ "set": [{ "name": "Cache-Control", "value": "no-store" }] }),
+            json!({ "add": [{ "name": "X-Moved", "value": "yes" }] }),
+            json!({ "remove": ["Sozu-Id"] }),
+        ] {
+            let edit =
+                json!({ "type": "ResponseHeaderModifier", "responseHeaderModifier": modifier });
+            for (filters, backend_refs) in [
+                (json!([redirect(), edit.clone()]), json!([])),
+                // Whatever the filter order: Sōzu's answer does not depend on it.
+                (json!([edit.clone(), redirect()]), json!([])),
+                // Past an older CRD, a redirect beside a backendRef still wins
+                // over the cluster in Sōzu, so the edits are lost the same way.
+                (
+                    json!([redirect(), edit.clone()]),
+                    json!([{ "name": "web", "port": 80 }]),
+                ),
+            ] {
+                // The route-level condition is asserted where the refused rule
+                // is the route's only one: beside a rule left serving, how the
+                // route reads is route status's business, not this refusal's.
+                for sibling in [false, true] {
+                    let out = build_route(filters.clone(), backend_refs.clone(), sibling);
+                    let parent = &out.routes[0].parents[0];
+                    assert!(redirected(&out).is_none(), "{filters}: not programmed");
+                    if sibling {
+                        assert!(
+                            plain_routes(&out),
+                            "{filters}: the sibling rule keeps routing"
+                        );
+                    } else {
+                        assert!(!parent.accepted, "{filters}");
+                        assert_eq!(parent.accepted_reason, "UnsupportedValue", "{filters}");
+                    }
+                    assert_eq!(
+                        parent
+                            .problems
+                            .iter()
+                            .filter(|p| matches!(p, Problem::FilterUnsupported { kind }
+                                if kind.starts_with(REFUSAL)))
+                            .count(),
+                        1,
+                        "{filters}: {:?}",
+                        parent.problems
+                    );
+                }
+            }
+        }
+    }
+
+    /// A redirect refused for its own sake still names the response edits, so
+    /// fixing the status alone does not meet a second refusal unannounced.
+    #[test]
+    fn a_redirect_refused_otherwise_still_names_the_response_edits() {
+        let out = build_rule(
+            json!([
+                { "type": "RequestRedirect", "requestRedirect": { "scheme": "https", "statusCode": 307 } },
+                { "type": "ResponseHeaderModifier", "responseHeaderModifier": {
+                    "add": [{ "name": "X-Moved", "value": "yes" }] } }
+            ]),
+            json!([]),
+        );
+        let problems = &out.routes[0].parents[0].problems;
+        assert!(redirected(&out).is_none());
+        assert!(problems
+            .iter()
+            .any(|p| matches!(p, Problem::FilterUnsupported { kind } if kind.contains("307"))));
+        assert!(problems.iter().any(
+            |p| matches!(p, Problem::FilterUnsupported { kind } if kind.starts_with(REFUSAL))
+        ));
+    }
+
+    /// A ResponseHeaderModifier naming no header asks for nothing, which the
+    /// redirect honours as it is.
+    #[test]
+    fn a_response_header_modifier_naming_no_header_keeps_the_redirect() {
+        for modifier in [json!({}), json!({ "set": [], "add": [], "remove": [] })] {
+            let out = build_rule(
+                json!([
+                    redirect(),
+                    { "type": "ResponseHeaderModifier", "responseHeaderModifier": modifier }
+                ]),
+                json!([]),
+            );
+            let parent = &out.routes[0].parents[0];
+            assert!(parent.accepted, "{modifier}");
+            assert!(
+                parent.problems.is_empty(),
+                "{modifier}: {:?}",
+                parent.problems
+            );
+            let front = redirected(&out).expect("the redirect is programmed");
+            assert!(front.filters.redirect.is_some());
+            assert!(front.filters.header_mods.is_empty());
+        }
+    }
+
+    /// Request edits beside a redirect are programmed as they always were:
+    /// the redirect forwards no request, so they have nothing to edit.
+    #[test]
+    fn request_header_edits_beside_a_redirect_are_programmed_as_before() {
+        let out = build_rule(
+            json!([
+                { "type": "RequestHeaderModifier", "requestHeaderModifier": {
+                    "set": [{ "name": "X-Env", "value": "prod" }],
+                    "add": [{ "name": "X-Extra", "value": "yes" }],
+                    "remove": ["X-Debug"]
+                } },
+                redirect()
+            ]),
+            json!([]),
+        );
+        let parent = &out.routes[0].parents[0];
+        assert!(parent.accepted);
+        assert!(parent.problems.is_empty(), "{:?}", parent.problems);
+        let front = redirected(&out).expect("the redirect is programmed");
+        assert!(front.cluster_id.is_none());
+        assert_eq!(
+            front
+                .filters
+                .redirect
+                .as_ref()
+                .and_then(|r| r.path.as_deref()),
+            Some("/new")
+        );
+        assert_eq!(front.filters.header_mods.len(), 4);
+        assert!(front
+            .filters
+            .header_mods
+            .iter()
+            .all(|m| m.on == ir::HeaderTarget::Request));
+    }
+}
+
 /// HTTPRoute `URLRewrite`: the `hostname` is wired onto Sōzu's `rewrite_host`
 /// (one `Host` line since Sōzu 2.3.4, measured), a `ReplaceFullPath` path onto
 /// `rewrite_path` wherever Sōzu keeps the request's query after it — every

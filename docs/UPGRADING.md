@@ -278,6 +278,39 @@ older Sōzu.
 
 ---
 
+## A redirect beside response header edits is refused
+
+An HTTPRoute rule with a `RequestRedirect` and a `ResponseHeaderModifier` used
+to be programmed whole, and Sōzu answered its redirect **without** the response
+edits: the `301`/`302`/`308` is Sōzu's own answer, and the frontend's response
+header edits apply only to a response a backend sends
+([measured on 2.3.7](probes/redirect-response-headers_sozu-2.3.7_2026-12-03.txt),
+on both listeners and over HTTP/2). Such a rule is now refused instead
+(`Accepted: False` / `UnsupportedValue`, a `FilterUnsupported` Warning Event on
+the route) and **no longer programmed**: from the first reconcile after the
+upgrade, its requests get no redirect and fall to whatever else matches them —
+another rule or route, or Sōzu's `404`. The route's other rules keep routing.
+A `ResponseHeaderModifier` that names no header asks for nothing and is not
+refused; a `RequestHeaderModifier` beside a redirect is programmed as before
+(no request is forwarded for it to edit). To list the routes this affects
+before upgrading:
+
+```sh
+kubectl get httproute -A -o json | jq -r '.items[]
+  | select(any(.spec.rules[]?;
+      any(.filters[]?; .type == "RequestRedirect")
+      and any(.filters[]?; .type == "ResponseHeaderModifier"
+        and ([.responseHeaderModifier | .set, .add, .remove | .[]?] | length > 0))))
+  | "\(.metadata.namespace)/\(.metadata.name)"'
+```
+
+Remove the `ResponseHeaderModifier` from those rules to keep the redirect:
+clients get exactly the answer they got before, since the edits never reached
+it. The IR and the shadow format are unchanged; a downgraded controller
+programs such a rule again, without its edits.
+
+---
+
 ## Sōzu 2.3.7
 
 The chart deploys Sōzu 2.3.7 and the controller links the matching command library.

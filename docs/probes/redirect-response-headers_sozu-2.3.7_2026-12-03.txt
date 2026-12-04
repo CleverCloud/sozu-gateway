@@ -1,0 +1,102 @@
+== image clevercloud/sozu:2.3.7 (sozu 2.3.7 () +jemallocator +crypto-ring) sha256:662aaaa1495fd143c92d1b4363033523975fe1feb361e8b9f4d4a6b51dbc9907; probe binary redirect_response_headers_probe, an ad hoc sozu-gw-agent example at 7edc47b (sozu-command-lib =2.3.7) that programs Sōzu through IR -> translator -> agent, source not in this repository
+== run 2026-12-03: docker run -d --network host --user 1000:1000 -v <socket dir>:<same path> clevercloud/sozu:2.3.7 start -c <socket dir>/config.toml
+== config = deploy/sozu/config.toml at 7edc47b with only command_socket/pid_file_path moved under the bind-mounted socket dir and the listeners moved to http 127.0.0.1:32791 / https 127.0.0.1:32793 (2 workers)
+== env SOZU_SOCK=<socket dir>/sozu.sock PROBE_HTTP=127.0.0.1:32791 PROBE_HTTPS=127.0.0.1:32793 PROBE_BACKEND=127.0.0.1:32795
+== client: curl 8.5.0 (OpenSSL 3.0.13, nghttp2 1.59.0) -sS -k -D - with --resolve app.example.com:<port>:127.0.0.1, response header lines only, Date and Content-Length elided; the HTTPS listener serves crates/translator/tests/fixtures/cert_a.pem (app.example.com)
+== backend: the probe's in-process HTTP/1.1 echo, answering 200 with "X-Served-By: backend"
+== question: an HTTPRoute rule with a RequestRedirect beside a ResponseHeaderModifier, as the controller at 7edc47b emits it (one cluster-less frontend carrying both), against the same edits on a forwarded route (/fwd). The response edits on every frontend but /redirect-host: set X-Route (delete, then append), add X-Extra: yes, remove X-Served-By, remove Sozu-Id. /redirect-host instead carries a RequestHeaderModifier set of Host to other.example.com beside a redirect with a path target and no hostname: does the edit reach the Location?
+== redirect + response header edits probe ==
+emitted 13 requests; the redirect frontends as sent:
+  {"request_type":{"ADD_HTTPS_FRONTEND":{"address":{"ip":{"inner":{"V4":2130706433}},"port":32793},"cluster_id":"probe.app.80","header_predicates":[],"headers":[{"key":"X-Route","position":2,"val":""},{"key":"X-Route","position":2,"val":"fwd"},{"key":"X-Extra","position":2,"val":"yes"},{"key":"X-Served-By","position":2,"val":""},{"key":"Sozu-Id","position":2,"val":""}],"hostname":"app.example.com","hsts":null,"method":null,"path":{"kind":3,"value":"^/fwd(?:[/?](?-u:.*))?$"},"position":2,"redirect":null,"redirect_scheme":null,"redirect_template":null,"required_auth":null,"rewrite_host":null,"rewrite_path":null,"rewrite_port":null,"tags":{}}}}
+  {"request_type":{"ADD_HTTPS_FRONTEND":{"address":{"ip":{"inner":{"V4":2130706433}},"port":32793},"cluster_id":null,"header_predicates":[],"headers":[{"key":"X-Route","position":2,"val":""},{"key":"X-Route","position":2,"val":"redirect"},{"key":"X-Extra","position":2,"val":"yes"},{"key":"X-Served-By","position":2,"val":""},{"key":"Sozu-Id","position":2,"val":""}],"hostname":"app.example.com","hsts":null,"method":null,"path":{"kind":3,"value":"^/redirect(?:[/?](?-u:.*))?$"},"position":2,"redirect":3,"redirect_scheme":null,"redirect_template":null,"required_auth":null,"rewrite_host":null,"rewrite_path":"/elsewhere","rewrite_port":null,"tags":{}}}}
+  {"request_type":{"ADD_HTTPS_FRONTEND":{"address":{"ip":{"inner":{"V4":2130706433}},"port":32793},"cluster_id":null,"header_predicates":[],"headers":[{"key":"X-Route","position":2,"val":""},{"key":"X-Route","position":2,"val":"redirect"},{"key":"X-Extra","position":2,"val":"yes"},{"key":"X-Served-By","position":2,"val":""},{"key":"Sozu-Id","position":2,"val":""}],"hostname":"app.example.com","hsts":null,"method":null,"path":{"kind":3,"value":"^/redirect-301(?:[/?](?-u:.*))?$"},"position":2,"redirect":1,"redirect_scheme":null,"redirect_template":null,"required_auth":null,"rewrite_host":null,"rewrite_path":"/elsewhere","rewrite_port":null,"tags":{}}}}
+  {"request_type":{"ADD_HTTPS_FRONTEND":{"address":{"ip":{"inner":{"V4":2130706433}},"port":32793},"cluster_id":null,"header_predicates":[],"headers":[{"key":"X-Route","position":2,"val":""},{"key":"X-Route","position":2,"val":"redirect"},{"key":"X-Extra","position":2,"val":"yes"},{"key":"X-Served-By","position":2,"val":""},{"key":"Sozu-Id","position":2,"val":""}],"hostname":"app.example.com","hsts":null,"method":null,"path":{"kind":3,"value":"^/redirect-308(?:[/?](?-u:.*))?$"},"position":2,"redirect":4,"redirect_scheme":null,"redirect_template":null,"required_auth":null,"rewrite_host":null,"rewrite_path":"/elsewhere","rewrite_port":null,"tags":{}}}}
+  {"request_type":{"ADD_HTTPS_FRONTEND":{"address":{"ip":{"inner":{"V4":2130706433}},"port":32793},"cluster_id":null,"header_predicates":[],"headers":[{"key":"Host","position":1,"val":""},{"key":"Host","position":1,"val":"other.example.com"}],"hostname":"app.example.com","hsts":null,"method":null,"path":{"kind":3,"value":"^/redirect-host(?:[/?](?-u:.*))?$"},"position":2,"redirect":3,"redirect_scheme":null,"redirect_template":null,"required_auth":null,"rewrite_host":null,"rewrite_path":"/moved","rewrite_port":null,"tags":{}}}}
+  {"request_type":{"ADD_HTTP_FRONTEND":{"address":{"ip":{"inner":{"V4":2130706433}},"port":32791},"cluster_id":"probe.app.80","header_predicates":[],"headers":[{"key":"X-Route","position":2,"val":""},{"key":"X-Route","position":2,"val":"fwd"},{"key":"X-Extra","position":2,"val":"yes"},{"key":"X-Served-By","position":2,"val":""},{"key":"Sozu-Id","position":2,"val":""}],"hostname":"app.example.com","hsts":null,"method":null,"path":{"kind":3,"value":"^/fwd(?:[/?](?-u:.*))?$"},"position":2,"redirect":null,"redirect_scheme":null,"redirect_template":null,"required_auth":null,"rewrite_host":null,"rewrite_path":null,"rewrite_port":null,"tags":{}}}}
+  {"request_type":{"ADD_HTTP_FRONTEND":{"address":{"ip":{"inner":{"V4":2130706433}},"port":32791},"cluster_id":null,"header_predicates":[],"headers":[{"key":"X-Route","position":2,"val":""},{"key":"X-Route","position":2,"val":"redirect"},{"key":"X-Extra","position":2,"val":"yes"},{"key":"X-Served-By","position":2,"val":""},{"key":"Sozu-Id","position":2,"val":""}],"hostname":"app.example.com","hsts":null,"method":null,"path":{"kind":3,"value":"^/redirect(?:[/?](?-u:.*))?$"},"position":2,"redirect":3,"redirect_scheme":null,"redirect_template":null,"required_auth":null,"rewrite_host":null,"rewrite_path":"/elsewhere","rewrite_port":null,"tags":{}}}}
+  {"request_type":{"ADD_HTTP_FRONTEND":{"address":{"ip":{"inner":{"V4":2130706433}},"port":32791},"cluster_id":null,"header_predicates":[],"headers":[{"key":"X-Route","position":2,"val":""},{"key":"X-Route","position":2,"val":"redirect"},{"key":"X-Extra","position":2,"val":"yes"},{"key":"X-Served-By","position":2,"val":""},{"key":"Sozu-Id","position":2,"val":""}],"hostname":"app.example.com","hsts":null,"method":null,"path":{"kind":3,"value":"^/redirect-301(?:[/?](?-u:.*))?$"},"position":2,"redirect":1,"redirect_scheme":null,"redirect_template":null,"required_auth":null,"rewrite_host":null,"rewrite_path":"/elsewhere","rewrite_port":null,"tags":{}}}}
+  {"request_type":{"ADD_HTTP_FRONTEND":{"address":{"ip":{"inner":{"V4":2130706433}},"port":32791},"cluster_id":null,"header_predicates":[],"headers":[{"key":"X-Route","position":2,"val":""},{"key":"X-Route","position":2,"val":"redirect"},{"key":"X-Extra","position":2,"val":"yes"},{"key":"X-Served-By","position":2,"val":""},{"key":"Sozu-Id","position":2,"val":""}],"hostname":"app.example.com","hsts":null,"method":null,"path":{"kind":3,"value":"^/redirect-308(?:[/?](?-u:.*))?$"},"position":2,"redirect":4,"redirect_scheme":null,"redirect_template":null,"required_auth":null,"rewrite_host":null,"rewrite_path":"/elsewhere","rewrite_port":null,"tags":{}}}}
+  {"request_type":{"ADD_HTTP_FRONTEND":{"address":{"ip":{"inner":{"V4":2130706433}},"port":32791},"cluster_id":null,"header_predicates":[],"headers":[{"key":"Host","position":1,"val":""},{"key":"Host","position":1,"val":"other.example.com"}],"hostname":"app.example.com","hsts":null,"method":null,"path":{"kind":3,"value":"^/redirect-host(?:[/?](?-u:.*))?$"},"position":2,"redirect":3,"redirect_scheme":null,"redirect_template":null,"required_auth":null,"rewrite_host":null,"rewrite_path":"/moved","rewrite_port":null,"tags":{}}}}
+
+--- /fwd ---
+  HTTP listener, HTTP/1.1:
+    < HTTP/1.1 200 OK
+    < Connection: close
+    < X-Route: fwd
+    < X-Extra: yes
+  HTTPS listener, HTTP/1.1:
+    < HTTP/1.1 200 OK
+    < Connection: close
+    < X-Route: fwd
+    < X-Extra: yes
+  HTTPS listener, HTTP/2:
+    < HTTP/2 200
+    < x-route: fwd
+    < x-extra: yes
+
+--- /redirect ---
+  HTTP listener, HTTP/1.1:
+    < HTTP/1.1 302 Found
+    < Location: http://app.example.com/elsewhere?q=1
+    < Connection: close
+    < Sozu-Id: 01M8YMAXXNPR1Y7CA91SJFNWH3
+  HTTPS listener, HTTP/1.1:
+    < HTTP/1.1 302 Found
+    < Location: https://app.example.com/elsewhere?q=1
+    < Connection: close
+    < Sozu-Id: 01M8YMAXY4B435ZEKAA5ZK9P5F
+  HTTPS listener, HTTP/2:
+    < HTTP/2 302
+    < location: https://app.example.com/elsewhere?q=1
+    < sozu-id: 01M8YMAXYXXZQCBHA2PPBT5G0Y
+
+--- /redirect-301 ---
+  HTTP listener, HTTP/1.1:
+    < HTTP/1.1 301 Moved Permanently
+    < Location: http://app.example.com/elsewhere?q=1
+    < Connection: close
+    < Sozu-Id: 01M8YMAXZ81YAXVKBV4QJE7M8B
+  HTTPS listener, HTTP/1.1:
+    < HTTP/1.1 301 Moved Permanently
+    < Location: https://app.example.com/elsewhere?q=1
+    < Connection: close
+    < Sozu-Id: 01M8YMAXZKMM4B529MZTBJAKXB
+  HTTPS listener, HTTP/2:
+    < HTTP/2 301
+    < location: https://app.example.com/elsewhere?q=1
+    < sozu-id: 01M8YMAY0CB9ST66ATDQXH1Y1H
+
+--- /redirect-308 ---
+  HTTP listener, HTTP/1.1:
+    < HTTP/1.1 308 Permanent Redirect
+    < Location: http://app.example.com/elsewhere?q=1
+    < Connection: close
+    < Sozu-Id: 01M8YMAY0XRY5G1K4VJAEWE8M0
+  HTTPS listener, HTTP/1.1:
+    < HTTP/1.1 308 Permanent Redirect
+    < Location: https://app.example.com/elsewhere?q=1
+    < Connection: close
+    < Sozu-Id: 01M8YMAY1HQZ650G6J4Z3PB1R3
+  HTTPS listener, HTTP/2:
+    < HTTP/2 308
+    < location: https://app.example.com/elsewhere?q=1
+    < sozu-id: 01M8YMAY39C0692D9AHE80T4K7
+
+--- /redirect-host ---
+  HTTP listener, HTTP/1.1:
+    < HTTP/1.1 302 Found
+    < Location: http://app.example.com/moved?q=1
+    < Connection: close
+    < Sozu-Id: 01M8YMAY3QM32X57F5XFVGAWPC
+  HTTPS listener, HTTP/1.1:
+    < HTTP/1.1 302 Found
+    < Location: https://app.example.com/moved?q=1
+    < Connection: close
+    < Sozu-Id: 01M8YMAY4MJRZ4RH1QPE65ZSGQ
+  HTTPS listener, HTTP/2:
+    < HTTP/2 302
+    < location: https://app.example.com/moved?q=1
+    < sozu-id: 01M8YMAY65F13WJ29ZRXHAN22A
+
+cleanup: 13 requests applied
+== done ==
