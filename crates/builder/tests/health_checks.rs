@@ -664,8 +664,9 @@ fn l4_config(default_on: bool) -> BuildConfig {
     cfg
 }
 
-/// A Service serving 53 over TCP and over UDP: one Service port number, so one
-/// cluster id (`demo.<name>.53`) whatever the route kind.
+/// A Service serving 53 over TCP and over UDP: two entries, so two clusters,
+/// `demo.<name>.53` for the TCP one, listed first, which TCPRoutes and HTTP
+/// routes resolve, and `demo.<name>.53.udp` for the one UDPRoutes resolve.
 fn dns_service(name: &str, annotations: &[(&str, &str)]) -> Service {
     let annotations: BTreeMap<&str, &str> = annotations.iter().copied().collect();
     from_json(json!({
@@ -675,6 +676,44 @@ fn dns_service(name: &str, annotations: &[(&str, &str)]) -> Service {
             { "name": "dns-udp", "port": 53, "protocol": "UDP", "targetPort": 53 }
         ] }
     }))
+}
+
+/// `inputs` with `dns` serving 53 over UDP only: an HTTPRoute to it by number
+/// then resolves the entry a UDPRoute routes to, `demo.dns.53`. A TCPRoute
+/// resolves a TCP entry alone, and an HTTPRoute names a Service port by
+/// number only, so a number the Service exposes over no TCP is its one way
+/// onto a UDP routed cluster (an Ingress names the UDP entry instead, see
+/// [`naming_the_udp_entry`]).
+fn udp_only(mut inputs: Inputs, annotations: &[(&str, &str)]) -> Inputs {
+    let annotations: BTreeMap<&str, &str> = annotations.iter().copied().collect();
+    inputs.services[0] = Arc::new(from_json(json!({
+        "metadata": { "name": "dns", "namespace": "demo", "annotations": annotations },
+        "spec": { "ports": [
+            { "name": "dns-udp", "port": 53, "protocol": "UDP", "targetPort": 53 }
+        ] }
+    })));
+    inputs
+}
+
+/// `inputs` with every Ingress backend naming `dns-udp`, the UDP entry of
+/// `dns`'s 53 and the one a UDPRoute to it resolves: `demo.dns.53.udp`.
+fn naming_the_udp_entry(mut inputs: Inputs) -> Inputs {
+    let ingresses: Vec<Ingress> = inputs
+        .ingresses
+        .iter()
+        .map(|ingress| {
+            let mut ingress = (**ingress).clone();
+            for rule in ingress.spec.as_mut().unwrap().rules.as_mut().unwrap() {
+                for path in &mut rule.http.as_mut().unwrap().paths {
+                    let service = path.backend.service.as_mut().unwrap();
+                    service.port = Some(from_json(json!({ "name": "dns-udp" })));
+                }
+            }
+            ingress
+        })
+        .collect();
+    inputs.ingresses = arcs(ingresses);
+    inputs
 }
 
 fn dns_slice(name: &str, ip: &str) -> EndpointSlice {
@@ -810,7 +849,9 @@ fn a_tcp_route_keeps_its_check() {
 }
 
 #[test]
-fn a_tcp_route_sharing_its_service_port_with_a_udp_route_loses_its_check_and_is_told() {
+fn a_tcp_route_and_a_udp_route_to_one_number_keep_their_own_clusters() {
+    // The TCPRoute resolves the TCP entry and the UDPRoute the UDP one: the
+    // UDP cluster runs no check, and takes none away from the TCP one.
     for (default_on, annotations) in [
         (true, &[][..]),
         (false, &[("sozu.io/health-check", "tcp")][..]),
@@ -819,35 +860,38 @@ fn a_tcp_route_sharing_its_service_port_with_a_udp_route_loses_its_check_and_is_
             &l4_config(default_on),
             &dns_inputs(annotations, true, true, false),
         );
-        assert_eq!(out.ir.l4_frontends.len(), 2);
-        assert!(out
+        let clusters: BTreeMap<ir::L4Protocol, &str> = out
             .ir
             .l4_frontends
             .iter()
-            .all(|f| f.cluster_id == "demo.dns.53"));
+            .map(|f| (f.protocol, f.cluster_id.as_str()))
+            .collect();
         assert_eq!(
-            check_on(&out, "demo.dns.53"),
-            None,
-            "one UDP cluster runs no TCP check"
+            clusters,
+            BTreeMap::from([
+                (ir::L4Protocol::Tcp, "demo.dns.53"),
+                (ir::L4Protocol::Udp, "demo.dns.53.udp"),
+            ])
         );
+        assert_eq!(check_on(&out, "demo.dns.53"), Some(&DEFAULT));
+        assert_eq!(check_on(&out, "demo.dns.53.udp"), None);
+        assert_eq!(
+            emitted_checks(&out.ir),
+            BTreeMap::from([
+                ("demo.dns.53".to_string(), true),
+                ("demo.dns.53.udp".to_string(), false),
+            ])
+        );
+        assert!(route_problems(&out, "dns-tcp").is_empty());
 
-        let tcp = route_problems(&out, "dns-tcp");
-        assert_eq!(tcp.len(), 1, "{tcp:?}");
-        let Problem::HealthCheckNotApplied { service, reason } = tcp[0] else {
-            panic!("{tcp:?}");
-        };
-        assert_eq!(service, "demo/dns");
-        assert!(reason.contains("UDPRoute demo/dns-udp"), "{reason}");
-        assert_eq!(tcp[0].reason(), "HealthCheckNotApplied");
-
+        // Told only when its Service asked for the check itself.
         let udp = route_problems(&out, "dns-udp");
-        assert_eq!(udp.len(), 1, "{udp:?}");
-        assert!(
-            udp[0].to_string().contains("TCP or HTTP traffic"),
-            "{}",
-            udp[0]
-        );
-        // Reported, not refused: both routes still route.
+        if default_on {
+            assert!(udp.is_empty(), "{udp:?}");
+        } else {
+            assert_eq!(udp.len(), 1, "{udp:?}");
+            assert!(udp[0].to_string().contains("UDP traffic"), "{}", udp[0]);
+        }
         for route in &out.routes {
             assert!(route.parents[0].accepted && route.parents[0].resolved_refs);
         }
@@ -855,37 +899,50 @@ fn a_tcp_route_sharing_its_service_port_with_a_udp_route_loses_its_check_and_is_
 }
 
 #[test]
-fn removing_the_udp_route_gives_the_check_back() {
-    let shared = build(&l4_config(true), &dns_inputs(&[], true, true, false));
-    assert_eq!(check_on(&shared, "demo.dns.53"), None);
-    let alone = build(&l4_config(true), &dns_inputs(&[], true, false, false));
-    assert_eq!(check_on(&alone, "demo.dns.53"), Some(&DEFAULT));
+fn a_udp_route_to_the_twin_entry_changes_nothing_on_the_tcp_cluster() {
+    let tcp_cluster = |udp: bool| {
+        let out = build(&l4_config(true), &dns_inputs(&[], true, udp, false));
+        out.ir
+            .clusters
+            .iter()
+            .find(|c| c.id == "demo.dns.53")
+            .cloned()
+            .expect("the TCP entry's cluster")
+    };
+    assert_eq!(tcp_cluster(true), tcp_cluster(false));
+    assert_eq!(tcp_cluster(true).health_check, Some(DEFAULT));
 }
 
 #[test]
 fn a_udp_route_that_loses_its_socket_takes_no_check_away() {
-    // `other` holds the UDP socket (older); `dns-udp` loses it, so no UDP
-    // frontend names `dns`'s cluster and its TCP route keeps the check.
-    let mut inputs = dns_world(&[]);
-    inputs.tcp_routes = arcs(vec![tcp_route("dns-tcp", Some("dns-tcp"), "dns", OLD)]);
+    // The Ingress names `dns`'s UDP entry, so it shares the UDP entry's
+    // cluster. `other-udp` holds the UDP socket (older); `dns-udp` loses it,
+    // so no UDP frontend names that cluster and the Ingress keeps the check.
+    let mut inputs = naming_the_udp_entry(dns_inputs(&[], false, false, true));
     inputs.udp_routes = arcs(vec![
         udp_route("other-udp", Some("dns-udp"), "other", OLD),
         udp_route("dns-udp", Some("dns-udp"), "dns", NEW),
     ]);
     let out = build(&l4_config(true), &inputs);
-    assert_eq!(check_on(&out, "demo.dns.53"), Some(&DEFAULT));
-    assert!(route_problems(&out, "dns-tcp").is_empty());
+    assert_eq!(out.ir.l4_frontends.len(), 1);
+    assert_eq!(out.ir.l4_frontends[0].cluster_id, "demo.other.53.udp");
+    assert_eq!(
+        out.ir.frontends[0].cluster_id.as_deref(),
+        Some("demo.dns.53.udp")
+    );
+    assert_eq!(check_on(&out, "demo.dns.53.udp"), Some(&DEFAULT));
+    assert!(health_problems(&out.results[0].problems).is_empty());
     assert!(route_problems(&out, "dns-udp").is_empty());
-    assert_eq!(check_on(&out, "demo.other.53"), None);
+    assert_eq!(check_on(&out, "demo.other.53.udp"), None);
 }
 
 #[test]
 fn a_udp_route_that_loses_its_socket_leaves_its_cluster_unchecked() {
     // `dns-udp` is the only route to `dns` and loses the UDP socket to the
-    // older `other-udp`: no frontend names `demo.dns.53`, so no UDP frontend
-    // makes it a UDP cluster either. With a check left on it, the translator
-    // would send a TCP-mode `AddCluster` and every worker would TCP-probe
-    // backends that only ever serve datagrams.
+    // older `other-udp`: no frontend names `demo.dns.53.udp`, so no UDP
+    // frontend makes it a UDP cluster either. With a check left on it, the
+    // translator would send a TCP-mode `AddCluster` and every worker would
+    // TCP-probe backends that only ever serve datagrams.
     for (default_on, annotations) in [
         (true, &[][..]),
         (false, &[("sozu.io/health-check", "tcp")][..]),
@@ -897,9 +954,9 @@ fn a_udp_route_that_loses_its_socket_leaves_its_cluster_unchecked() {
         ]);
         let out = build(&l4_config(default_on), &inputs);
         assert_eq!(out.ir.l4_frontends.len(), 1);
-        assert_eq!(out.ir.l4_frontends[0].cluster_id, "demo.other.53");
-        assert_eq!(check_on(&out, "demo.dns.53"), None);
-        assert_eq!(check_on(&out, "demo.other.53"), None);
+        assert_eq!(out.ir.l4_frontends[0].cluster_id, "demo.other.53.udp");
+        assert_eq!(check_on(&out, "demo.dns.53.udp"), None);
+        assert_eq!(check_on(&out, "demo.other.53.udp"), None);
         assert!(
             emitted_checks(&out.ir).values().all(|checked| !checked),
             "{:?}",
@@ -911,11 +968,11 @@ fn a_udp_route_that_loses_its_socket_leaves_its_cluster_unchecked() {
 }
 
 #[test]
-fn every_tcp_route_on_the_shared_cluster_is_told_once_per_parent() {
+fn tcp_routes_beside_a_udp_route_to_the_twin_entry_are_never_told() {
     // `dns-tcp-dup` claims `dns-tcp`'s socket for the same Service — a benign
     // duplicate that never wins a socket of its own — and `dns-tcp-both`
     // attaches to both TCP listeners through one parentRef without
-    // sectionName: two claims, one parent.
+    // sectionName. None of them reaches the UDP entry's cluster.
     let mut inputs = dns_world(&[]);
     inputs.tcp_routes = arcs(vec![
         tcp_route("dns-tcp", Some("dns-tcp"), "dns", OLD),
@@ -924,11 +981,10 @@ fn every_tcp_route_on_the_shared_cluster_is_told_once_per_parent() {
     ]);
     inputs.udp_routes = arcs(vec![udp_route("dns-udp", Some("dns-udp"), "dns", OLD)]);
     let out = build(&l4_config(true), &inputs);
-    assert_eq!(check_on(&out, "demo.dns.53"), None);
-    assert_eq!(route_problems(&out, "dns-tcp").len(), 1);
-    assert_eq!(route_problems(&out, "dns-tcp-dup").len(), 1);
-    let both = route_problems(&out, "dns-tcp-both");
-    assert_eq!(both.len(), 1, "one parentRef, one problem: {both:?}");
+    assert_eq!(check_on(&out, "demo.dns.53"), Some(&DEFAULT));
+    for name in ["dns-tcp", "dns-tcp-dup", "dns-tcp-both", "dns-udp"] {
+        assert!(route_problems(&out, name).is_empty(), "{name}");
+    }
 }
 
 /// The one health-check problem on the Ingress or HTTPRoute that lost its
@@ -943,12 +999,12 @@ fn assert_told_once_about_dns_udp(problems: Vec<&Problem>) {
 }
 
 #[test]
-fn an_ingress_sharing_its_service_port_with_a_udp_route_is_told_and_so_is_the_udp_route() {
+fn an_ingress_sharing_the_udp_entry_with_a_udp_route_is_told_and_so_is_the_udp_route() {
     for (default_on, annotations) in [
         (true, &[][..]),
         (false, &[("sozu.io/health-check", "tcp")][..]),
     ] {
-        let mut inputs = dns_inputs(annotations, false, true, true);
+        let mut inputs = naming_the_udp_entry(dns_inputs(annotations, false, true, true));
         // Two hosts, and a second path on one: three frontends of one owner,
         // one problem.
         let mut ingress = (*inputs.ingresses[0]).clone();
@@ -966,7 +1022,12 @@ fn an_ingress_sharing_its_service_port_with_a_udp_route_is_told_and_so_is_the_ud
 
         let out = build(&l4_config(default_on), &inputs);
         assert_eq!(out.ir.frontends.len(), 3, "{:?}", out.ir.frontends);
-        assert_eq!(check_on(&out, "demo.dns.53"), None);
+        assert!(out
+            .ir
+            .frontends
+            .iter()
+            .all(|f| f.cluster_id.as_deref() == Some("demo.dns.53.udp")));
+        assert_eq!(check_on(&out, "demo.dns.53.udp"), None);
         assert_eq!(route_problems(&out, "dns-udp").len(), 1);
         assert_eq!(out.results.len(), 1);
         assert_told_once_about_dns_udp(health_problems(&out.results[0].problems));
@@ -975,15 +1036,30 @@ fn an_ingress_sharing_its_service_port_with_a_udp_route_is_told_and_so_is_the_ud
     // Off: nothing lost, nothing said.
     let out = build(
         &l4_config(true),
-        &dns_inputs(&[("sozu.io/health-check", "off")], false, true, true),
+        &naming_the_udp_entry(dns_inputs(
+            &[("sozu.io/health-check", "off")],
+            false,
+            true,
+            true,
+        )),
     );
+    assert!(health_problems(&out.results[0].problems).is_empty());
+    assert!(route_problems(&out, "dns-udp").is_empty());
+
+    // By number, the Ingress resolves the TCP entry and keeps its check.
+    let out = build(&l4_config(true), &dns_inputs(&[], false, true, true));
+    assert_eq!(
+        out.ir.frontends[0].cluster_id.as_deref(),
+        Some("demo.dns.53")
+    );
+    assert_eq!(check_on(&out, "demo.dns.53"), Some(&DEFAULT));
     assert!(health_problems(&out.results[0].problems).is_empty());
     assert!(route_problems(&out, "dns-udp").is_empty());
 }
 
 #[test]
-fn an_http_route_sharing_its_service_port_with_a_udp_route_is_told_and_so_is_the_udp_route() {
-    let mut inputs = dns_inputs(&[], false, true, false);
+fn an_http_route_sharing_the_udp_entry_with_a_udp_route_is_told_and_so_is_the_udp_route() {
+    let mut inputs = udp_only(dns_inputs(&[], false, true, false), &[]);
     // Two rules to the same Service: two frontends of one parent, one problem.
     inputs.http_routes = arcs(vec![from_json::<HttpRoute>(json!({
         "metadata": { "name": "dns-over-http", "namespace": "demo" },
@@ -1018,7 +1094,7 @@ fn identical_ingresses_sharing_a_udp_routed_cluster_are_each_told() {
     // port: one route key, one effect, so arbitration keeps the older one's
     // frontend and folds the other in without a collision — both still route,
     // both through the cluster the UDPRoute strips of its check.
-    let mut inputs = dns_inputs(&[], false, true, true);
+    let mut inputs = naming_the_udp_entry(dns_inputs(&[], false, true, true));
     let older = (*inputs.ingresses[0]).clone();
     let mut newer = older.clone();
     newer.metadata.name = Some("dns-over-http-dup".to_string());
@@ -1029,7 +1105,7 @@ fn identical_ingresses_sharing_a_udp_routed_cluster_are_each_told() {
 
     let out = build(&l4_config(true), &inputs);
     assert_eq!(out.ir.frontends.len(), 1, "{:?}", out.ir.frontends);
-    assert_eq!(check_on(&out, "demo.dns.53"), None);
+    assert_eq!(check_on(&out, "demo.dns.53.udp"), None);
     assert_eq!(out.results.len(), 2);
     for result in &out.results {
         assert!(
@@ -1053,7 +1129,7 @@ fn identical_http_route_parents_sharing_a_udp_routed_cluster_are_each_told() {
     // frontend. `dns-over-http-dup`, a second route asking for the same thing,
     // folds in the same way. One frontend is kept; every parent routes
     // through it, so every parent is told — once, whatever its rule count.
-    let mut inputs = dns_inputs(&[], false, true, false);
+    let mut inputs = udp_only(dns_inputs(&[], false, true, false), &[]);
     let mut gateways: Vec<Gateway> = inputs.gateways.iter().map(|g| (**g).clone()).collect();
     gateways.push(from_json(json!({
         "metadata": { "name": "gw2", "namespace": "demo" },
@@ -1118,14 +1194,18 @@ fn identical_http_route_parents_sharing_a_udp_routed_cluster_are_each_told() {
 #[test]
 fn a_udp_only_service_is_reported_only_when_it_asks_for_a_check() {
     // The default never applied to datagrams: nothing to report.
-    let out = build(&l4_config(true), &dns_inputs(&[], false, true, false));
+    let out = build(
+        &l4_config(true),
+        &udp_only(dns_inputs(&[], false, true, false), &[]),
+    );
     assert_eq!(check_on(&out, "demo.dns.53"), None);
     assert!(route_problems(&out, "dns-udp").is_empty());
 
     // The Service asked for one itself: say it is not running.
+    let tcp = &[("sozu.io/health-check", "tcp")][..];
     let out = build(
         &l4_config(false),
-        &dns_inputs(&[("sozu.io/health-check", "tcp")], false, true, false),
+        &udp_only(dns_inputs(tcp, false, true, false), tcp),
     );
     assert_eq!(check_on(&out, "demo.dns.53"), None);
     let udp = route_problems(&out, "dns-udp");
@@ -1138,6 +1218,7 @@ fn a_udp_only_service_is_reported_only_when_it_asks_for_a_check() {
         &dns_inputs(&[("sozu.io/health-check", "off")], true, true, false),
     );
     assert_eq!(check_on(&out, "demo.dns.53"), None);
+    assert_eq!(check_on(&out, "demo.dns.53.udp"), None);
     assert!(route_problems(&out, "dns-tcp").is_empty());
     assert!(route_problems(&out, "dns-udp").is_empty());
 }

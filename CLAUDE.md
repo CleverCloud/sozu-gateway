@@ -478,14 +478,21 @@ changes.
 - **A backend port's `appProtocol` is read on HTTP routes only** (GEP-1911), at the Ingress and
   HTTPRoute call sites — never inside the shared `add_service_route`, which TCPRoute/UDPRoute use
   (a layer-4 route to a TLS port is passthrough). An HTTP route's port *number* resolves to the
-  Service's TCP entry when the number is also exposed over UDP (`PortRef::HttpNumber`); a layer-4
-  route still takes the first entry. Each entry is its own cluster — the first carrying a number
-  keeps `namespace.service.port`, a later twin gets its protocol appended (`….53.tcp`) — so twins
-  never pool their pod ports. `kubernetes.io/h2c` turns `ir::Cluster::http2` on, and the
-  translator emits it as `Some(true)` or not at all: an `AddCluster` without it resets Sōzu to
-  HTTP/1.1, measured. `kubernetes.io/wss` is refused **in status only**: an HTTPRoute reads
-  `ResolvedRefs: False`/`UnsupportedProtocol`, it and an Ingress get a Warning Event, but the
-  rule is **still programmed as before** (cleartext HTTP/1.1) — dropping its match would let
+  Service's TCP entry wherever it is listed, else to the first entry carrying the number
+  (`PortRef::HttpNumber`); a layer-4 route's port resolves only to the entry of its own protocol,
+  TCP for a TCPRoute, UDP for a UDPRoute (`PortRef::L4Number`): a number exposed only over another
+  protocol (a port without `protocol` is TCP) resolves nothing and is reported
+  (`ServicePortProtocolMismatch`), never forwarded to the other entry's pod port; unlike a missing
+  Service, it keeps the route's claim on its socket, which then forwards nothing
+  (`gateway::L4Backend::Refused`), so the refusal never hands an older route's port to a younger
+  one. Each entry is its own cluster — the first carrying a number keeps `namespace.service.port`,
+  a later twin gets its protocol appended (`….53.tcp`), whatever route resolves it — so twins never
+  pool their pod ports, and a TCPRoute never shares a cluster with a UDPRoute.
+  `kubernetes.io/h2c` turns `ir::Cluster::http2` on, and the translator emits it as `Some(true)` or
+  not at all: an `AddCluster` without it resets Sōzu to HTTP/1.1, measured. `kubernetes.io/wss` is refused **in
+  status only**: an HTTPRoute reads `ResolvedRefs: False`/`UnsupportedProtocol`, it and an
+  Ingress get a Warning Event, but the rule is **still programmed as before** (cleartext
+  HTTP/1.1) — dropping its match would let
   another rule answer it (`/ws` falling to `/`). No empty-cluster `503` either: every other invalid
   backendRef drops its match today, and #78 tracks a native error answer. Every other value keeps
   HTTP/1.1.
@@ -609,7 +616,8 @@ changes.
   checks only after route-key and L4 socket arbitration (`settle_health_checks`), since a cluster
   is created the moment a backend resolves: a check stays only on a cluster a programmed HTTP(S)
   frontend proxies to or a TCP frontend routes to, never on one a UDP frontend names, and a Service
-  port shared with a UDPRoute is reported (`HealthCheckNotApplied`) on every owner that loses it. A
+  port entry an HTTP route shares with a UDPRoute (a TCPRoute never does: it resolves the TCP
+  entry) is reported (`HealthCheckNotApplied`) on every owner that loses it. A
   check-only change is one `AddCluster` upsert (measured, `docs/probes/health-check_*`).
 - **Metrics are pulled, not pushed.** Sōzu has no native `/metrics`; the controller serves one
   (`--metrics-listen`, off when the flag is absent; the chart sets it by default via
