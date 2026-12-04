@@ -1,4 +1,9 @@
 {{- define "sozu-gateway.service" -}}
+{{- /* The image first: `helm upgrade --reuse-values` from an old release
+     trips it, and the flag its message names also brings back the chart
+     defaults that the later checks would otherwise trip on (`exposure`, for a
+     release that predates it). */ -}}
+{{- include "sozu-gateway.validateSozuImage" . }}
 {{- include "sozu-gateway.validateExposure" . }}
 {{- /* The chart-wide preconditions are asserted here, and not in the file
      they guard: deployment.yaml re-renders the ConfigMap to checksum it, so a

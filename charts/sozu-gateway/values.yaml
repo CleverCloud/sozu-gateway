@@ -36,6 +36,24 @@ image:
     pullPolicy: IfNotPresent
   sozu:
     repository: clevercloud/sozu
+    # Sōzu 2.3.4 or later, or the render fails: the controller sends `Exact`
+    # paths, `Prefix` paths other than the root `/` and HTTPRoute
+    # `RegularExpression` paths as REGEX_PATH rules, which older releases
+    # refuse, so every reconcile would fail once a route has such a path and
+    # new Pods would never turn Ready. Keep it on the release this chart names;
+    # the controller and Sōzu move together.
+    #
+    # `helm upgrade --reuse-values` replays the previous release's tag in place
+    # of this one: from a chart up to v0.5.0 that is 2.1 or 2.2, and the render
+    # fails. Upgrade with `--reset-then-reuse-values` in its place (Helm
+    # ignores it beside `--reuse-values`), and if your own values pin this
+    # tag, move the pin to this release or drop it (docs/UPGRADING.md).
+    #
+    # Read as a version after dropping a leading `v`, an `@sha256:…` digest
+    # (`2.3.7@sha256:…` is how to pin Sōzu by digest here) and whatever follows
+    # MAJOR.MINOR.PATCH, unweighed (`-debug`; `2.3.4-rc.1` reads as 2.3.4). A
+    # tag that names no version (`latest`, a commit SHA, a build of your own)
+    # is taken on trust: make sure it holds 2.3.4 or later.
     tag: "2.3.7"
     pullPolicy: IfNotPresent
 
@@ -374,9 +392,9 @@ sozu:
   # docs/probes/h2c-prior-knowledge_sozu-2.3.2_2026-11-23.txt), so the new
   # Pods would crash-loop: a rolling upgrade stalls on its first one (and an old
   # Pod whose Sōzu restarts reads the same ConfigMap), a fresh install never
-  # gets one Ready. The render fails when this is on and `image.sozu.tag` is a
-  # version below 2.3.4, one pinned by digest (`2.3.2@sha256:…`) included;
-  # `latest` or a pre-release is not checked. Sōzu also wants `buffer_size` of
+  # gets one Ready. The chart refuses an `image.sozu.tag` below 2.3.4 whatever
+  # this value (see `image.sozu.tag`), and says so when this is on too; a tag
+  # that names no version is not checked. Sōzu also wants `buffer_size` of
   # at least 16 393 on such a listener, which the chart renders. The key is
   # rendered only when on, so the default config is the one an older Sōzu
   # boots with. Changing it rolls the Pods. A true/false, not a string.

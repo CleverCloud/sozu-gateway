@@ -95,21 +95,36 @@ chart-lint:
     helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml --set sozu.h2cPriorKnowledge=false | python3 scripts/check-listener-config.py --h2c off
     helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml --set sozu.h2cPriorKnowledge=null | python3 scripts/check-listener-config.py --h2c off
     helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml --set sozu.h2cPriorKnowledge=true | python3 scripts/check-listener-config.py --h2c on
-    # An image that cannot boot with the key fails the render, with the reason,
-    # whether its tag carries a `v` or a digest (`tag@sha256:…` is how this
-    # chart pins Sōzu by digest); off, an old image is still accepted, and a tag
-    # that is not a plain version is not second-guessed. The value is a boolean
-    # or nothing.
-    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.h2cPriorKnowledge=true --set image.sozu.tag=2.3.2 2>&1 | grep -q 'sozu.h2cPriorKnowledge needs Sōzu 2.3.4 or later'
-    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.h2cPriorKnowledge=true --set image.sozu.tag=v2.3.3 2>&1 | grep -q 'sozu.h2cPriorKnowledge needs Sōzu 2.3.4 or later'
-    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.h2cPriorKnowledge=true --set-string image.sozu.tag=2.3.2@sha256:0000000000000000000000000000000000000000000000000000000000000000 2>&1 | grep -q 'sozu.h2cPriorKnowledge needs Sōzu 2.3.4 or later'
-    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.h2cPriorKnowledge=true --set image.sozu.tag=2.3.4 > /dev/null
-    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.h2cPriorKnowledge=true --set-string image.sozu.tag=2.3.7@sha256:0000000000000000000000000000000000000000000000000000000000000000 > /dev/null
-    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.h2cPriorKnowledge=false --set image.sozu.tag=2.3.2 > /dev/null
-    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.h2cPriorKnowledge=true --set image.sozu.tag=latest > /dev/null
+    # The value is a boolean or nothing. The Sōzu release it needs is the
+    # chart's floor, checked below whatever this value is.
     helm template {{HELM_RELEASE}} {{CHART}} --set sozu.h2cPriorKnowledge=yes 2>&1 | grep -q 'sozu.h2cPriorKnowledge must be true or false'
     helm template {{HELM_RELEASE}} {{CHART}} --set-string sozu.h2cPriorKnowledge=true 2>&1 | grep -q 'sozu.h2cPriorKnowledge must be true or false'
     helm template {{HELM_RELEASE}} {{CHART}} --set sozu.h2cPriorKnowledge=1 2>&1 | grep -q 'sozu.h2cPriorKnowledge must be true or false'
+    # The data plane must be Sōzu 2.3.4 or later, whatever else is set: the
+    # controller sends REGEX_PATH rules, which older releases refuse, and
+    # `helm upgrade --reuse-values` from a chart up to v0.5.0 replays a 2.1 or
+    # 2.2 tag. The message names that trap and its fix. A tag is read with or
+    # without a `v`, before a digest (`tag@sha256:…` is how this chart pins
+    # Sōzu by digest) or a suffix, and compared as a version, not as text; one
+    # that names no version (`latest`, a commit SHA) is taken on trust.
+    helm template {{HELM_RELEASE}} {{CHART}} --set image.sozu.tag=2.2.1 2>&1 | grep -q 'image.sozu.tag is "2.2.1", but this chart needs Sōzu 2.3.4 or later.*--reuse-values.*--reset-then-reuse-values (Helm 3.14+) in its place.*drop the pin or move it to the release this chart ships.*never below 2.3.4'
+    # Checked before `exposure`: a `--reuse-values` replay of a release that
+    # predates that key (v0.1.0, v0.2.0) must get this message, whose fix also
+    # brings the key's default back, not the exposure error.
+    helm template {{HELM_RELEASE}} {{CHART}} --set exposure=null --set image.sozu.tag=2.1.0 2>&1 | grep -q 'needs Sōzu 2.3.4 or later'
+    helm template {{HELM_RELEASE}} {{CHART}} --set image.sozu.tag=2.3.3 2>&1 | grep -q 'needs Sōzu 2.3.4 or later'
+    helm template {{HELM_RELEASE}} {{CHART}} --set image.sozu.tag=v2.3.3 2>&1 | grep -q 'needs Sōzu 2.3.4 or later'
+    helm template {{HELM_RELEASE}} {{CHART}} --set image.sozu.tag=2.3.3-rc.1 2>&1 | grep -q 'needs Sōzu 2.3.4 or later'
+    helm template {{HELM_RELEASE}} {{CHART}} --set-string image.sozu.tag=2.2.1@sha256:0000000000000000000000000000000000000000000000000000000000000000 2>&1 | grep -q 'needs Sōzu 2.3.4 or later'
+    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.h2cPriorKnowledge=true --set image.sozu.tag=2.3.2 2>&1 | grep -q 'needs Sōzu 2.3.4 or later.*With sozu.h2cPriorKnowledge on, an older Sōzu does not even start'
+    helm template {{HELM_RELEASE}} {{CHART}} --set image.sozu.tag=2.3.4 > /dev/null
+    helm template {{HELM_RELEASE}} {{CHART}} --set image.sozu.tag=2.3.7 > /dev/null
+    helm template {{HELM_RELEASE}} {{CHART}} --set image.sozu.tag=v2.3.7 > /dev/null
+    helm template {{HELM_RELEASE}} {{CHART}} --set image.sozu.tag=2.10.0 > /dev/null
+    helm template {{HELM_RELEASE}} {{CHART}} --set-string image.sozu.tag=2.3.7@sha256:0000000000000000000000000000000000000000000000000000000000000000 > /dev/null
+    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.h2cPriorKnowledge=true --set image.sozu.tag=2.3.4 > /dev/null
+    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.h2cPriorKnowledge=true --set image.sozu.tag=latest > /dev/null
+    helm template {{HELM_RELEASE}} {{CHART}} --set-string image.sozu.tag=026a1fb8709f47928f1696cca54b81caca96ce64 > /dev/null
     helm template {{HELM_RELEASE}} {{CHART}} --set metrics.serviceMonitor.enabled=true > /dev/null
     # The controller refuses header matches on what Sōzu sets before routing,
     # so the listener options that change it must reach the controller too.

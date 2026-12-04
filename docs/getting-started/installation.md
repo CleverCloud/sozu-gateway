@@ -121,6 +121,9 @@ helm upgrade sozu-gateway oci://ghcr.io/clevercloud/sozu-gateway \
 `--reset-then-reuse-values` rather than `--reuse-values`: the latter replays the previous
 release's values *instead of* the new chart's, so a key the new chart adds never takes effect —
 see [UPGRADING.md](../UPGRADING.md#sōzu-is-drained-on-shutdown-and-the-grace-period-grows-to-40s).
+It also keeps the previous release's Sōzu image: from a chart up to v0.5.0 that is 2.1 or 2.2,
+which the controller cannot drive, so the chart refuses to render it
+([UPGRADING.md](../UPGRADING.md#the-chart-refuses-a-sōzu-image-older-than-234)).
 
 A new version bumps both the controller image and the bundled Sōzu version together (they are
 released as a matched pair, because the controller speaks Sōzu's command protocol through a pinned

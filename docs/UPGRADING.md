@@ -220,6 +220,64 @@ binding are deleted.
 Nothing is persisted differently: downgrading the controller needs no Sōzu restart, and the older
 build ignores `retry` again.
 
+## The chart refuses a Sōzu image older than 2.3.4
+
+The render now fails, whatever else is set, when `image.sozu.tag` names a
+Sōzu release below 2.3.4. It used to fail only with `sozu.h2cPriorKnowledge`
+on, and an older image was otherwise deployed under a controller that cannot
+drive it.
+
+**Why.** Since [path rules match the path without its query
+string](#path-rules-match-the-path-without-its-query-string), the controller
+sends every `Exact` path, every `Prefix` path but the root `/`, and every
+HTTPRoute `RegularExpression` path as a `REGEX_PATH` rule, which Sōzu added in
+2.3.4; only an Ingress `ImplementationSpecific` regex and a path holding a
+literal `?` stay `REGEX`. An older data plane refuses each
+`REGEX_PATH` route: the main process of 2.3.0–2.3.3 ([measured on
+2.3.2](probes/regex-path_sozu-2.3.2_2026-11-23.txt)), the workers of 2.2.x
+(read in the 2.2.1 source, not measured). From the first such route on, every
+reconcile fails, for every tenant, so a new gateway Pod never turns Ready: a
+rolling upgrade stalls on its first one while the old Pods keep serving what
+they had, and an install never gets a Ready Pod at all.
+
+**Who is hit.** `helm upgrade --reuse-values` replays the previous release's
+values in place of the new chart's, `image.sozu.tag` included, and every chart
+released up to v0.5.0 defaulted to Sōzu 2.1 or 2.2 (2.2.0 for v0.3.x, 2.2.1 for
+v0.4.0 and v0.5.0). Such an upgrade would keep that image and stall; it now
+fails before anything is applied, with a message that names the flag. So does an
+upgrade whose own values pin the tag below 2.3.4, which earlier notes here told
+`--reuse-values` users to do.
+
+**What to do.** If the upgrade fails with `image.sozu.tag is "2.2.1", but this
+chart needs Sōzu 2.3.4 or later`, nothing was applied. Upgrade again with
+`--reset-then-reuse-values` (Helm 3.14+): it starts from the new chart's values
+and puts only the values you set yourself on top. Use it in place of
+`--reuse-values`, not beside it: Helm ignores it when `--reuse-values` is given
+too.
+
+```sh
+helm get values sozu-gateway -n sozu-system   # what you set yourself
+helm upgrade sozu-gateway oci://ghcr.io/clevercloud/sozu-gateway -n sozu-system \
+  --version <chart version> --reset-then-reuse-values --wait
+```
+
+If what you set yourself pins `image.sozu.tag`, move it to the release the new
+chart names (`--set-string image.sozu.tag=…`) or drop the pin.
+
+**What is checked.** The tag is read without a leading `v` and before an
+`@sha256:…` digest (`2.3.7@sha256:…` is how this chart pins Sōzu by digest),
+and only up to its third number: `v2.3.3`, `2.3.3-rc.1` and `2.2.1@sha256:…`
+are refused, `2.3.4`, `2.3.7@sha256:…` and `2.10.0` accepted. What follows that
+number is not weighed, so a suffix on 2.3.4 itself passes (`2.3.4-rc.1` reads
+as 2.3.4; Sōzu's release workflow pushes no image for a release candidate). A
+tag that names no version (`latest`, a commit SHA such as the ones
+`clevercloud/sozu` publishes for branch builds, a build of your own) is taken
+on trust: the chart cannot tell what it holds, so make sure it is 2.3.4 or
+later. There is no switch to turn the check off: the controller cannot drive an
+older Sōzu.
+
+---
+
 ## Sōzu 2.3.7
 
 The chart deploys Sōzu 2.3.7 and the controller links the matching command library.
@@ -492,10 +550,11 @@ What it costs:
   source). The new gateway Pods would crash-loop: a rolling upgrade stalls on
   the first one while the old ones keep serving (one whose Sōzu restarts reads
   the same ConfigMap and fails too), and a fresh install never gets one Ready.
-  The render fails when the value is on and `image.sozu.tag` is a version below
-  2.3.4, one pinned by digest (`2.3.2@sha256:…`) included. A tag without a
-  plain `MAJOR.MINOR.PATCH` (`latest`, a pre-release) is not checked: do not
-  combine one that may point below 2.3.4 with this value.
+  The render fails when `image.sozu.tag` is a version below 2.3.4, one pinned
+  by digest (`2.3.2@sha256:…`) included, and since the [chart-wide
+  floor](#the-chart-refuses-a-sōzu-image-older-than-234) whatever this value. A
+  tag that names no version (`latest`) is not checked: do not combine one that
+  may point below 2.3.4 with this value.
 - Sōzu wants a `buffer_size` of at least 16 393 bytes on such a listener (read
   in the upstream source); the chart always renders that.
 
