@@ -89,6 +89,9 @@ pub struct GatewayResult {
     pub name: String,
     /// `metadata.uid` of the source Gateway (see `IngressResult::uid`).
     pub uid: Option<String>,
+    /// `metadata.generation` of the source Gateway this result was built
+    /// from: the only generation its status may claim to have observed.
+    pub generation: Option<i64>,
     pub accepted: bool,
     /// Gateway API `Accepted` condition reason, including partial listener acceptance.
     pub accepted_reason: &'static str,
@@ -669,6 +672,7 @@ pub(crate) fn build_gateway(
             namespace: ns,
             name,
             uid: crate::obj_uid(&gw.metadata),
+            generation: gw.metadata.generation,
             accepted,
             accepted_reason,
             programmed,

@@ -223,11 +223,14 @@ where
 /// replaces an array whole, which is why the merged list, not ours alone, is
 /// what gets sent.
 ///
-/// `observed_generation` is set to the object's `metadata.generation`: the Gateway
-/// API requires every condition to carry it, and conformance checks that it tracks
-/// the latest generation. `lastTransitionTime` still only moves when `status`
-/// flips — a generation bump alone updates `observedGeneration` without resetting
-/// the transition time.
+/// `observed_generation` must be a `metadata.generation` the desired conditions
+/// hold for: the Gateway API requires every condition to carry it, and
+/// conformance checks that it tracks the latest generation. The Gateway and
+/// route writers pass the generation their build saw, never that of a later
+/// read, which would declare a spec observed that no build has seen.
+/// `lastTransitionTime` still only moves when `status` flips — a generation
+/// bump alone updates `observedGeneration` without resetting the transition
+/// time.
 fn build_conditions(
     level: &[&str],
     desired: &[Desired],
@@ -362,6 +365,8 @@ async fn write_gatewayclass(client: &Client, gc: &GatewayClassResult) -> Result<
                 message: "Accepted by sozu-gateway".to_string(),
             }],
             cur,
+            // The live generation is one this condition holds for: it reads only
+            // `controllerName`, which is immutable for the life of the object.
             current.metadata.generation,
         );
         // The no-op guard has to cover the features too. Comparing conditions
@@ -420,11 +425,8 @@ struct ListenerStatus {
 
 /// Build `Gateway.status.listeners[]`, reusing each listener condition's previous
 /// `lastTransitionTime` (matched by listener name) so repeated writes are stable.
-fn build_listeners_status(
-    gw: &GatewayResult,
-    current: &DynamicObject,
-    generation: Option<i64>,
-) -> Vec<ListenerStatus> {
+/// The conditions carry the generation `gw` was built from.
+fn build_listeners_status(gw: &GatewayResult, current: &DynamicObject) -> Vec<ListenerStatus> {
     let cur_listeners = raw_list(current.data.get("status"), "listeners").unwrap_or_default();
     gw.listeners
         .iter()
@@ -494,7 +496,7 @@ fn build_listeners_status(
                     },
                 ],
                 prev,
-                generation,
+                gw.generation,
             );
             ListenerStatus {
                 name: l.name.clone(),
@@ -555,7 +557,7 @@ fn build_gateway_conditions(
             },
         ],
         cur,
-        current.metadata.generation,
+        gw.generation,
     )
 }
 
@@ -573,10 +575,28 @@ async fn write_gateway(
         // Its name alone must not inherit the previous instance's addresses.
         return Ok(());
     }
+    if current.metadata.generation != gw.generation {
+        // The spec moved on after the build. Stamping this result with the
+        // live generation would declare a spec observed (and programmed) that
+        // no build has seen; the watch event for that change brings the
+        // reconcile that reports it. `status.addresses` waits with the
+        // conditions: it is published by that same reconcile, so a reflector
+        // lagging the apiserver holds it back until its watch catches up. The
+        // `resourceVersion` precondition below closes the same window between
+        // this read and the patch.
+        debug!(
+            namespace = %gw.namespace,
+            name = %gw.name,
+            built = ?gw.generation,
+            live = ?current.metadata.generation,
+            "Gateway status deferred: its spec changed since the build"
+        );
+        return Ok(());
+    }
     let status = current.data.get("status");
     let cur = raw_list(status, "conditions");
     let desired = build_gateway_conditions(gw, &current, awaiting_address);
-    let listeners = build_listeners_status(gw, &current, current.metadata.generation);
+    let listeners = build_listeners_status(gw, &current);
     // Publish the LoadBalancer address into the Gateway's status (what
     // external-dns's gateway-httproute source reads). Skipped when there is no
     // address yet. Scope alone cannot attribute an old address to a previous
@@ -1544,7 +1564,7 @@ mod tests {
                 "spec": { "controllerName": "sozu.io/gateway-controller" }
             }))
             .unwrap();
-            let inputs = sozu_gw_builder::Inputs {
+            let mut inputs = sozu_gw_builder::Inputs {
                 gateway_classes: vec![std::sync::Arc::new(class)],
                 gateways: vec![std::sync::Arc::new(typed_gateway)],
                 ..Default::default()
@@ -1553,6 +1573,7 @@ mod tests {
             let gateway = &result.gateways[0];
             let awaiting_address =
                 awaiting_address.then_some("Waiting for LoadBalancer Service demo/sozu");
+            assert_eq!(gateway.generation, Some(3), "the build keeps what it saw");
             let mut conditions = build_gateway_conditions(gateway, &current, awaiting_address);
             let (first, second) = (typed(&conditions[0]), typed(&conditions[1]));
             assert_eq!(first.status, accepted);
@@ -1575,7 +1596,7 @@ mod tests {
                 assert!(first.message.contains("not supported"));
             }
 
-            let mut listeners = build_listeners_status(gateway, &current, Some(3));
+            let mut listeners = build_listeners_status(gateway, &current);
             for (listener, protocol) in listeners.iter().zip(&protocols) {
                 assert_eq!(
                     listener.conditions[0]["reason"],
@@ -1608,13 +1629,24 @@ mod tests {
             assert_eq!(conditions, rebuilt, "reconciliation must be a no-op");
             assert_eq!(
                 serde_json::to_value(&listeners).unwrap(),
-                serde_json::to_value(build_listeners_status(gateway, &current, Some(3))).unwrap()
+                serde_json::to_value(build_listeners_status(gateway, &current)).unwrap()
             );
 
+            // A live object that moved on does not move the result built
+            // before it: generation 4 is observed only once a build saw it.
             current.metadata.generation = Some(4);
+            let stale = build_gateway_conditions(gateway, &current, awaiting_address);
+            assert_eq!(conditions, stale);
+            let moved_on: Gateway =
+                serde_json::from_value(serde_json::to_value(&current).unwrap()).unwrap();
+            inputs.gateways = vec![std::sync::Arc::new(moved_on)];
+            let result = sozu_gw_builder::build(&sozu_gw_builder::BuildConfig::default(), &inputs);
+            let gateway = &result.gateways[0];
             let updated = build_gateway_conditions(gateway, &current, awaiting_address);
             assert_ne!(conditions, updated);
-            for condition in updated {
+            let updated_listeners = build_listeners_status(gateway, &current);
+            let listener_conditions = updated_listeners.iter().flat_map(|l| &l.conditions);
+            for condition in updated.iter().chain(listener_conditions) {
                 assert_eq!(condition["observedGeneration"], 4);
                 assert_eq!(condition["lastTransitionTime"], previous);
             }
@@ -1659,7 +1691,7 @@ mod tests {
             )
         };
         let mut current: DynamicObject = serde_json::from_value(current_gateway()).unwrap();
-        let first = build_listeners_status(&gw, &current, Some(1));
+        let first = build_listeners_status(&gw, &current);
         let claimed = programmed(&first, 0);
         assert_eq!(
             (claimed.status.as_str(), claimed.reason.as_str()),
@@ -1682,13 +1714,13 @@ mod tests {
 
         current.data["status"] = json!({ "listeners": first });
         assert_eq!(
-            serde_json::to_value(build_listeners_status(&gw, &current, Some(1))).unwrap(),
+            serde_json::to_value(build_listeners_status(&gw, &current)).unwrap(),
             serde_json::to_value(&first).unwrap(),
             "rebuilding from our own status must be a no-op"
         );
 
         gw.problems.clear();
-        let cleared = build_listeners_status(&gw, &current, Some(1));
+        let cleared = build_listeners_status(&gw, &current);
         assert_eq!(
             programmed(&cleared, 0).message,
             "Listener programmed into Sōzu"
@@ -2229,6 +2261,7 @@ mod tests {
             namespace: "demo".into(),
             name: "gw".into(),
             uid: Some("gateway-original".into()),
+            generation: Some(1),
             accepted: true,
             accepted_reason: "Accepted",
             programmed: true,
@@ -2261,8 +2294,11 @@ mod tests {
     #[tokio::test]
     async fn gateway_status_patch_cannot_overwrite_a_replacement_or_concurrent_update() {
         for next_uid in ["gateway-replacement", "gateway-original"] {
+            // A replacement or a spec change landing between the read and the
+            // patch: the precondition, not the read-time checks, refuses it.
             let mut newer = current_gateway();
             newer["metadata"]["uid"] = json!(next_uid);
+            newer["metadata"]["generation"] = json!(2);
             newer["metadata"]["resourceVersion"] = json!("2");
             newer["status"]["addresses"] = json!([{"type":"IPAddress", "value":"198.51.100.20"}]);
             let (client, state) = mock_client(current_gateway(), false, false);
@@ -2293,6 +2329,88 @@ mod tests {
         let result = write_gateway(&client, &gateway_result(), &pending()).await;
         assert!(matches!(result, Err(kube::Error::Service(_))));
         assert_eq!(state.lock().unwrap().patches, 0);
+    }
+
+    /// A spec change that lands after the build must not be declared observed
+    /// by the result built before it, on the Gateway or on its listeners: the
+    /// write waits for the build that saw the change, then stamps that build's
+    /// generation everywhere, and is a fixed point from there. The address
+    /// waits with the conditions: a deferred write publishes nothing.
+    #[tokio::test]
+    async fn gateway_status_reports_only_the_generation_it_was_built_from() {
+        let observed = |object: &serde_json::Value| -> Vec<serde_json::Value> {
+            let status = &object["status"];
+            status["conditions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(
+                    status["listeners"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|l| l["conditions"].as_array().into_iter().flatten()),
+                )
+                .map(|c| c["observedGeneration"].clone())
+                .collect()
+        };
+        let mut live = current_gateway();
+        live["metadata"]["generation"] = json!(2);
+        live["metadata"]["resourceVersion"] = json!("2");
+        let (client, state) = mock_client(live.clone(), false, false);
+        let assigned = vec![GatewayStatusAddresses {
+            r#type: Some("IPAddress".into()),
+            value: "198.51.100.20".into(),
+        }];
+        let published = Publication::Ready(assigned.clone());
+
+        let mut built = gateway_result();
+        built.listeners = vec![sozu_gw_builder::ListenerStatus {
+            name: "http".into(),
+            supported_kinds: vec!["HTTPRoute".into()],
+            attached_routes: 0,
+            accepted: true,
+            accepted_reason: "Accepted",
+            programmed: true,
+            programmed_reason: "Programmed",
+            resolved_refs: true,
+            resolved_refs_reason: "ResolvedRefs",
+        }];
+        write_gateway(&client, &built, &published).await.unwrap();
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(state.gets, 1);
+            assert_eq!(state.patches, 0, "generation 2 has not been built yet");
+            assert_eq!(state.object, live, "nothing written, not even the address");
+        }
+
+        built.generation = Some(2);
+        write_gateway(&client, &built, &published).await.unwrap();
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(state.patches, 1);
+            let stamps = observed(&state.object);
+            assert_eq!(stamps.len(), 5, "two Gateway and three listener conditions");
+            assert!(stamps.iter().all(|g| *g == json!(2)), "{stamps:?}");
+            assert_eq!(state.object["status"]["addresses"], json!(assigned));
+        }
+        write_gateway(&client, &built, &published).await.unwrap();
+        assert_eq!(
+            state.lock().unwrap().patches,
+            1,
+            "the result is a fixed point"
+        );
+
+        // An older result arriving after a newer one was written (a pass that
+        // built before the change and wrote after it) leaves it alone, even
+        // though it describes other listeners.
+        built.generation = Some(1);
+        built.listeners.clear();
+        let written = state.lock().unwrap().object.clone();
+        write_gateway(&client, &built, &published).await.unwrap();
+        let state = state.lock().unwrap();
+        assert_eq!(state.patches, 1);
+        assert_eq!(state.object, written);
     }
 
     #[tokio::test]
@@ -2526,7 +2644,7 @@ mod tests {
     /// End to end through the writer, as `GatewayPreserveForeignConditions`
     /// runs it: conditions seeded on the Gateway and on a listener survive our
     /// first write, a no-op pass, a change of their own, and the write a
-    /// generation bump forces.
+    /// generation bump forces once a build has seen it.
     #[tokio::test]
     async fn gateway_status_keeps_foreign_gateway_and_listener_conditions() {
         let gateway_foreign = foreign_condition("example.net/GatewayCheck", 1);
@@ -2595,6 +2713,15 @@ mod tests {
             )
         };
         write().await.unwrap();
+        assert_eq!(
+            state.lock().unwrap().patches,
+            1,
+            "a result built before the bump defers"
+        );
+        gateway.generation = Some(2);
+        write_gateway(&client, &gateway, &Publication::NotPublished)
+            .await
+            .unwrap();
         let state = state.lock().unwrap();
         assert_eq!(state.patches, 2);
         let status = &state.object["status"];
