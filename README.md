@@ -44,8 +44,10 @@ and zero-gap rotation; pod-IP backends from `EndpointSlice`s; HTTPRoute filters 
 redirects, and host and full-path rewrites); raw TCP / UDP (L4) forwarding; Prometheus `/metrics`; and idempotent
 hot reload with no proxy restart.
 
-> **Note:** Basic auth and per-IP rate limiting exist in Sōzu but have no core Gateway API filter, so
-> they are not wired yet. See the full support matrix — supported / planned / not supported, with
+> **Note:** Basic auth exists in Sōzu but has no core Gateway API filter, so it is not wired yet. Of
+> Sōzu's per-client limits, the cap on connections per source IP is wired
+> (`sozu.io/max-connections-per-ip`) and the per-subnet one is not; Sōzu has no request-rate
+> limiter. See the full support matrix — supported / planned / not supported, with
 > Sōzu's hard limits called out — in **[docs/features.md](docs/features.md)**.
 
 ---
@@ -65,6 +67,7 @@ helm upgrade --install sozu-gateway \
 Then expose an application by creating an `Ingress` (or `HTTPRoute`) of class `sozu`:
 
 ```console
+kubectl create namespace sozu-demo
 kubectl apply -f examples/ingress/demo-app.yaml
 ```
 
@@ -83,7 +86,7 @@ The controller is configured entirely through the Helm chart
 | ----- | ------- | ----------- |
 | `replicaCount` | `2` | Data-plane replicas. `topologySpreadConstraints` prefers one per node, and per zone where nodes are labelled |
 | `gatewayProvisioning.enabled` | `false` | Automatically create dedicated Deployments and Services for owned Gateways; keep the default instance for Ingress. [Configuration and migration](docs/UPGRADING.md#automatic-gateway-instances) |
-| `ingressClass.name` | `sozu` | Name of the created `IngressClass` (and `GatewayClass`) |
+| `ingressClass.name` | `sozu` | Name of the created `IngressClass`. The chart creates no `GatewayClass`: create one whose `controllerName` is `ingressClass.controllerValue` (`sozu.io/gateway-controller`) |
 | `ingressClass.default` | `false` | Make it the cluster's default `IngressClass` |
 | `service.type` | `LoadBalancer` | How the proxy is exposed |
 | `sozu.drain.delaySeconds` | `5` | Seconds the proxy keeps accepting after the Pod is marked for deletion, before it drains (Sōzu would otherwise stop accepting on the kubelet's SIGTERM, before the endpoint removal propagates). Raise it to your load balancer's depool time under `externalTrafficPolicy: Local` |
@@ -91,7 +94,7 @@ The controller is configured entirely through the Helm chart
 | `rbac.allowStatusWrites` | `false` | Publish the gateway's LoadBalancer address into Ingress / Gateway `.status` |
 | `rbac.allowGatewayStatusWrites` | `true` | Write Gateway API status conditions (they are the API's UX; off = least-privilege, degraded status for **every** route kind) |
 | `metrics.enabled` | `true` | Serve Prometheus `/metrics` (pulled from Sōzu over the command socket) |
-| `metrics.perCluster` | `false` | Also export per-Service / per-backend Sōzu series. Can wedge Sōzu workers on a large gateway — [read this first](docs/UPGRADING.md#metrics-exports-proxy-wide-sōzu-series-only) |
+| `metrics.perCluster` | `false` | Also export per-Service / per-backend Sōzu series. On a large gateway the answer can outgrow Sōzu's command buffer: the scrape first answers `503`, then, past a larger size, Sōzu up to 2.3.6 wedged the workers, where 2.3.7 answers `200` without those workers' series and nothing flags it — [read this first](docs/UPGRADING.md#metrics-exports-proxy-wide-sōzu-series-only) |
 | `metrics.serviceMonitor.enabled` | `false` | Create a `ServiceMonitor`; needs the Prometheus Operator |
 | `sozu.maxBuffers` | `20000` | Buffers per Sōzu worker: two per open HTTP/1 connection or TCP session, idle keep-alives included, so those reach each worker's 10,000-connection limit. An HTTP/2 connection holds one plus two per stream slot it has allocated, finished slots kept for reuse. Buffer-pool memory up to `maxBuffers × 16 KiB` per worker, with TLS and runtime headroom on top, plus Sōzu 2.3's replay captures (up to ~16.8 MB allocated per worker) and HTTP/2 receive windows (~6.25 MiB per stalled upload at 100 streams) |
 | `sozu.maxConnectionsPerIp` | `0` | Default cap on simultaneous connections from one client IP to one Service port, per worker (`0` = unlimited); a Service overrides it with `sozu.io/max-connections-per-ip`. Never applied to a UDPRoute |
@@ -103,7 +106,7 @@ A few behaviours worth knowing:
 
 - **IngressClass** — only Ingresses selecting class `sozu` are reconciled (`spec.ingressClassName`, the legacy `kubernetes.io/ingress.class` annotation, or class-less when `ingressClass.default=true`).
 - **TLS** — `spec.tls[]` Secrets are served by SNI; a host goes HTTPS-on only once its certificate loads, and rotation is applied in place (`ReplaceCertificate`) with no gap.
-- **Metrics** — on by default: each scrape pulls `QueryMetrics` over the command socket and renders Prometheus text on a dedicated `ClusterIP` Service. Proxy-wide series only unless `metrics.perCluster` is set, because the per-cluster query can wedge Sōzu's workers. Best-effort — a socket error returns `503` — but not free: the scrape shares that socket with routing applies, so a slow one can delay them. With more than one replica, scrape the `ServiceMonitor` (per-Endpoint) rather than the Service, whose counters otherwise alternate between Pods.
+- **Metrics** — on by default: each scrape pulls `QueryMetrics` over the command socket and renders Prometheus text on a dedicated `ClusterIP` Service. Proxy-wide series only unless `metrics.perCluster` is set, because the per-cluster answer of a large gateway can outgrow Sōzu's command buffer: the scrape then answers `503` and, past a larger size, loses those workers' series without a sign on 2.3.7, where earlier versions wedged the workers. Best-effort — a socket error returns `503` — but not free: the scrape shares that socket with routing applies, so a slow one can delay them. With more than one replica, scrape the `ServiceMonitor` (per-Endpoint) rather than the Service, whose counters otherwise alternate between Pods.
 - **Data plane** — the controller and Sōzu run as two containers in one Pod sharing the command socket; HTTP / HTTPS listeners are declared statically in Sōzu's [`config.toml`](deploy/sozu/config.toml).
 
 ---

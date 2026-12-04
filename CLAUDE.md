@@ -52,7 +52,7 @@ just e2e-all        # every e2e suite, sharing one freshly-built image
 K8s objects ─▶ reflector caches ─▶ builder ─▶ IR ─▶ translator ─▶ protobuf cmds ─▶ Sōzu socket
 ```
 
-Six workspace crates, layered so the pure ones can be unit-tested without kube or a socket. The
+Seven workspace crates, layered so the pure ones can be unit-tested without kube or a socket. The
 **purity boundary is load-bearing** — keep `ir`, `builder`, and `translator` free of any socket I/O;
 all socket/kube-client I/O lives in `sozu-agent` and `controller`.
 
@@ -274,8 +274,8 @@ that shape.
 Service share a cluster). `allowedRoutes.namespaces.from: Selector` is evaluated against a Namespace label
 index (a cluster-wide Namespace watch, labels only); a selector this build *cannot* evaluate still
 fails closed and is reported. Gateway listeners map to the static listeners by protocol and must
-declare the **advertised** ports (default `80`/`443`, `--gateway-http(s)-port` — the Service's
-client-facing ports, wired by the chart; a mismatch is rejected with `PortUnavailable`); cross-ns
+declare the **advertised** ports (default `80`/`443`, `--exposure` — the Service's client-facing
+ports, rendered by the chart from `exposure`; a mismatch is rejected with `PortUnavailable`); cross-ns
 refs are gated on ReferenceGrant. Anything Sōzu can't represent (weighted multi-backend split,
 query matches, TLS passthrough) is reported as a `Problem` and skipped, never approximated. The
 one backend kept as it was is a `kubernetes.io/wss` port: reported, but still programmed (see
@@ -402,17 +402,26 @@ into one whose `lastTransitionTime` then moves on every pass.
 **Events** on the owning Ingress/Gateway/route ([`controller/src/events.rs`](crates/controller/src/events.rs),
 diffed against the previous pass so resyncs never flood etcd).
 
-**Conformance is a documented partial, by design.** On the v1.6.1 suite, unconditioned, the
-GATEWAY-HTTP profile scores **20/37 core, 1/3 extended** — full run log, per-test attribution and
-reproduction in [docs/E2E-RESULTS.md](docs/E2E-RESULTS.md) §6, reports in
-[docs/conformance/](docs/conformance/) (immutable, one file per run). Rows 2–4 of that log predate
-the `Selector` implementation, when the suite **aborted in setup** because
-`NamespacesMustBeReady` demands every base Gateway be `Programmed: True` and one of them uses
-`from: Selector`; those rows are conditioned and must never be quoted bare. The profile **cannot
-fully pass** on Sōzu (no per-request weighted splits, no query matching, no HTTP 500,
-header matches Sōzu can only order by insertion are refused — HTTPRouteHeaderMatching loses three
-of its matches), so don't chase
-the "Conformant" badge — and don't read the recorded failures as regressions.
+**Conformance is documented, not claimed.** Every profile result the run log records is
+`failure` — not "partial", which upstream reserves for skipped tests or unexpected setup steps with
+no failure. Of the other reports in docs/conformance/, the 2026-09-10 after-fixes candidate
+reached TCP and UDP `success` with workarounds since closed, and a focused run with nothing failed
+reads `partial`; neither describes master. On the v1.6.2 suite, unconditioned, master 7edc47b on
+Sōzu 2.3.7 scores GATEWAY-HTTP **23/37 core, 2/3 extended**, TCP 17/19 and UDP 19/20
+(2026-11-27); the v1.7.0 suite, run on 2026-12-01 with the 43 non-mesh extended features that have
+a test declared (an exploratory map whose extended column counts what works, not what is claimed),
+scores core HTTP **23/40**, TCP 18/20 and UDP 18/21, and TLS 12/21 and GRPC 11/17 on Gateway-level
+tests only (TLSRoute and GRPCRoute are not implemented, and one TLS pass is vacuous) — full run
+log, per-test attribution and reproduction in
+[docs/E2E-RESULTS.md](docs/E2E-RESULTS.md) §6, reports in [docs/conformance/](docs/conformance/)
+(immutable, one file per run). Rows 2–4 of that log predate the `Selector` implementation, when
+the suite **aborted in setup** because `NamespacesMustBeReady` demands every base Gateway be
+`Programmed: True` and one of them uses `from: Selector`; those rows are conditioned and must
+never be quoted bare. The HTTP profile **cannot fully pass** on Sōzu (no per-request weighted
+splits; no HTTP 500, which eight v1.7.0 core tests need; header matches Sōzu can only order by
+insertion are refused — HTTPRouteHeaderMatching loses three of its matches; query matching is only
+an extended test), so don't chase the "Conformant" badge — and don't read the recorded failures as
+regressions.
 `GatewayClass.status.supportedFeatures` is published **empty** on purpose: an entry goes in only
 when a recorded run shows its tests passing. [docs/features.md](docs/features.md) is the
 user-facing support matrix (supported / planned / not supported); keep it in sync when support
@@ -439,10 +448,12 @@ changes.
   `check_l4_conflicts` stays as a net, but it must never be what settles this: it returns an error
   that `reconcile` propagates with `?`, so one tenant's second route would fail the whole reconcile,
   HTTP included.
-- **A layer-4 port can never be 443** — the Service already publishes `443/TCP` for `https` and a
-  Service cannot expose one `(port, protocol)` twice — and no bind may be privileged (uid 1000,
-  all capabilities dropped). Both are `fail`ed by the chart's `validateExposure` helper rather than
-  left to a raw apiserver rejection.
+- **A layer-4 entry may advertise only a `(port, transport)` no other `exposure` entry holds** —
+  a Service cannot expose one `(port, protocol)` twice, so with the defaults `80/TCP` (`http`) and
+  `443/TCP` (`https`) are taken, while `443/UDP` and other ports, low ones included, are free — and
+  no bind may be privileged (uid 1000, all capabilities dropped), while the advertised port may be.
+  Both are `fail`ed by the chart's `validateExposure` helper rather than left to a raw apiserver
+  rejection.
 - **Backends are pod IP:port resolved from EndpointSlices — never the Service ClusterIP.** When a
   Service has multiple ports, match the EndpointSlice port by name; only fall back to the sole port
   when there is exactly one (don't guess `first()`), and only when it has no name and the Service
@@ -593,7 +604,11 @@ changes.
   `metrics.perCluster`), because a worker whose per-cluster answer exceeds
   `max_command_buffer_size` requeues it forever and stops serving (measured on 2.2.1 and still
   on 2.3.2 and 2.3.6, whose message is about 12% larger, [docs/probes/](docs/probes/); the
-  upstream fix, #1931, is on Sōzu's main branch and in no release yet) —
+  upstream fix, #1931, ships in 2.3.7, where the worker drops the oversized answer and the scrape
+  answers `200` without that worker's series, which nothing in `/metrics` flags; at a smaller
+  size the main process already refuses the merged answer and the scrape answers `503` — read in
+  its changelog and source, measured once on a local 2.3.7 binary, no record under docs/probes/
+  yet) —
   and rendering the returned `AggregatedMetrics` with the pure
   [`prometheus` crate](crates/prometheus), prefixed by the controller's own health signals
   (`sozu_gw_controller_*`, incl. the last-successful-reconcile timestamp — the staleness alert).

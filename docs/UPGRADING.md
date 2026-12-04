@@ -1134,7 +1134,7 @@ within a minute, counted in a log capped at 20 MB — which the chart's
 2.3, and Sōzu 2.3.2 and 2.3.6 still do all of this
 ([2.3.2](probes/metrics-no-clusters_sozu-2.3.2_2026-10-19.txt),
 [2.3.6](probes/metrics-no-clusters_sozu-2.3.6_2026-11-23.txt); the upstream fix,
-#1931, is on Sōzu's main branch and in no release yet), and the 2.3 message is
+#1931, ships in Sōzu 2.3.7, see below), and the 2.3 message is
 about 12% larger: 63 984 bytes at 80 clusters against 56 889 on 2.2.1,
 same probe and buffers. The message grows
 with every routed Service port that has received traffic. On a laptop, on
@@ -1151,6 +1151,19 @@ Filtering the query by cluster does not bound it either: at backend detail,
 which `sozu top` switches on at runtime, one cluster grows with its backends.
 Scrapes now ask for process-level metrics only
 ([measured](probes/metrics-no-clusters_sozu-2.2.1_2026-09-23.txt)).
+
+**On Sōzu 2.3.7**, the image the chart now ships, a worker no longer wedges: it
+logs one error, drops an answer larger than the buffer and keeps serving (read
+in the 2.3.7 changelog and source, measured once on a local binary with the
+2.3.6 record's settings, not recorded under [probes](probes/)). The per-cluster
+scrape still breaks as the gateway grows, in two steps. First the merged answer
+of every worker outgrows the buffer: the main process refuses to send it and
+the scrape answers `503` (the refusal measured, the `503` read in the
+controller). Then a worker's own answer does: the main process answers without
+that worker and the scrape answers `200` without its series. Measured with
+every worker past the limit, only the controller's own series and the main
+process's configuration gauges remain, every Sōzu proxy and per-cluster series
+missing, and nothing in `/metrics` flags it.
 
 **What disappears by default** — every series labelled `cluster_id`. At Sōzu's
 default detail level these families go entirely:
@@ -1706,10 +1719,11 @@ Two known limits, neither of which the chart can fix on its own:
   keeps the socket busy for longer than that;
 - an `AggregatedMetrics` payload larger than `max_command_buffer_size`
   (1 638 400 bytes) is rejected by Sōzu, which closes the connection instead of
-  answering. Large clusters will see scrapes fail deterministically. (Worse, a
-  single worker's share over that limit wedges the worker — see
-  [the entry above](#metrics-exports-proxy-wide-sōzu-series-only), which made
-  the per-cluster query opt-in.)
+  answering. Large clusters will see scrapes fail deterministically. (Worse,
+  through Sōzu 2.3.6 a single worker's share over that limit wedged the worker;
+  on 2.3.7 the worker drops it and the scrape silently lacks that worker's
+  series — see [the entry above](#metrics-exports-proxy-wide-sōzu-series-only),
+  which made the per-cluster query opt-in.)
 
 **What it is good for.** The controller's own signals — the
 last-successful-reconcile timestamp above all — plus Sōzu's request counters and
@@ -1718,7 +1732,11 @@ status codes. Note what it was *not* good for on Sōzu 2.2.x:
 Sōzu's passive circuit breaker trips, and 2.2.x arms it only on a *refused*
 connection, so a backend that has gone silent is still counted available. From
 2.3.0 an HTTP connect timeout counts as a failure too, and repeated timeouts
-mark a silent backend down; a silent backend behind a TCPRoute still never is.
+mark a silent backend down. Behind a TCPRoute that holds only from 2.3.7, the
+chart's image, which charges a TCP connect timeout to the backend the same way
+(read in the upstream changelog, measured once on a local binary, not recorded
+under [probes](probes/)); through 2.3.6 a silent TCPRoute backend was never
+marked down.
 ## The backend connect timeout drops to 2 seconds
 
 The chart used to set no timeouts, so Sōzu's own applied — including **3 seconds

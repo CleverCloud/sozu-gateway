@@ -260,14 +260,21 @@ sessions, WebSockets and idle keep-alives are cut once the delay elapses, so
 
 ---
 
-## 6. Gateway API conformance (HTTP, TCP and UDP)
+## 6. Gateway API conformance
 
-The latest full campaigns ran on 2026-11-23, once on Sōzu 2.3.2 and once on 2.3.6, on one
-cluster: GATEWAY-HTTP **23 / 37** then **24 / 37** core and 2 / 3 extended, TCP 17 / 19 and UDP
-19 / 20 on both, every verdict the same but one the builder decides before Sōzu
-([analysis](conformance/gateway-http-tcp-udp_crd-v1.6.2_2026-11-23.md)). The campaign below ran the
-official **v1.6.2** suite and standard CRDs against master **431017f** and **Sōzu 2.2.1** on
-2026-09-10:
+The latest campaigns ran on 2026-12-01 against master **7edc47b** and **Sōzu 2.3.7**, on the
+official **v1.7.0** suite: all five Gateway profiles with every non-mesh extended feature that
+has a test declared, an exploratory map rather than a submittable report, then two focused runs
+([record](conformance/gateway-http-tls-grpc-tcp-udp_crd-v1.7.0_2026-12-01.md)). Core:
+GATEWAY-HTTP **23 / 40**, TCP **18 / 20**, UDP **18 / 21**, and TLS 12 / 21 and GRPC 11 / 17 on
+Gateway-level tests only (TLSRoute and GRPCRoute are not implemented, and one TLS pass is
+vacuous); every profile's result is `failure`. On the v1.6.2 suite the same controller and Sōzu
+scored GATEWAY-HTTP **23 / 37** core and 2 / 3 extended, TCP 17 / 19 and UDP 19 / 20 on
+2026-11-27 ([report](conformance/gateway-http-tcp-udp_crd-v1.6.2_2026-11-27.yaml)), the failed set
+of the 2026-11-23 run on Sōzu 2.3.2
+([analysis](conformance/gateway-http-tcp-udp_crd-v1.6.2_2026-11-23.md) of that run against 2.3.6).
+The campaign below ran the official **v1.6.2** suite and standard CRDs against master **431017f**
+and **Sōzu 2.2.1** on 2026-09-10:
 
 | Profile | Core | Extended |
 | ------- | ---- | -------- |
@@ -285,9 +292,10 @@ and the [unaltered report](conformance/gateway-http-tcp-udp_crd-v1.6.2_2026-09-1
 The HTTP result is not a controlled regression measurement against August:
 v1.6.2 fixes a reporter that could record parallel tests as passed before
 their assertions. The two changed verdicts are Gateway status gaps in code
-that predates the proxy upgrade. The latest analysis also supersedes the
-broad historical collision explanations below: wildcard depth, certificate
-names, POST path ordering and header replacement have distinct evidence.
+that predates the proxy upgrade. That analysis was the first to separate
+wildcard depth, certificate names, POST path ordering and header replacement,
+each with its own evidence, from the route collisions the earlier runs blamed;
+the limits below describe the current state.
 
 The [repository runner](../tests/conformance/README.md) now provides a pinned, reproducible
 procedure and CI checks; the stored report remains the original measurement.
@@ -297,8 +305,10 @@ The earlier HTTP campaigns and their contemporary interpretations follow.
 The **official** `kubernetes-sigs/gateway-api` conformance suite, `GATEWAY-HTTP` profile, run
 against a live cluster (`GatewayClass=sozu`, `rbac.allowStatusWrites=true`).
 
-The profile is **not passing** — and with Sōzu it **cannot** be (see the hard ceiling below), so
-the goal is a well-documented **partial**, not the "Conformant" badge.
+The profile is **not passing** — and with Sōzu it **cannot** be (see the limits below), so the
+goal is a recorded, explained failure, not the "Conformant" badge. It is not "partial" in the
+upstream sense either: a partial report skips tests or needs setup steps the suite does not
+expect, but fails none, and every profile result in the run log below is `failure`.
 
 ### Run log
 
@@ -321,6 +331,20 @@ attempted. Record all of it or the next row is as unreadable as a bare "3 → 16
 | 2026-09-10 | v1.6.2 | v1.6.2 | **18 / 37** | **1 / 3** | same three | [gateway-http-tcp-udp_crd-v1.6.2_2026-09-10.yaml](conformance/gateway-http-tcp-udp_crd-v1.6.2_2026-09-10.yaml) | unconditioned, master 431017f / Sōzu 2.2.1; also TCP 14/19 and UDP 16/20. Two Gateway status verdicts change; the old parallel reporter prevents attributing this delta to the proxy upgrade |
 | 2026-11-23 | v1.6.2 | v1.6.2 | **23 / 37** | **2 / 3** | same three | [gateway-http-tcp-udp_crd-v1.6.2_2026-11-23_sozu-2.3.2.yaml](conformance/gateway-http-tcp-udp_crd-v1.6.2_2026-11-23_sozu-2.3.2.yaml) | unconditioned, master 2fb8cfc / **Sōzu 2.3.2**; also TCP 17/19 and UDP 19/20. Not a delta against the row above (other cluster, master moved on by the Sōzu 2.3 work): the control for the next row |
 | 2026-11-23 | v1.6.2 | v1.6.2 | **24 / 37** | **2 / 3** | same three | [gateway-http-tcp-udp_crd-v1.6.2_2026-11-23_sozu-2.3.6.yaml](conformance/gateway-http-tcp-udp_crd-v1.6.2_2026-11-23_sozu-2.3.6.yaml) | same cluster and values, **Sōzu 2.3.6** (run first); TCP 17/19, UDP 19/20. Only `HTTPRouteMultipleGateways` moves: a route collision the builder decides before Sōzu, timing-dependent ([analysis](conformance/gateway-http-tcp-udp_crd-v1.6.2_2026-11-23.md)) |
+| 2026-11-27 | v1.6.2 | v1.6.2 | **23 / 37** | **2 / 3** | same three | [gateway-http-tcp-udp_crd-v1.6.2_2026-11-27.yaml](conformance/gateway-http-tcp-udp_crd-v1.6.2_2026-11-27.yaml) | unconditioned, master 7edc47b / **Sōzu 2.3.7**, another cluster, same runner and values; TCP 17/19, UDP 19/20. The failed set of the 2.3.2 row: `HTTPRouteMultipleGateways` fails again; on one shared address it passes only through timing (see the limits below) |
+| 2026-12-01 | v1.7.0 | v1.7.0 | **23 / 40** | 13 / 64 | **the 43 non-mesh features that have a test** | [gateway-http-tls-grpc-tcp-udp_crd-v1.7.0_2026-12-01_all-features.yaml](conformance/gateway-http-tls-grpc-tcp-udp_crd-v1.7.0_2026-12-01_all-features.yaml) | **exploratory, extended not comparable**: same controller and Sōzu, five profiles (core TCP 18/20, UDP 18/21, and TLS 12/21 and GRPC 11/17 on Gateway-level tests only), those features declared so that extended counts what works, `exposure` entries added for the suite's extra listener ports. The 14 HTTP core failures above reproduce; of v1.7.0's four new core tests three fail, two of them first on the runner's own permissions ([record](conformance/gateway-http-tls-grpc-tcp-udp_crd-v1.7.0_2026-12-01.md)) |
+
+Two focused runs followed the 2026-12-01 campaign, with the runner's permissions fixed and
+`sozu.h2cPriorKnowledge` on. They are not rows: a focused report lists every unselected test as
+skipped, so it holds no score. On the shared instance
+([report](conformance/gateway-http-tls-grpc-tcp-udp_crd-v1.7.0_2026-12-01_focused-shared-h2c.yaml),
+4 tests), `HTTPRoutePreserveForeignStatus` and `HTTPRouteBackendProtocolH2C` pass and
+`GatewayPreserveForeignConditions` fails on the controller's status write. With provisioned
+instances behind `ClusterIP` Services
+([report](conformance/gateway-http-tls-grpc-tcp-udp_crd-v1.7.0_2026-12-01_focused-provisioned-h2c.yaml),
+10 tests), `HTTPRouteMultipleGateways` passes and `GatewayNameMaximumLength`, which passes shared,
+fails. The [record](conformance/gateway-http-tls-grpc-tcp-udp_crd-v1.7.0_2026-12-01.md#campaign-2-focused-runs)
+reads every verdict.
 
 > **A conditioned row is not a score.** Rows 3 and 4 exist to produce a per-test picture, not a
 > number to quote — quoting `17/37` without "with a base Gateway excluded from readiness" is exactly
@@ -410,11 +434,14 @@ go test . -run TestConformance -timeout 150m -args \
 
 For the current v1.6.2 wrapper and combined profiles, use the
 [2026-09-10 reproduction](conformance/gateway-http-tcp-udp_crd-v1.6.2_2026-09-10.md#reproduction-and-retained-evidence).
-The commands above retain the historical v1.6.1 procedure.
+The 2026-12-01 v1.7.0 row and its focused runs used a modified copy of that wrapper; their
+[record](conformance/gateway-http-tls-grpc-tcp-udp_crd-v1.7.0_2026-12-01.md#configuration-and-harness)
+lists every change. The commands above retain the historical v1.6.1 procedure.
 
 The gateway must be deployed with `rbac.allowStatusWrites=true` and a `sozu` GatewayClass present.
 For the historical HTTP-only command, name the report `gateway-http_crd-<bundle>_<YYYY-MM-DD>.yaml`;
-combined HTTP/TCP/UDP campaigns use `gateway-http-tcp-udp_crd-<bundle>_<YYYY-MM-DD>.yaml`.
+combined HTTP/TCP/UDP campaigns use `gateway-http-tcp-udp_crd-<bundle>_<YYYY-MM-DD>.yaml`, and
+five-profile ones `gateway-http-tls-grpc-tcp-udp_crd-<bundle>_<YYYY-MM-DD>.yaml`.
 Add a row above for each complete campaign.
 
 It runs unconditioned now. Rows 2–4 predate the `Selector` implementation, when the suite aborted
@@ -438,10 +465,11 @@ base manifests add grpc/tls/tcp/coredns backends — so re-run once the images a
 Published, and **empty**. That is a result, not a stub.
 
 `FeatureName` is an upstream, boolean-per-feature vocabulary, and the conformance tooling
-cross-checks what an implementation declares. The latest run selected the three
-extensions explicitly through `--supported-features`: scheme redirect passed,
-while method matching and response header modification failed. That test
-selection did not change the controller's empty published feature list.
+cross-checks what an implementation declares. The v1.6.2 rows select three
+extensions explicitly through `--supported-features`: scheme redirect passes, and so does
+response header modification since the 2026-11-23 rows, while method matching fails one case.
+The 2026-12-01 v1.7.0 row declared every non-mesh feature that has a test, to map what works. Neither selection changes
+the controller's empty published feature list.
 
 Publishing the field empty rather than leaving it absent is deliberate: "we claim nothing" is a
 statement, and it makes the first genuine entry visible as a change. The list lives in one constant
@@ -451,33 +479,41 @@ like it implements the feature. `write_gatewayclass` compares the published list
 conditions, because a list changed by a version bump travels with conditions that did not move, and
 a conditions-only guard would compute the new list and never write it.
 
-**Header replacement has a controller fix.** In the recorded runs above, the compiler emitted
+**Header replacement has a controller fix.** In the runs up to 2026-09-10, the compiler emitted
 one non-empty Sōzu `Header` for Gateway `set`, so an existing `X-Env: staging` survived alongside
 `X-Env: prod` and the request/response header-modifier tests failed. The current compiler instead
-emits a deletion followed by an append on the same frontend ([PROTOCOL.md §13](../PROTOCOL.md)).
+emits a deletion followed by an append on the same frontend ([PROTOCOL.md §13](../PROTOCOL.md)),
+and both tests pass in every row since 2026-11-23.
 Empty `set`/`add` values are explicitly refused. The historical reports above remain unchanged.
 
-**Historical limits recorded for the earlier runs:**
+**The limits behind the HTTP failures,** as measured on 2026-12-01 (Sōzu 2.3.7); the
+[record](conformance/gateway-http-tls-grpc-tcp-udp_crd-v1.7.0_2026-12-01.md#what-failed-and-why)
+attributes every failure. They supersede the interpretations recorded with the earlier runs: an
+invalid `backendRef` answering `503`, header matching missing, and the shared address driving most
+routing failures.
 
-This is the historical interpretation. For the measured 2.2.1 behavior and
-its limits, use the [2026-09-10 analysis](conformance/gateway-http-tcp-udp_crd-v1.6.2_2026-09-10.md).
-
-- **No HTTP 500.** Sōzu's answers are 301/400/401/404/408/413/421/429/502/503/504/507; an invalid
-  `backendRef` yields 503, but the spec/tests want exactly 500 → the `HTTPRouteInvalid*BackendRef` /
-  `*ReferenceGrant` / `…PartiallyInvalid…` traffic checks.
-- **No weighted split** (`HTTPRouteWeight`) and **no header/query-value matching**
-  (`HTTPRouteHeaderMatching`, parts of `HTTPRouteMatching`).
-- **Catch-all collisions.** Clever Cloud's cluster currently allows **one LoadBalancer**, so all
-  Gateways share one Sōzu `:80`/`:443`; two hostname-less routes on the same path collide on key
-  `(:8080,*,/path)` (first wins). **`HTTPRouteMultipleGateways` is the purest case**: it puts a
-  hostname-less `/` route on each of two Gateways and expects a different backend from each. Both
-  Gateways publish the *same* address — we have one Service — so the two sub-tests send byte-identical
-  requests to the same socket and require different answers. Nothing in the request distinguishes
-  them; it is unsatisfiable without per-Gateway addresses, not a controller gap. Per-Gateway addresses would need multiple LBs (unavailable), so
-  this is a platform-constrained limit — it drives most of the remaining routing/filter failures
-  (`HTTPRouteMatchingAcrossRoutes`, `HTTPRoutePathMatchOrder`, `HostnameIntersection`,
-  `ListenerHostnameMatching`, and the extended `RedirectScheme`/`MethodMatching`/header-modifier
-  tests). Real users on a shared LB route by hostname (no collision).
+- **No HTTP 500** ([#78](https://github.com/CleverCloud/sozu-gateway/issues/78)). The builder drops
+  the match of an invalid `backendRef`, so the request gets `404` or a broader or later rule
+  answers `200`, where the spec wants exactly `500`: the traffic checks of the
+  `HTTPRouteInvalid*BackendRef`, `*ReferenceGrant`, `…PartiallyInvalid…`, `HTTPRouteRuleOrder` and
+  `HTTPRouteNoBackendRefs` tests.
+- **No weighted split** (`HTTPRouteWeight`). Header matches are programmed since Sōzu 2.3; those
+  Sōzu can only order by insertion are refused (`HTTPRouteHeaderMatching`), and overlapping
+  hostname-less paths follow insertion order too (`HTTPRouteMatching`, `HTTPRoutePathMatchOrder`,
+  [#80](https://github.com/CleverCloud/sozu-gateway/issues/80)). Query matching is an extended test.
+- **One-label wildcards** (`HTTPRouteHostnameIntersection`, `HTTPRouteListenerHostnameMatching`,
+  [#82](https://github.com/CleverCloud/sozu-gateway/issues/82)).
+- **One address for every Gateway.** `HTTPRouteMultipleGateways` puts a hostname-less `/` route on
+  each of two Gateways and expects a different backend from each. On one shared Service both
+  Gateways publish the *same* address, so the two cases send byte-identical requests to the same
+  socket and require different answers. It cannot pass reliably there, and is not a routing gap: a
+  pass, as on 2026-11-23 with Sōzu 2.3.6, comes only through timing (the two subtests run in
+  parallel, each waiting for an eventually consistent answer, while the backend serving `/`
+  changed). It passes with `gatewayProvisioning`, one instance and address per Gateway
+  ([2026-09-10](conformance/gateway-provisioning_crd-v1.6.2_2026-09-10.md),
+  [2026-12-01](conformance/gateway-http-tls-grpc-tcp-udp_crd-v1.7.0_2026-12-01.md#campaign-2-focused-runs));
+  in the test cluster those Services had to be `ClusterIP`, the provider refusing a second load
+  balancer. Real users on a shared address route by hostname (no collision).
 
 **Implementable remaining gaps** (would raise the count):
 1. ~~**Evaluate `allowedRoutes.namespaces.from: Selector` for real**~~ — **done** (row 5). It was
@@ -488,8 +524,8 @@ its limits, use the [2026-09-10 analysis](conformance/gateway-http-tcp-udp_crd-v
    counting only the listeners a route actually matches.
 3. ~~**`HTTPRouteRedirectHostAndStatus`**~~ — **done** (row 7), and it took `HTTPRouteRedirectScheme`
    with it.
-4. **Per-Gateway HTTPS listener** (`HTTPRouteHTTPSListener`) — multi-listener HTTPS with SNI on the
-   shared `:443`; intertwined with the catch-all-collision limit above.
+4. ~~**Per-Gateway HTTPS listener** (`HTTPRouteHTTPSListener`)~~ — **passes** in every row since
+   2026-11-23.
 
 (`GatewaySecret{Invalid,Missing}ReferenceGrant` now pass — cert `ReferenceGrant` denial reports
 `RefNotPermitted`, with the grant `group` checked too.)
