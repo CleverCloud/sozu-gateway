@@ -728,10 +728,9 @@ fn live_objects_and_allocated_service_fields_are_rejected_as_templates() {
         .contains("server-allocated"));
 }
 
-#[tokio::test]
-async fn optional_metrics_and_disruption_resources_follow_only_their_instance() {
-    let a = gateway(GATEWAY_A, "a");
-    let (client, state) = mock_client(std::slice::from_ref(&a));
+/// The template with every optional resource on: metrics Service, disruption
+/// budget and ServiceMonitor.
+fn config_with_optional_resources() -> ProvisionConfig {
     let mut enabled = config();
     let mut metrics = enabled.service.clone();
     metrics.spec.as_mut().unwrap().type_ = Some("ClusterIP".into());
@@ -747,6 +746,14 @@ async fn optional_metrics_and_disruption_resources_follow_only_their_instance() 
         "apiVersion":"monitoring.coreos.com/v1", "kind":"ServiceMonitor", "metadata":{"name":"template","labels":{"monitoring":"enabled"}},
         "spec":{"selector":{"matchLabels":{"app":"sozu"}},"endpoints":[{"port":"metrics"}]}
     }));
+    enabled
+}
+
+#[tokio::test]
+async fn optional_metrics_and_disruption_resources_follow_only_their_instance() {
+    let a = gateway(GATEWAY_A, "a");
+    let (client, state) = mock_client(std::slice::from_ref(&a));
+    let enabled = config_with_optional_resources();
     anchor_config(&state, &enabled);
     let provisioner = Provisioner::new(client.clone(), enabled).await.unwrap();
     let result = reconcile(&provisioner, std::slice::from_ref(&a)).await;
@@ -798,6 +805,110 @@ async fn optional_metrics_and_disruption_resources_follow_only_their_instance() 
     assert!(state
         .objects
         .contains_key(&format!("/api/v1/namespaces/sozu-system/services/{name}")));
+}
+
+/// Every label map in a generated object: `metadata.labels`, a Pod template's,
+/// a selector's `matchLabels`, and a Service's bare `selector`. A `labels` or
+/// `matchLabels` map is taken whatever its values, so one that is not all
+/// strings fails the caller's check; only `selector` also names an object that
+/// holds label maps (a `LabelSelector`) and is searched when it is not one.
+fn label_maps<'a>(value: &'a Value, found: &mut Vec<&'a serde_json::Map<String, Value>>) {
+    match value {
+        Value::Object(fields) => {
+            for (key, field) in fields {
+                match (key.as_str(), field) {
+                    ("labels" | "matchLabels", Value::Object(map)) => found.push(map),
+                    ("selector", Value::Object(map)) if map.values().all(Value::is_string) => {
+                        found.push(map)
+                    }
+                    _ => label_maps(field, found),
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| label_maps(item, found)),
+        _ => {}
+    }
+}
+
+/// The apiserver admits a Gateway name of 253 characters in a single label
+/// (`IsDNS1123Subdomain` bounds no label to 63), and the conformance suite's
+/// `GatewayNameMaximumLength` creates one. Nothing generated may carry that
+/// name where Kubernetes bounds a value to 63 characters, the worker must
+/// accept the scope it is handed (a refused `SOZU_GW_GATEWAY_SCOPE` exits it
+/// on its own arguments, so the Gateway never gets a status), and cleanup must
+/// still find the Gateway from the name it recorded.
+#[tokio::test]
+async fn a_gateway_named_at_the_apiserver_maximum_gets_a_worker_that_accepts_it() {
+    use clap::Parser;
+
+    let prefix = "gateway-name-maximum-length-";
+    let name = format!("{prefix}{}", "a".repeat(253 - prefix.len()));
+    let long = gateway(GATEWAY_A, &name);
+    let (client, state) = mock_client(std::slice::from_ref(&long));
+    let enabled = config_with_optional_resources();
+    anchor_config(&state, &enabled);
+    let provisioner = Provisioner::new(client, enabled).await.unwrap();
+    let outcome = reconcile(&provisioner, std::slice::from_ref(&long)).await;
+    assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+    let instance = outcome.instances[GATEWAY_A].clone();
+    assert_eq!(instance.gateway_name, name);
+    {
+        let state = state.lock().unwrap();
+        let generated: Vec<_> = state
+            .objects
+            .iter()
+            .filter(|(path, _)| path.contains(&instance.name))
+            .collect();
+        assert_eq!(generated.len(), 6);
+        for (path, object) in generated {
+            assert!(object["metadata"]["name"].as_str().unwrap().len() <= 63);
+            assert_eq!(object["metadata"]["annotations"][GATEWAY_NAME], *name);
+            let mut maps = Vec::new();
+            label_maps(object, &mut maps);
+            assert!(!maps.is_empty(), "{path}: no label map found");
+            for (key, value) in maps.into_iter().flatten() {
+                let value = value
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{path}: label {key} is not a string: {value}"));
+                assert!(
+                    validate_label(value, key).is_ok(),
+                    "{path}: label {key}={value}"
+                );
+            }
+        }
+        let deployment = &state.objects[&format!(
+            "/apis/apps/v1/namespaces/sozu-system/deployments/{}",
+            instance.name
+        )];
+        let env_vars = deployment["spec"]["template"]["spec"]["containers"][1]["env"]
+            .as_array()
+            .unwrap();
+        let env = |key: &str| {
+            env_vars.iter().find(|e| e["name"] == key).unwrap()["value"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let worker = crate::Args::try_parse_from([
+            "controller".into(),
+            "--gateway-scope".into(),
+            env("SOZU_GW_GATEWAY_SCOPE"),
+            "--gateway-uid".into(),
+            env("SOZU_GW_GATEWAY_UID"),
+        ])
+        .unwrap_or_else(|e| panic!("the worker refuses its own scope: {e}"));
+        assert!(worker.gateway_scope.owns_gateway("tenant", &name));
+        assert!(!worker.gateway_scope.owns_gateway("tenant", &name[..252]));
+    }
+    state.lock().unwrap().objects.remove(&gateway_path(&name));
+    let gone = reconcile(&provisioner, &[]).await;
+    assert!(gone.failures.is_empty(), "{:?}", gone.failures);
+    assert!(!state
+        .lock()
+        .unwrap()
+        .objects
+        .keys()
+        .any(|path| path.contains(&instance.name)));
 }
 
 #[tokio::test(start_paused = true)]
