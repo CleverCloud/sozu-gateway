@@ -61,6 +61,71 @@ two Sōzu serves follows the order it added them
 edit of that redirect. A downgrade re-sends them the other way and needs no
 Sōzu restart.
 
+## HTTPRoute hostnames meet wildcard listeners at any depth
+
+A Gateway API wildcard matches one or more labels, and an HTTPRoute now
+attaches to a listener by that rule. A route hostname two or more labels
+under a wildcard listener (`a.b.example.com` on `*.example.com`) is
+programmed as it is, and a route wildcard shallower than its listener's
+hostname (`*.com` on `*.example.com`, or on `abc.example.com`) is narrowed to
+the listener's. Both used to be taken for names the route did not share with
+the listener, a `*.` covering one label only, and dropped. What changes on the
+first reconcile after the upgrade:
+
+- **A route whose every hostname was dropped is attached.** It used to read
+  `Accepted: False` / `NoMatchingListenerHostname` and serve nothing; it now
+  reads `Accepted`, counts toward the listener's `attachedRoutes`, and serves
+  those names.
+- **An attached route also serves the names it lost.** They were dropped
+  silently beside the ones that matched.
+- **On an HTTPS listener, a deeper name needs a certificate of its own.** The
+  listener's certificate is registered under the listener's hostname,
+  `*.example.com`, which covers one label, and a SAN naming a deeper name
+  does not count beside it. A name such as `a.b.example.com` or
+  `*.b.example.com` is served there only when a certificate at the same Sōzu
+  listener is registered for it: another listener whose `hostname` is that
+  name or a `*.` one label above it, a listener without a `hostname` whose
+  certificate names it, or an Ingress `tls.hosts` entry. Otherwise it is not
+  programmed on that listener, rather than served with Sōzu's default
+  certificate, and the route reports `HostnameWithoutCertificate`; a route
+  left with no other name reads `Accepted: False` with that reason (it read
+  `NoMatchingListenerHostname` before the upgrade). To serve such a name over
+  HTTPS, give it a listener with its own `hostname` and certificate.
+- **Those names contend for route keys like any other.** Where one meets
+  another route on the same host, path and method, the oldest claimant keeps
+  the key, and a newer one sending it elsewhere is reported
+  `RouteCollision`. That newer route can be attached to a more specific
+  listener that declares the name, since listener isolation is not
+  implemented: an older route on a `*.example.com` listener that lists
+  `api.prod.example.com` now takes `/` on that host from a newer route
+  attached to an `api.prod.example.com` listener.
+
+What Sōzu matches is unchanged: a wildcard still reaches it as written and
+matches exactly one label ([#82](https://github.com/CleverCloud/sozu-gateway/issues/82)),
+and a certificate for `*.example.com` still covers one label. To list the
+HTTPRoutes this touches (it reads every Gateway, whatever its class, and
+lists a route on an HTTPS listener whether a certificate serves the name or
+not):
+
+```sh
+kubectl get gateway -A -o json > gateways.json
+kubectl get httproute -A -o json | jq -r --slurpfile gws gateways.json '
+  def deeper($w; $h): ($w | startswith("*.")) and ($h | endswith($w[1:]))
+    and ($h[:-($w | length) + 1] | contains("."));
+  .items[] as $r | ($r.spec.parentRefs // [])[] as $p
+  | select(($p.group // "gateway.networking.k8s.io") == "gateway.networking.k8s.io"
+      and ($p.kind // "Gateway") == "Gateway")
+  | $gws[0].items[]
+  | select(.metadata.name == $p.name
+      and .metadata.namespace == ($p.namespace // $r.metadata.namespace))
+  | .spec.listeners[]
+  | select(($p.sectionName // .name) == .name and ($p.port // .port) == .port)
+  | .hostname // empty | . as $l
+  | ($r.spec.hostnames // [])[]
+  | select(deeper($l; .) or deeper(.; $l))
+  | "\($r.metadata.namespace)/\($r.metadata.name)"' | sort -u
+```
+
 ## Sōzu 2.3.7
 
 The chart deploys Sōzu 2.3.7 and the controller links the matching command library.

@@ -536,6 +536,29 @@ pub enum Problem {
         reason: &'static str,
         listener: Option<String>,
     },
+    /// An HTTPRoute hostname more than one label under the wildcard hostname
+    /// of the HTTPS listener `listener` (`a.b.example.com`, or
+    /// `*.b.example.com`, on `*.example.com`), for which no certificate at
+    /// that Sōzu listener is registered. The Gateway API attaches the route by
+    /// it, but the listener's certificate is registered under the listener's
+    /// hostname, which covers one label in Sōzu's SNI lookup as for a TLS
+    /// client, and that override hides any SAN naming the deeper name: Sōzu
+    /// would answer the handshake with its built-in default certificate
+    /// (measured on 2.3.7, `docs/probes/deep-sni_sozu-2.3.7_2026-12-03.txt`). The
+    /// name is not served on that listener, which the route does not count
+    /// as attached to by this name; an HTTP listener still serves it. A route
+    /// parent left with no name served on any listener it addresses is not
+    /// accepted, and this is its reason, not `NoMatchingListenerHostname`:
+    /// the hostnames do intersect. It is
+    /// served once a certificate at the same Sōzu listener is registered for
+    /// it: a listener whose hostname is that name or a `*.` one label above
+    /// it, a listener without a hostname whose certificate names it, or an
+    /// Ingress `tls.hosts` entry. The problem is the route's, not the
+    /// listener's: [`Problem::listener`] is `None`.
+    HostnameWithoutCertificate {
+        hostname: String,
+        listener: String,
+    },
     // Gateway API (Phase 2) — features Sōzu or this phase does not cover yet.
     UnsupportedTlsMode {
         mode: String,
@@ -736,6 +759,7 @@ impl Problem {
             Problem::RouteCollision { .. } => "RouteCollision",
             Problem::InvalidPathRegex { .. } => "InvalidPathRegex",
             Problem::InvalidHostname { .. } => "InvalidHostname",
+            Problem::HostnameWithoutCertificate { .. } => "HostnameWithoutCertificate",
             Problem::UnsupportedTlsMode { .. } => "UnsupportedTlsMode",
             Problem::UnsupportedProtocol { .. } => "UnsupportedProtocol",
             Problem::UnsupportedAppProtocol { .. } => "UnsupportedAppProtocol",
@@ -971,6 +995,13 @@ impl std::fmt::Display for Problem {
                 f,
                 "listener {listener} hostname {hostname:?} cannot be parsed by Sōzu ({reason}); \
                  the listener serves no routes"
+            ),
+            Problem::HostnameWithoutCertificate { hostname, listener } => write!(
+                f,
+                "hostname {hostname:?} is more than one label under the wildcard of HTTPS \
+                 listener {listener}, whose certificate covers one label, and no certificate \
+                 at that listener is registered for it; it is not served there, rather than \
+                 with Sōzu's default certificate"
             ),
             Problem::UnsupportedTlsMode { mode } => {
                 write!(f, "TLS mode {mode:?} is not supported (Terminate only)")
@@ -1431,19 +1462,18 @@ fn canonical_prefix(value: &str) -> String {
 }
 
 /// Does a set of TLS hosts (possibly wildcards) cover `host`?
+///
+/// A `*.example.com` wildcard covers exactly one extra label: `a.example.com`
+/// but NOT `a.b.example.com` and not the bare apex `example.com`. So the only
+/// wildcard that can cover `host` is the one replacing its first label, and
+/// two lookups settle it, never a scan of the set: the Gateway side passes
+/// every name registered at a Sōzu listener, which tenants set the number of,
+/// once per name a route puts on an HTTPS listener.
 fn tls_covers(tls_hosts: &BTreeSet<String>, host: &str) -> bool {
-    if tls_hosts.contains(host) {
-        return true;
-    }
-    // A `*.example.com` wildcard covers exactly one extra label: `a.example.com`
-    // but NOT `a.b.example.com` and not the bare apex `example.com`.
-    tls_hosts.iter().any(|pattern| {
-        pattern.strip_prefix("*.").is_some_and(|suffix| {
-            host.strip_suffix(suffix)
-                .and_then(|prefix| prefix.strip_suffix('.'))
-                .is_some_and(|label| !label.is_empty() && !label.contains('.'))
+    tls_hosts.contains(host)
+        || host.split_once('.').is_some_and(|(label, parent)| {
+            !label.is_empty() && tls_hosts.contains(&format!("*.{parent}"))
         })
-    })
 }
 
 /// The `(namespace, service)` an EndpointSlice feeds, per its
@@ -4389,6 +4419,79 @@ mod sticky_id_tests {
         assert!(ids
             .iter()
             .all(|id| id.len() == 16 && id.bytes().all(|c| c.is_ascii_hexdigit())));
+    }
+}
+
+#[cfg(test)]
+mod tls_coverage_tests {
+    use super::tls_covers;
+    use std::collections::BTreeSet;
+
+    /// What the lookups must answer: a scan of every pattern for an exact
+    /// name or a `*.` wildcard exactly one non-empty label above `host`.
+    fn scanned(tls_hosts: &BTreeSet<String>, host: &str) -> bool {
+        tls_hosts.contains(host)
+            || tls_hosts.iter().any(|pattern| {
+                pattern.strip_prefix("*.").is_some_and(|suffix| {
+                    host.strip_suffix(suffix)
+                        .and_then(|prefix| prefix.strip_suffix('.'))
+                        .is_some_and(|label| !label.is_empty() && !label.contains('.'))
+                })
+            })
+    }
+
+    #[test]
+    fn two_lookups_answer_what_a_scan_of_the_patterns_does() {
+        let patterns = [
+            "*.example.com",
+            "*.b.example.com",
+            "*.*.example.com",
+            "*..example.com",
+            "*.com",
+            "*.",
+            "*",
+            "example.com",
+            "a.example.com",
+            "*.notexample.com",
+        ];
+        let hosts = [
+            "a.example.com",
+            "a.b.example.com",
+            "x.a.b.example.com",
+            "example.com",
+            ".example.com",
+            "a..example.com",
+            "*.example.com",
+            "*.b.example.com",
+            "a.*.example.com",
+            "a.notexample.com",
+            "a.com",
+            "a.",
+            "a",
+            ".",
+            "",
+            "*",
+        ];
+        let mut sets: Vec<BTreeSet<String>> = patterns
+            .iter()
+            .map(|p| BTreeSet::from([p.to_string()]))
+            .collect();
+        sets.push(patterns.iter().map(|p| p.to_string()).collect());
+        sets.push(BTreeSet::new());
+        for set in &sets {
+            for host in hosts {
+                assert_eq!(
+                    tls_covers(set, host),
+                    scanned(set, host),
+                    "{host} / {set:?}"
+                );
+            }
+        }
+        let wildcard = BTreeSet::from(["*.example.com".to_string()]);
+        assert!(tls_covers(&wildcard, "a.example.com"));
+        assert!(!tls_covers(&wildcard, "a.b.example.com"));
+        assert!(!tls_covers(&wildcard, "example.com"));
+        assert!(!tls_covers(&wildcard, "a.notexample.com"));
     }
 }
 

@@ -1,0 +1,45 @@
+# deep_sni_probe (ad hoc: a Rust example, crates/sozu-agent/examples/deep_sni_probe.rs, built on 7edc47b, whose translator and agent this branch leaves unchanged; its source is not in this repository) against docker clevercloud/sozu:2.3.7, 2026-12-03
+== question: which certificate does Sōzu serve for an SNI more than one label under a registered `*.` name, and does a SAN count when an explicit name list is sent (a Gateway listener's `hostname`)?
+== image clevercloud/sozu:2.3.7 (sozu 2.3.7 ()) sha256:662aaaa1495fd143c92d1b4363033523975fe1feb361e8b9f4d4a6b51dbc9907 +crypto-ring; probe built with sozu-command-lib =2.3.7 (cargo build -p sozu-gw-agent --example deep_sni_probe)
+== run: docker run -d --user 1000:1000 -p 127.0.0.1:18443:8443 -v <dir>/config.toml:/etc/sozu/config.toml:ro -v <dir>/run:/run/sozu clevercloud/sozu:2.3.7 start -c /etc/sozu/config.toml
+== config = deploy/sozu/config.toml at 7edc47b, unchanged (2 workers, https 0.0.0.0:8443)
+== env SOZU_SOCK=<dir>/run/sozu.sock PROBE_HTTPS=0.0.0.0:8443 PROBE_CONNECT=127.0.0.1:18443
+== certificates: the builder's test fixtures. cert_a.pem (SAN app.example.com) + key_a.pem, cert_b.pem (SAN other.example.com) + key_b.pem, cert_gateway.pem (SANs *, *.org, *.wildcard.org) + key_a.pem; each step is the translator's diff from the previous step's IR, applied through the agent; the names shown are the `names` sent
+== each SNI: 4 fresh TLS handshakes (rustls client, any certificate accepted), the leaf identified by fingerprint; default(1017a1ad) is Sōzu's built-in certificate
+== sozu log: no ERROR line during the run
+-- cert_a as [*.example.com]: Add["*.example.com"] -> applied
+   x.example.com: cert_a, cert_a, cert_a, cert_a
+   a.b.example.com: default(1017a1ad), default(1017a1ad), default(1017a1ad), default(1017a1ad)
+   q.a.b.example.com: default(1017a1ad), default(1017a1ad), default(1017a1ad), default(1017a1ad)
+   a.wildcard.org: default(1017a1ad), default(1017a1ad), default(1017a1ad), default(1017a1ad)
+   wildcard.org: default(1017a1ad), default(1017a1ad), default(1017a1ad), default(1017a1ad)
+-- + cert_b as [a.b.example.com]: Add["a.b.example.com"] -> applied
+   x.example.com: cert_a, cert_a, cert_a, cert_a
+   a.b.example.com: cert_b, cert_b, cert_b, cert_b
+   q.a.b.example.com: default(1017a1ad), default(1017a1ad), default(1017a1ad), default(1017a1ad)
+   a.wildcard.org: default(1017a1ad), default(1017a1ad), default(1017a1ad), default(1017a1ad)
+   wildcard.org: default(1017a1ad), default(1017a1ad), default(1017a1ad), default(1017a1ad)
+-- cert_b as [*.b.example.com]: Replace["*.b.example.com"] -> applied
+   x.example.com: cert_a, cert_a, cert_a, cert_a
+   a.b.example.com: cert_b, cert_b, cert_b, cert_b
+   q.a.b.example.com: default(1017a1ad), default(1017a1ad), default(1017a1ad), default(1017a1ad)
+   a.wildcard.org: default(1017a1ad), default(1017a1ad), default(1017a1ad), default(1017a1ad)
+   wildcard.org: default(1017a1ad), default(1017a1ad), default(1017a1ad), default(1017a1ad)
+-- cert_b as [x.a.b.example.com]: Replace["x.a.b.example.com"] -> applied
+   x.example.com: cert_a, cert_a, cert_a, cert_a
+   a.b.example.com: default(1017a1ad), default(1017a1ad), default(1017a1ad), default(1017a1ad)
+   q.a.b.example.com: default(1017a1ad), default(1017a1ad), default(1017a1ad), default(1017a1ad)
+   a.wildcard.org: default(1017a1ad), default(1017a1ad), default(1017a1ad), default(1017a1ad)
+   wildcard.org: default(1017a1ad), default(1017a1ad), default(1017a1ad), default(1017a1ad)
+-- cert_sans (SANs *, *.org, *.wildcard.org) as [*.org]: Add["*.org"]; Remove; Remove -> applied
+   x.example.com: default(1017a1ad), default(1017a1ad), default(1017a1ad), default(1017a1ad)
+   a.b.example.com: default(1017a1ad), default(1017a1ad), default(1017a1ad), default(1017a1ad)
+   q.a.b.example.com: default(1017a1ad), default(1017a1ad), default(1017a1ad), default(1017a1ad)
+   a.wildcard.org: default(1017a1ad), default(1017a1ad), default(1017a1ad), default(1017a1ad)
+   wildcard.org: cert_sans, cert_sans, cert_sans, cert_sans
+-- cert_sans names inferred (sent as []): Replace[] -> applied
+   x.example.com: default(1017a1ad), default(1017a1ad), default(1017a1ad), default(1017a1ad)
+   a.b.example.com: default(1017a1ad), default(1017a1ad), default(1017a1ad), default(1017a1ad)
+   q.a.b.example.com: default(1017a1ad), default(1017a1ad), default(1017a1ad), default(1017a1ad)
+   a.wildcard.org: cert_sans, cert_sans, cert_sans, cert_sans
+   wildcard.org: cert_sans, cert_sans, cert_sans, cert_sans
