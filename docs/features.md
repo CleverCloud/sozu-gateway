@@ -42,9 +42,9 @@ Legend: ✅ supported · 🟡 planned · ❌ not supported.
 | Routing | Idempotent reconcile + periodic resync | ✅ | |
 | Routing | Load-balancing algorithm selection | ✅ | Service annotation `sozu.io/load-balancing` (round-robin/random/least-loaded/power-of-two); `power-of-two` spreads across every backend since Sōzu 2.3.0 (2.2.1 used two of them) |
 | Routing | Sticky sessions | ✅ | Service annotation `sozu.io/sticky-sessions: "true"`; the `SOZUBALANCEID` cookie holds an opaque per-backend id. A client is re-pinned when its backend is gone **or** after a single connect timeout to it (Sōzu 2.3: the backend enters back-off) |
-| Routing | Per-endpoint weights | 🟡 | IR + translator support it; no standard K8s per-endpoint weight to map from. Sōzu 2.3.6 honours a backend weight under every policy, a weight of `0` counting as `1` (`random` reads the raw value) |
+| Routing | Per-endpoint weights | 🟡 | set by a weighted `TCPRoute`/`UDPRoute` rule only (each pod carries its `backendRef`'s share, see [L4](#l4-tcpudp)); no standard K8s per-endpoint weight to map from otherwise. Sōzu honours a backend weight under every policy since 2.3.2, a weight of `0` counting as `1` (`random` reads the raw value) |
 | Routing | Hostless catch-all (`*`) answering for another object's host | ❌ | not arbitrated: two catch-alls on one path contest one route key and are settled like any other (`RouteCollision`), but a catch-all also serves another object's hostname on every path that object does not route |
-| Routing | Active health checks (TCP connect) | ✅ | implementation-specific and opt-in: chart `sozu.healthCheck.mode: "tcp"` for every Service, or the `sozu.io/health-check` annotations per Service (below). A TCP check proves the port accepts a connection, not that the application is alive. Each Sōzu worker probes every backend, so the probe rate is about replicas × workers × backends / interval (Sōzu adds up to a fifth of the interval as jitter); a backend speaking another protocol may log every probe (MariaDB: `Aborted connection`). A backend that stops answering is left out of rotation — 6.3 to 9.4 s later at the default timing in the [recorded runs](probes/health-check_sozu-2.3.2_2026-10-19.txt) — and its sticky clients are re-pinned — except when no backend passes normal selection (health or connect back-off): Sōzu then fails open, ignoring health for every backend it is not backing off from, so a down backend can take traffic while a healthy one is backing off. Only on a Service port a programmed Ingress, HTTPRoute or TCPRoute actually routes to: a port whose only route lost its route key or its socket, or routes nothing, gets no probes. Never on a UDP cluster: a TCPRoute and a UDPRoute to a port number the Service exposes over both protocols reach two clusters, one per entry, and the TCP one keeps its check; but a Service port entry routed by a UDPRoute and by an Ingress or HTTPRoute (an Ingress naming a UDP entry by name, or either by a number the Service exposes over no TCP) is one cluster, and loses the check with `HealthCheckNotApplied`, a Warning Event on each of those objects and on the UDPRoute. Needs Sōzu ≥ 2.3.0 (`sozu.io/health-check-port` ≥ 2.3.2) |
+| Routing | Active health checks (TCP connect) | ✅ | implementation-specific and opt-in: chart `sozu.healthCheck.mode: "tcp"` for every Service, or the `sozu.io/health-check` annotations per Service (below). A TCP check proves the port accepts a connection, not that the application is alive. Each Sōzu worker probes every backend, so the probe rate is about replicas × workers × backends / interval (Sōzu adds up to a fifth of the interval as jitter); a backend speaking another protocol may log every probe (MariaDB: `Aborted connection`). A backend that stops answering is left out of rotation — 6.3 to 9.4 s later at the default timing in the [recorded runs](probes/health-check_sozu-2.3.2_2026-10-19.txt) — and its sticky clients are re-pinned — except when no backend passes normal selection (health or connect back-off): Sōzu then fails open, ignoring health for every backend it is not backing off from, so a down backend can take traffic while a healthy one is backing off. Only on a Service port a programmed Ingress, HTTPRoute or TCPRoute actually routes to: a port whose only route lost its route key or its socket, or routes nothing, gets no probes. A weighted TCPRoute rule probes its pods only when every Service it gives a positive weight resolves to the same check (its annotations or the default), and otherwise runs none and reports `HealthCheckNotApplied`. Never on a UDP cluster: a TCPRoute and a UDPRoute to a port number the Service exposes over both protocols reach two clusters, one per entry, and the TCP one keeps its check; but a Service port entry routed by a UDPRoute and by an Ingress or HTTPRoute (an Ingress naming a UDP entry by name, or either by a number the Service exposes over no TCP) is one cluster, and loses the check with `HealthCheckNotApplied`, a Warning Event on each of those objects and on the UDPRoute. Needs Sōzu ≥ 2.3.0 (`sozu.io/health-check-port` ≥ 2.3.2) |
 | Routing | HTTP-mode health checks | 🟡 | Sōzu 2.3 has them (path, accepted statuses); not wired: they overlap kubelet readiness, and a wrong path marks every backend down, which Sōzu answers by failing open to them anyway |
 | API gateway | Request/response header edits | ✅ | via HTTPRoute `RequestHeaderModifier`/`ResponseHeaderModifier`: `set` replaces, `add` appends, `remove` deletes; empty `set`/`add` values are rejected, and so are values holding an ASCII control character other than a tab (a CR/LF, NUL, DEL), which Sōzu would write raw into the header ([measured](probes/rewrite-redirect_sozu-2.3.6_2026-11-23.txt) for a request edit), every `set`, `add` or `remove` of a header that frames the message or governs the connection — `Content-Length`, `Transfer-Encoding`, `Trailer`, `Connection`, `Keep-Alive`, `Proxy-Connection`, `TE`, `Upgrade`, in any case — which Sōzu writes as given while it frames the body as it received it, desynchronising the connection ([measured](probes/framing-headers_sozu-2.3.7_2026-12-03.txt)), and a request `set` or `add` of `Expect`, refused fail-closed (a backend answering an unrequested `100-continue` before reading the body Sōzu already forwarded would read it as the next request; not measured): `Accepted: False` / `UnsupportedValue`, the rule unprogrammed, its requests left to whatever else matches them. `remove: [Expect]` stays programmed, and a `remove` name that is not an RFC 9110 token too, since Sōzu never writes it; a `set` or `add` name must be one, as the CRD already demands. On `Host`, since Sōzu 2.3.4 `set` and `add` both replace the Host the backend gets (one line, `:authority` to an HTTP/2 backend) and `remove` does nothing; 2.3.2 sent a second `Host` line instead ([measured](probes/rewrite-host-go_sozu-2.3.6_2026-11-23.txt)). Response edits never reach a redirect, which Sōzu answers itself, so a `ResponseHeaderModifier` beside a `RequestRedirect` refuses the rule (see the redirect rows); request edits beside one are kept and have no request to edit |
 | API gateway | URL rewrite — `hostname` | ✅ | HTTPRoute `URLRewrite.hostname`, as Sōzu's `rewrite_host`: the backend gets the rewritten host as its one `Host` line (`:authority` to an HTTP/2 backend), and the backend dialled is still the route's own. Needs Sōzu ≥ 2.3.4: 2.3.2 sent an HTTP/1 backend two `Host` lines, which a Go backend answers `400`; 2.3.6 sends one, answered `200` (measured on [2.3.2](probes/rewrite-host-go_sozu-2.3.2_2026-11-23.txt) and [2.3.6](probes/rewrite-host-go_sozu-2.3.6_2026-11-23.txt)). It wins over a `RequestHeaderModifier` on `Host` (measured), and Sōzu adds `X-Forwarded-Host` carrying the host the client sent (read in the upstream source). Refused with `Accepted: False` / `UnsupportedValue`: a `set` or `remove` of `X-Forwarded-Host` beside it (Sōzu writes its own after the edits), a hostname outside the CRD's own grammar — a literal `$` (Sōzu reads it as a rewrite template and rejects the frontend), or a CR/LF, which Sōzu would forward unchecked (read in the upstream source) — and, whatever their order, combining with `RequestRedirect` or repeating `URLRewrite`, both refused by the CRD too. A `URLRewrite` whose `path` cannot be applied is not applied at all, hostname included (next rows) |
@@ -54,10 +54,10 @@ Legend: ✅ supported · 🟡 planned · ❌ not supported.
 | API gateway | Redirects — hostname / path / port target | ✅ | `hostname`, `path.replaceFullPath` and `port`, under 301/302/308. An unset hostname, path or scheme keeps the request's own value. An unset `port` follows the Gateway API: the well-known port of the redirect's `scheme`, or, with no `scheme` either, the port of the Gateway listener the request came in on — its declared (advertised) port, not the port Sōzu binds in the Pod; the `Location` names a port only when it is not the well-known one of its scheme (80 for `http`, 443 for `https`; Sōzu writes the port it is given and drops the client's, [measured on 2.3.7](probes/rewrite-redirect_sozu-2.3.7_2026-12-03.txt)), so a redirect on a listener at 8080 keeps `:8080`. The query string is kept, after a `path.replaceFullPath` too, on every match but the root prefix `/` (Sōzu ≥ 2.3.4's `REGEX_PATH`, [measured on 2.3.6](probes/regex-path_sozu-2.3.6_2026-11-23.txt)); on a rule matching the root `/`, Sōzu's own prefix rule, a `path.replaceFullPath` still drops it (a known defect: Sōzu appends the query on `REGEX_PATH` alone, read in the upstream source; measured dropped on a `REGEX` rule). Refused, with the reason: `path.replacePrefixMatch`, a path target that is not a plain absolute path (empty, not starting with `/`, or containing `$`, `?`, `#`, or anything outside the Gateway API's path character set — an ASCII control character or whitespace, a non-ASCII byte, `"`, `<`, `>`, `\`, `^`, `` ` ``, `{`, `\|`, `}`, a `%` not starting a percent-encoding; on every rule, the root prefix included), a hostname target with `$`, a control character or whitespace, and combining with `URLRewrite` |
 | API gateway | Redirects — response header edits | 🟡 | refused today: Sōzu's default `301`/`302`/`308` answer carries none of the frontend's response header edits ([measured on 2.3.7](probes/redirect-response-headers_sozu-2.3.7_2026-12-03.txt), on both listeners and over HTTP/2, `remove` included), so a rule pairing a `RequestRedirect` with a `ResponseHeaderModifier` that names a header is not programmed, `Accepted: False` / `UnsupportedValue`, rather than served without them. Sōzu's per-frontend `redirect_template`, a whole answer with fixed headers, can carry them ([measured](probes/redirect-template_sozu-2.3.7_2026-12-03.txt)); not wired because Sōzu compiles it only when a request meets it and answers a template it cannot compile with its default answer, without the headers, after accepting it on every process, and the builder does not link that compiler to refuse one first ([PROTOCOL.md §13](../PROTOCOL.md)) |
 | API gateway | HTTP Basic auth | 🟡 | Sōzu Cluster field; not wired (no core Gateway filter) |
-| API gateway | Connection limit per source IP | ✅ | Service annotation `sozu.io/max-connections-per-ip` (a connection cap, not an RPS quota); chart-wide default `sozu.maxConnectionsPerIp`, `0` (unlimited). Counted per Service port and per worker, on the client IP the Service preserves; its `429` rejections appear in `/metrics` only with `metrics.perCluster: true`. Never applied to a UDPRoute: Sōzu 2.3 would turn it into a silent per-source flow cap counting every client port, so the controller sends none on a UDP cluster |
+| API gateway | Connection limit per source IP | ✅ | Service annotation `sozu.io/max-connections-per-ip` (a connection cap, not an RPS quota); chart-wide default `sozu.maxConnectionsPerIp`, `0` (unlimited). Counted per Service port (the chart-wide default counts a weighted `TCPRoute` rule's Services together, see [L4](#l4-tcpudp)) and per worker, on the client IP the Service preserves; its `429` rejections appear in `/metrics` only with `metrics.perCluster: true`. Never applied to a UDPRoute: Sōzu 2.3 would turn it into a silent per-source flow cap counting every client port, so the controller sends none on a UDP cluster |
 | API gateway | Match on header value | ✅ | HTTPRoute header matches, see the Gateway API rows (Sōzu ≥ 2.3) |
 | API gateway | Match on query param | ❌ | not supported by Sōzu |
-| API gateway | Weighted split across multiple Services | ❌ | not a weight problem (weights are honoured; since Sōzu 2.3.2 by every policy): Sōzu selects a backend per backend connection, not per request, so a keep-alive client stays on one Service, and it has no native `500` for the spec's invalid-backend share ([#79](https://github.com/CleverCloud/sozu-gateway/issues/79), [#78](https://github.com/CleverCloud/sozu-gateway/issues/78)) |
+| API gateway | Weighted split across multiple Services | 🟡 | `TCPRoute`/`UDPRoute` only, per connection and per UDP flow (see the Gateway API rows). Not over HTTP, and not a weight problem there (weights are honoured; since Sōzu 2.3.2 by every policy): Sōzu selects a backend per backend connection, not per request, so a keep-alive client stays on one Service, and it has no native `500` for the spec's invalid-backend share ([#79](https://github.com/CleverCloud/sozu-gateway/issues/79), [#78](https://github.com/CleverCloud/sozu-gateway/issues/78)) |
 | API gateway | Request mirroring / shadowing | ❌ | not supported by Sōzu |
 | API gateway | CORS (HTTPRoute `CORS` filter) | ❌ | not supported by Sōzu: no preflight answer, no response headers keyed on `Origin`. Refused rather than served without it, since the filter gates which cross-origin requests succeed: the rule is skipped (`FilterUnsupported`) and the route reads `Accepted: False` / `UnsupportedValue` |
 | Gateway API | `GatewayClass` (by `controllerName`) | ✅ | status `Accepted` reported |
@@ -73,8 +73,9 @@ Legend: ✅ supported · 🟡 planned · ❌ not supported.
 | Gateway API | `ReferenceGrant` (cross-namespace refs) | ✅ | gates cross-ns backend/cert refs |
 | Gateway API | `allowedRoutes.namespaces` — `from: All`/`Same` | ✅ | |
 | Gateway API | `allowedRoutes.namespaces` — `from: Selector` | ✅ | evaluated against Namespace labels (`matchLabels` + `matchExpressions`, ANDed; an empty selector matches every namespace). `Selector` **replaces** `Same`: the Gateway's own namespace is admitted only if its labels match. A selector this build cannot evaluate — an unknown `operator`, a malformed expression, `from: Selector` with no selector — still fails closed and is reported (`NamespaceSelectorInvalid`) |
-| Gateway API | One Service `backendRef` per rule | ✅ | a single ref with `weight: 0` (drain) is rejected (`ZeroWeightBackendUnsupported`): Sōzu cannot express the spec's all-zero-weight 500 |
-| Gateway API | Weighted multi-`backendRef` split | ❌ | per-connection backend selection under connection reuse, and no native `500` ([#79](https://github.com/CleverCloud/sozu-gateway/issues/79), [#78](https://github.com/CleverCloud/sozu-gateway/issues/78)) — see the API-gateway row |
+| Gateway API | One Service `backendRef` per rule | ✅ | a single ref with `weight: 0` (drain) is rejected (`ZeroWeightBackendUnsupported`): on an HTTPRoute Sōzu cannot express the spec's all-zero-weight 500, and on a TCPRoute/UDPRoute only a rule with several `backendRefs` can drain (see [L4](#l4-tcpudp)) |
+| Gateway API | Weighted multi-`backendRef` split — `TCPRoute`, `UDPRoute` | ✅ | per connection (TCP) and per flow (UDP), which is what a weight means at layer 4, through a cluster of the route's own whose pods carry their reference's share, drawn at random by weight. A reference with a positive weight that cannot take its share (invalid, or no ready pod) leaves the whole rule unserved rather than hand its share to the others (`WeightedRuleNotServed`): Sōzu cannot reject one share alone. See [L4](#l4-tcpudp) |
+| Gateway API | Weighted multi-`backendRef` split — `HTTPRoute` | ❌ | per-connection backend selection under connection reuse, and no native `500` ([#79](https://github.com/CleverCloud/sozu-gateway/issues/79), [#78](https://github.com/CleverCloud/sozu-gateway/issues/78)) — see the API-gateway row; reported (`WeightedBackendsUnsupported`) and the rule skipped |
 | Gateway API | Header matches — `Exact`, `RegularExpression` | ✅ | Sōzu ≥ 2.3 header predicates; refusals in [Header matches](#header-matches) below (`HeaderMatchRefused`, the match is skipped and the route stays `Accepted`; an unknown `type` reads `UnsupportedValue`) |
 | Gateway API | Header-match precedence | 🟡 | Sōzu ranks a frontend whose header conditions hold above every frontend without any, and settles the rest partly by the order it added them. The builder weighs at most 64 header matches per hostname (the oldest routes' first; the rest are skipped, `HeaderMatchLimit`), copies the routes that outrank a header match (Exact path, longer prefix, method) above it, up to 64 added copies per hostname, and programs a header match only where Sōzu orders it the Gateway API's way in every order against every route, header match and copy to another backend that one request can meet with it: a path other than `/` naming a method above one naming none, a path longer than `/` above the root `/`. Otherwise the lower header match is skipped there and reported (`HeaderMatchOutranksRoute`, `HeaderMatchOverlap`, `HeaderMatchCopyKeyTaken`): e.g. one without a method under a plain `/` with a method or a plain Exact `/`, one on `/` above two overlapping plain routes Sōzu orders by insertion (Exact `/foo` and prefix `/foo`), two header matches on `/` that one request can meet, an Exact path beside a prefix with a method, nested prefixes, any two to different backends that can meet on a route without hostnames. Regex paths are not copied — see [Header matches](#header-matches) |
 | Gateway API | Query-parameter matches | ❌ | not supported by Sōzu; reported (`QueryMatchUnsupported`) and that match skipped — the rule's other matches still program |
@@ -89,13 +90,13 @@ Legend: ✅ supported · 🟡 planned · ❌ not supported.
 | Gateway API | `rule.retry.backoff` | ❌ | Sōzu retries at once; the rule is skipped with `Accepted: False` / `UnsupportedValue`, as the Gateway API asks of an implementation with no backoff |
 | Gateway API | TLS `Passthrough` | ❌ | terminate only |
 | Gateway API | `Gateway` TCP/UDP listeners | ✅ | the declared port must be a `TCP`/`UDP` entry of the chart's `exposure` table (only Helm can open a Service port); `owner` may reserve it for one namespace |
-| Gateway API | `TCPRoute` / `UDPRoute` | ✅ | one Service `backendRef`, whose port resolves to the Service port of the route's own protocol (TCP for a TCPRoute, UDP for a UDPRoute; a port without `protocol` is TCP) — a number exposed only over another protocol is `ResolvedRefs: False` / `BackendNotFound`, with a `ServicePortProtocolMismatch` Warning Event; a socket belongs to the oldest route with a resolved backend reference or one naming a port of another protocol, by `creationTimestamp` then `namespace/name` (`L4RouteConflict` on other claimants), and forwards nothing in the second case; all admitted routes remain `Accepted: True` and count toward the listener's `attachedRoutes` |
+| Gateway API | `TCPRoute` / `UDPRoute` | ✅ | one Service `backendRef`, or several weighted ones, each port resolving to the Service port of the route's own protocol (TCP for a TCPRoute, UDP for a UDPRoute; a port without `protocol` is TCP) — a number exposed only over another protocol is `ResolvedRefs: False` / `BackendNotFound`, with a `ServicePortProtocolMismatch` Warning Event, and fails a weighted rule closed; a socket belongs to the oldest route with a resolved backend reference or a single one naming a port of another protocol, by `creationTimestamp` then `namespace/name` (`L4RouteConflict` on other claimants), and forwards nothing in the second case; all admitted routes remain `Accepted: True` and count toward the listener's `attachedRoutes` |
 | Gateway API | `GRPCRoute` / `TLSRoute` | ❌ | not watched: a GRPCRoute gets no status and no Event; a Gateway listener with `protocol: TLS` is refused (`UnsupportedProtocol`) |
 | Protocols | HTTP / HTTPS (L7) | ✅ | |
 | Protocols | gRPC (HTTPRoute or Ingress to a `kubernetes.io/h2c` port) | ✅ | HTTPS listener ([measured](probes/grpc-quick-interop_sozu-2.3.2_2026-10-19.txt)); the HTTP listener too with the chart's opt-in `sozu.h2cPriorKnowledge` (Sōzu ≥ 2.3.4, next row), where curl's HTTP/2 by prior knowledge reached an h2c backend over HTTP/2 ([measured](probes/h2c-prior-knowledge_sozu-2.3.6_2026-11-23.txt) on 2.3.6) but a gRPC client was not tried. GRPCRoute is not implemented. Measured on Sōzu 2.3.2 with grpc-go: a stream with no DATA or HEADERS for [30 s](probes/grpc-streams_sozu-2.3.2_2026-10-19.txt) is reset and HTTP/2 PINGs do not count (send heartbeats, or [raise](probes/grpc-idle-timeouts_sozu-2.3.2_2026-10-19.txt) `sozu.timeouts.back` and `front`, listener-wide); 100 concurrent streams per client connection, Sōzu's default (`lib/src/protocol/mux/h2.rs:173`), more queue on the client ([300 one-second calls on one channel took 3.04 s](probes/grpc-streams_sozu-2.3.2_2026-10-19.txt)); RPCs are [balanced per client connection](probes/grpc-backend-changes_sozu-2.3.2_2026-10-19.txt), not per RPC; a backend's GOAWAY or removal from the endpoints [loses nothing](probes/grpc-backend-changes_sozu-2.3.2_2026-10-19.txt) with ≥ 2 endpoints; Sōzu's `502`/`503`/`504` [read as](probes/grpc-errors_sozu-2.3.2_2026-10-19.txt) `UNAVAILABLE`, `404` as `UNIMPLEMENTED`. Read from Sōzu 2.3.2's source, not measured: a soft stop closes HTTP/2 client connections, open gRPC streams included, 5 s after it starts unless the listener sets `h2_graceful_shutdown_deadline_seconds` (`lib/src/https.rs:1478-1484`). See [Upgrading](UPGRADING.md#a-service-port-declaring-kubernetesioh2c-gets-http2) |
 | Protocols | Cleartext HTTP/2 from clients by prior knowledge (h2c) | ✅ | opt-in, chart `sozu.h2cPriorKnowledge` (off by default), on every HTTP listener of `exposure`; needs Sōzu ≥ 2.3.4 (upstream 2c3b43e3), which the chart enforces on every `image.sozu.tag` that names a version ([Upgrading](UPGRADING.md#the-chart-refuses-a-sōzu-image-older-than-234)): Sōzu 2.3.2 refuses to start with the option in its config ([measured](probes/h2c-prior-knowledge_sozu-2.3.2_2026-11-23.txt)). Measured on 2.3.6 ([record](probes/h2c-prior-knowledge_sozu-2.3.6_2026-11-23.txt)): a connection opening with the preface is served HTTP/2 and every other one stays HTTP/1.x; `:scheme` and `X-Forwarded-Proto` stay `http`; a connection that sends nothing or stalls inside the preface is closed at `request_timeout` with no answer and no access log line, where it gets a `408` (or an immediate `400`) without the option. Off, the listener answers the preface with `400` ([measured](probes/grpc-cleartext_sozu-2.3.2_2026-10-19.txt) on 2.3.2, where it was deliberate upstream, `lib/src/http.rs:764-782`). The same value also tells the controller whether GatewayClass status may claim `HTTPRouteBackendProtocolH2C`. See [Upgrading](UPGRADING.md#cleartext-http2-by-prior-knowledge-opt-in) |
 | Protocols | Cleartext HTTP/2 from clients by `Upgrade: h2c` | ❌ | unsupported upstream, with the option or without ([measured](probes/h2c-prior-knowledge_sozu-2.3.6_2026-11-23.txt) on 2.3.6): Sōzu never upgrades the offer itself, answers over HTTP/1.1 and forwards the header to an HTTP/1.1 backend (2.3.2 `lib/src/http.rs:770-772`). That was measured only with an HTTP/1.1 backend that ignores the offer; a backend that accepts it was not tried. Without the opt-in above, HTTP/2 to clients is TLS-only (ALPN h2), so gRPC over `http://` fails before routing |
-| Protocols | TCP / UDP ingress (L4) | ✅ | `TCPRoute`/`UDPRoute` only (the `tcp/udp-services` ConfigMaps are gone); one port → one Service, no host routing; any `(port, transport)` no other `exposure` entry advertises (with the defaults, neither `80/TCP` nor `443/TCP`), on an unprivileged bind (> 1024) — see below |
+| Protocols | TCP / UDP ingress (L4) | ✅ | `TCPRoute`/`UDPRoute` only (the `tcp/udp-services` ConfigMaps are gone); one port → one route (one Service, or a weighted split), no host routing; any `(port, transport)` no other `exposure` entry advertises (with the defaults, neither `80/TCP` nor `443/TCP`), on an unprivileged bind (> 1024) — see below |
 | Operations | Exposure via `Service type=LoadBalancer` | ✅ | |
 | Operations | Connection capacity | ✅ | Sōzu's buffer pool (`sozu.maxBuffers`, default 20000 per worker) covers its 10,000-connection limit for HTTP/1 and TCP; an HTTP/2 connection needs one buffer plus two per allocated stream slot (finished slots are kept for reuse). Buffer-pool memory up to `maxBuffers × 16 KiB` per worker, committed only as connections arrive; TLS and other connection state need headroom on top, as do two Sōzu 2.3 costs outside the pool (read from the source): replay captures, up to about 16.8 MB allocated per worker, and a 16 MiB HTTP/2 connection window that lets a stalled upload hold about 6.25 MiB of kernel receive buffer at 100 streams (about 1 MiB on 2.2.1) |
 | Operations | Structured logs (`tracing`) | ✅ | |
@@ -258,10 +259,11 @@ Legend: ✅ supported · 🟡 planned · ❌ not supported.
   choice in every order, and any other request reaches the plain routes exactly as it would
   without header matches, where two that one request can match (plain `/api` and `/api/v2`)
   go to whichever Sōzu holds last (#80).
-- **Hard limits.** Matching on query parameters, a weighted traffic split across several
+- **Hard limits.** Matching on query parameters, a weighted HTTP traffic split across several
   Services (weights are honoured — since Sōzu 2.3.2 by every policy — but a backend is selected
   per backend connection rather than per request, and there is no native `500` for an invalid
-  backend's share), and request mirroring are not expressible in Sōzu today, so they are out of
+  backend's share; at layer 4 a weight is a share of connections, and `TCPRoute`/`UDPRoute`
+  splits are programmed), and request mirroring are not expressible in Sōzu today, so they are out of
   scope rather than merely deferred. Header matching is not one of them: it is programmed, with
   the precedence caveats under [Header matches](#header-matches) above.
 - **Standard channel only.** The Gateway API types are generated from the v1.7.0 standard
@@ -283,7 +285,9 @@ Legend: ✅ supported · 🟡 planned · ❌ not supported.
 ## Annotations
 
 Cluster-level routing is tuned with annotations on the backing **Service** (a cluster is 1:1 with a
-Service, so both an Ingress and a Gateway route to that Service share one configuration):
+Service, so both an Ingress and a Gateway route to that Service share one configuration). A
+weighted `TCPRoute`/`UDPRoute` rule is the exception: its cluster is the route's own, and takes
+from its Services only what is described under [L4](#l4-tcpudp).
 
 | Annotation | Values | Default | Effect |
 | ---------- | ------ | ------- | ------ |
@@ -325,7 +329,7 @@ keep separate reply destinations.
 
 Raw TCP/UDP forwarding is a `TCPRoute` or a `UDPRoute` on a layer-4 `Gateway`
 listener. There is no host multiplexing at layer 4: one port forwards to exactly
-one Service.
+one route, to one Service or split by weight over several.
 
 Declare the port in the chart's `exposure` table — only Helm can open a port on
 the Service — then point a `Gateway` listener and a route at it:
@@ -355,11 +359,12 @@ A full example is in [`examples/api-gateway/l4-routes.yaml`](../examples/api-gat
   backends are unresolved. A route counts once per listener even when several
   parentRefs select it. The conflict does not fail the reconcile.
 - Only routes whose backend reference resolves to a Service and port contend
-  for the socket, and routes naming a port their Service exposes only over
-  another protocol (see below). If the oldest route's Service disappears, a
-  younger route with a resolved backend can receive traffic. A Service with no
-  ready endpoints still holds its route's place. Reserve shared L4 ports with
-  `owner` when separate namespaces must not compete for them.
+  for the socket (a weighted rule: every reference with a positive weight),
+  and a single reference naming a port its Service exposes only over another
+  protocol (see below). If the oldest route's Service disappears, a younger
+  route with a resolved backend can receive traffic. A Service with no ready
+  endpoints still holds its route's place, weighted or not. Reserve shared L4
+  ports with `owner` when separate namespaces must not compete for them.
 - The exposure entry's optional `owner` names the only namespace whose Gateways
   may declare that port. Down here there is no hostname to arbitrate with, so
   the alternative would be a race.
@@ -375,11 +380,118 @@ A full example is in [`examples/api-gateway/l4-routes.yaml`](../examples/api-gat
   port would reach a port the Service never declared for that transport. The
   route still holds its socket against younger routes, and the socket then
   forwards nothing: no listener is bound there, so a TCP connection is refused
-  and a datagram dropped. A number exposed over both protocols, DNS on `53/TCP`
-  and `53/UDP`, is two clusters, one per entry, the first listed keeping the
-  `namespace.service.port` id and the other getting its protocol appended.
-- Weighted splits and `weight: 0` drains are refused exactly as they are for
-  HTTPRoute.
+  and a datagram dropped. Each reference of a weighted rule resolves the same
+  way, but such a reference fails the rule instead (below). A number exposed
+  over both protocols, DNS on `53/TCP` and `53/UDP`, is two clusters, one per
+  entry, the first listed keeping the `namespace.service.port` id and the
+  other getting its protocol appended.
+- A rule naming several `backendRefs` splits its traffic among them by weight.
+  Sōzu picks a backend once per TCP connection and once per UDP flow (a client
+  address and port), which is what a weight means at layer 4: a long-lived
+  connection, or a flow kept alive, stays where it landed.
+  - The rule gets a cluster of its own, named `tcproute/<namespace>/<name>`
+    (`udproute/…`) in Sōzu and in its per-cluster metrics. Its backends are the
+    ready pods of every reference, each carrying its reference's weight divided
+    by that reference's ready pods, so a Service with three pods does not draw
+    three times its share. A pod two references select is one backend carrying
+    both shares, and a `weight: 0` reference contributes no backend at all:
+    Sōzu's random draw never picks a backend weighing 0 beside one that
+    weighs more, but draws evenly among the backends it has left when they
+    all weigh 0, which a health check holding the others down, or a refused
+    connect retried elsewhere, can leave it with.
+  - The cluster draws its backends at random by weight, Sōzu's `random`
+    policy (weights honoured since Sōzu 2.3.2): every new connection, and every
+    new UDP flow, lands on a reference's pods with the probability its share
+    declares, whatever the pod counts and whatever was drawn before, so the
+    split holds over any window of connections, within the draw's own
+    variance (a standard deviation of about 2 points over 500 connections
+    for a 70/30 split). Round robin would be exact only over long runs: Sōzu's
+    smooth weighted round robin serves the heavier of many near-equal backends
+    first and starts over at every backend update, so equal shares over 100
+    and 101 pods would go about 300/200 over the first 500 connections after
+    each. Each Sōzu worker of each gateway replica draws on its own, and a
+    backend its health check holds down, or that Sōzu is backing off from
+    after failed connects, is skipped, and a refused connect is retried on
+    another backend, so those connections go to the others. Moving the weights, or a Service scaling,
+    re-weights the backends in place, cutting no connection. Over 500 fresh
+    TCP connections and as many UDP flows, weights 70/30/0 gave between
+    345/155 and 364/136, before and after a pod was added to the first
+    Service, 30/70/0 gave 158/342 and 151/349, and the weight-0 Service got
+    nothing ([measured](probes/l4-weights_sozu-2.3.7_2026-12-03.txt) on
+    2.3.7).
+  - Adding a rule's second `backendRef`, or going back to a single one, is not
+    in place: the route moves from its Service port's cluster to its own, or
+    back. The listener's frontend is re-pointed, a removal then an add in one
+    batch, and the cluster left behind is removed when no other route uses it.
+    Until the add lands, the port has no cluster: a new TCP connection is
+    closed, and every UDP datagram is dropped, those of established flows
+    included. TCP sessions and UDP flows already established keep their
+    backend (read in the upstream source, not measured). To roll out a canary
+    without that gap, start it as a two-reference rule with the new version at
+    weight `0` (`v1: 100`, `v2: 0`): every later step, up to `v1: 0`,
+    `v2: 100`, is then a weight move.
+  - Of its Services' annotations it takes only the TCP health check, and only
+    when every Service with a positive weight resolves to the same one (its
+    annotations or the default; a drained canary does not count), otherwise it
+    runs none and reports `HealthCheckNotApplied`. It does not apply a
+    `sozu.io/load-balancing` other than `random`, which would not keep the
+    declared shares, nor `sozu.io/max-connections-per-ip`, which Sōzu counts
+    per cluster and would bound a client's connections to all the Services
+    together: a Service setting one is reported
+    (`WeightedClusterIgnoresAnnotation`; the cap only on a TCP rule, since a
+    UDP cluster never gets one). The chart-wide
+    `sozu.maxConnectionsPerIp`, when not `0`, still applies to a TCP rule's
+    cluster, as to any cluster whose Service sets no cap, and counts a client's
+    connections to all of the rule's Services together. A UDP rule's cluster
+    gets neither a check nor a cap, as for a single Service: the chart-wide
+    default never reaches a UDP cluster.
+  - Every reference is checked as a single one is, and an invalid one reads
+    `ResolvedRefs: False`. The Gateway API asks for the share of a reference
+    that cannot take traffic — invalid, or a Service with no ready pod — and
+    only that share, to be rejected. Sōzu cannot do that: it has no backend
+    that rejects, and a TCP connect a backend refuses is retried on another.
+    Rather than hand that share to the other references, serving them more
+    than declared, the rule **fails closed**, and says why
+    (`WeightedRuleNotServed`, a Warning Event):
+    - a reference with a positive weight that is invalid leaves the rule
+      unprogrammed: no cluster, and no socket claimed, as a single invalid
+      reference, so a younger route may take the port (TCP connects refused
+      when none does, measured, same record); the route reads
+      `ResolvedRefs: False`. A port number its Service exposes only over the
+      other protocol is invalid here too (`ServicePortProtocolMismatch`):
+      unlike a single reference, the rule keeps no socket for it, having held
+      none before routes resolved their port by protocol;
+    - a reference with a positive weight whose Service has no ready pod leaves
+      the rule on its port with no backend: every new connection and new UDP
+      flow is turned away until a pod is ready (measured, same record). The
+      rule still contends for that port by age, so it takes it from a younger
+      route that held it. A canary whose pods all fail therefore stops the
+      whole rule; set its weight to `0` to serve the others, which only
+      re-weights in place.
+
+    An invalid reference at weight `0` carries no share: it reads
+    `ResolvedRefs: False` and the rule is served. When no reference with a
+    positive weight can take traffic for want of ready pods, or every weight
+    is `0`, the cluster is empty: the rule keeps its socket and turns away
+    every new TCP connection, closed with nothing forwarded, and every
+    datagram of a new UDP flow — the rejection the weights ask for, so not
+    reported as unserved. This turns away only what is new: a UDP flow
+    established before its backends went keeps forwarding to the backend it
+    had until it idles out (Sōzu's UDP front timeout; measured, same record),
+    and an established TCP session is not cut (read in the upstream source).
+    When not one reference resolves to a Service port, the rule routes
+    nothing and claims no socket, as a single invalid reference does.
+  - A weighted route that ends up with no socket, having lost it to an older
+    route for instance, gets no cluster in Sōzu at all, and reports no
+    `HealthCheckNotApplied`: none of its traffic goes unchecked, since it
+    carries none.
+- A single `backendRef` with `weight: 0` (a drain) is refused as on an
+  HTTPRoute (`ZeroWeightBackendUnsupported`, `ResolvedRefs: False`): a lone
+  reference routes to its Service port's cluster, which every other route to
+  that port shares, so it cannot be emptied for this one. The rule then claims
+  no socket, and a younger route may take the port. To drain a rule and keep
+  its port, give it a second `backendRef`, at weight `0` as well: it gets a
+  cluster of its own, empty, and Sōzu closes every connection, as above.
 - TCP half-close is not supported: a client that shuts down its write side
   after its request gets no reply, the session being closed once the request is
   flushed (measured on [2.2.0 and 2.2.1](probes/tcp-half-close_2026-09-10.md) and

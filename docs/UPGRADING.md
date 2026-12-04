@@ -350,6 +350,73 @@ programs such a rule again, without its edits.
 
 ---
 
+## TCPRoute and UDPRoute rules split traffic over weighted backendRefs
+
+A `TCPRoute` or `UDPRoute` rule naming several `backendRefs` used to be
+refused (`WeightedBackendsUnsupported`, `ResolvedRefs: False`): nothing was
+programmed and its port was never bound. It is now programmed on the first
+reconcile after the upgrade, its connections (UDP flows) split by weight — so
+such a route starts taking traffic, and takes its socket from a younger route
+that was serving it meanwhile. One with an invalid reference at a positive
+weight stays unprogrammed and leaves the port alone, but one whose Service at
+a positive weight has no ready pod, or whose every weight is `0`, takes the
+port all the same and turns new connections and UDP flows away there
+(below). A rule with a single `backendRef` is unchanged.
+See [features](features.md#l4-tcpudp) for the whole behaviour; what an operator
+sees differently:
+
+- **A cluster per weighted route.** It is named `tcproute/<namespace>/<name>`
+  or `udproute/<namespace>/<name>`, and that is the name its per-cluster
+  metrics carry (`metrics.perCluster: true`), not the Services'.
+- **Its Services' annotations mostly do not apply.** The cluster draws its
+  backends at random by weight and takes a TCP health check only when every
+  Service the rule gives a positive weight resolves to the same one. A Service
+  of the rule setting `sozu.io/load-balancing` (other than `random`) or, on a
+  TCP rule, `sozu.io/max-connections-per-ip` is reported
+  (`WeightedClusterIgnoresAnnotation`), and Services disagreeing on a check
+  are reported (`HealthCheckNotApplied`): Warning Events on the route. A
+  non-zero chart-wide `sozu.maxConnectionsPerIp` still applies to a TCP rule's
+  cluster, counting a client's connections to all of its Services together.
+- **One reference that cannot take its share stops the whole rule.** The
+  Gateway API asks for that share alone to be rejected; Sōzu cannot, and
+  handing it to the other references would serve them more than declared, so
+  the rule fails closed and the route reports `WeightedRuleNotServed`. A
+  reference with a positive weight that is invalid leaves the rule
+  unprogrammed (no port claimed), one naming a port number its Service
+  exposes only over the other protocol included (`ServicePortProtocolMismatch`,
+  next section: each reference resolves the Service port of the route's own
+  protocol, as a single one does, but a single one keeps its port where this
+  rule claims none); one whose Service has no ready pod leaves
+  the port turning every new connection away until a pod is ready. That port
+  is claimed as any other, by age: an older such route takes it from a
+  younger route serving it today, whose new connections then stop at once.
+  Before upgrading, fix the reference, scale its Service up, or set its
+  weight to `0`.
+- **Scaling re-weights.** The weights follow the ready pods, so a Service
+  scaling re-weights every backend of the rule, in place.
+- **Going from one `backendRef` to two, or back, re-points the port.** The
+  route moves between its Service port's cluster and its own, so its frontend
+  is removed and added again in one batch. In between, new TCP connections are
+  closed and UDP datagrams dropped, established flows' included; established
+  TCP sessions and UDP flows keep their backend. A canary that starts as a
+  two-reference rule with the new version at weight `0` (`v1: 100`, `v2: 0`)
+  only ever moves weights, in place.
+
+The routes this concerns (each kind on its own, so a cluster with only one of
+the two CRDs installed prints an error for the other and lists the rest):
+
+```sh
+for kind in tcproutes udproutes; do kubectl get "$kind" -A -o json; done |
+  jq -r '.items[]
+  | select([.spec.rules[]?.backendRefs[]?] | length > 1)
+  | "\(.kind) \(.metadata.namespace)/\(.metadata.name)"'
+```
+
+Downgrading needs nothing more than before: an older controller refuses the
+rule again and removes its cluster and listener.
+
+---
+
 ## A layer-4 route resolves its Service port by protocol
 
 A `TCPRoute` or `UDPRoute` `backendRef` port now resolves to the Service port
@@ -407,7 +474,8 @@ first reconcile after the upgrade:
 
 To list the routes the first two points touch, before or after upgrading (each
 kind on its own, so a cluster with only one of the two CRDs installed prints
-an error for the other and lists the rest):
+an error for the other and lists the rest; rules with a single `backendRef`
+only, since a weighted one was refused before, see the section above):
 
 ```sh
 kubectl get services -A -o json > services.json
@@ -418,7 +486,7 @@ for kind in tcproutes udproutes; do kubectl get "$kind" -A -o json; done |
   | .items[] | .metadata.namespace as $ns
   | (if .kind == "UDPRoute" then "UDP" else "TCP" end) as $want
   | "\(.kind) \($ns)/\(.metadata.name)" as $route
-  | .spec.rules[]?.backendRefs[]?
+  | .spec.rules[]?.backendRefs | select(length == 1) | .[]
   | "\(.namespace // $ns)/\(.name)" as $service | "\(.port)/" as $n | ($n + $want) as $own
   | [($ports[$service] // [])[] | select(startswith($n))]
   | select(length > 0 and .[0] != $own)

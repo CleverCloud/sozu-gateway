@@ -26,15 +26,19 @@
 //! (`crate::path_only`), which also carries the request's query over to a
 //! `ReplaceFullPath` target — a redirect's `Location` or a rewritten path.
 //!
-//! Not yet: query matches, weighted multi-backend split (incl. a single
-//! weight-0 drain), rule timeouts and retries (`retry_gaps`), per-backendRef
-//! filters, TLS Passthrough, RequestMirror, and `ReplacePrefixMatch`
-//! (redirect and URLRewrite). Header matches are programmed, but Sōzu ranks
-//! them above path and method, so the builder lifts the routes that outrank
-//! them (`lift_header_matches`).
-//! Query match and weighted split are Sōzu limits (weights are honoured, since
-//! 2.3.2 by every policy, but a backend is selected per connection, not per
-//! request, and there is no native 500). `ReplacePrefixMatch` needs the
+//! TCPRoute and UDPRoute rules may name several weighted `backendRefs`
+//! ([`weighted`]): a backend is selected per connection and per flow, which is
+//! what a weight means there.
+//!
+//! Not yet: query matches, weighted multi-backend split on an HTTPRoute (incl.
+//! a single weight-0 drain, on every route kind), rule timeouts and retries
+//! (`retry_gaps`), per-backendRef filters, TLS Passthrough, RequestMirror, and
+//! `ReplacePrefixMatch` (redirect and URLRewrite). Header matches are
+//! programmed, but Sōzu ranks them above path and method, so the builder lifts
+//! the routes that outrank them (`lift_header_matches`).
+//! Query match and weighted HTTP split are Sōzu limits (weights are honoured,
+//! since 2.3.2 by every policy, but a backend is selected per connection, not
+//! per request, and there is no native 500). `ReplacePrefixMatch` needs the
 //! matched prefix's remainder, which the path rules emitted here do not
 //! capture (PROTOCOL.md §13). The root `/` is Sōzu's own `Prefix "/"`, on
 //! which a literal path target drops the request's query (measured for a
@@ -74,6 +78,8 @@ use crate::{
     CertificateSource, ClaimedCert, ExposedProtocol, FrontendSource, HttpBackendProtocol, Index,
     Inputs, PortRef, Problem, RetryGap, SourcedFrontend, SozuRequestHeaders,
 };
+
+mod weighted;
 
 const GW_GROUP: &str = "gateway.networking.k8s.io";
 
@@ -2650,8 +2656,19 @@ impl L4RouteView {
         format!("{}/{}", self.namespace, self.name)
     }
 
-    /// `(namespace, name)` of the Service the route's backendRef names.
+    /// Whether the rule splits its traffic over several `backendRefs`, through
+    /// a cluster of the route's own ([`weighted`]), rather than routing to one
+    /// Service port's cluster.
+    fn is_weighted(&self) -> bool {
+        self.backend_refs.len() > 1
+    }
+
+    /// `(namespace, name)` of the Service a single-`backendRef` rule names;
+    /// `None` for a weighted rule, whose cluster serves several.
     fn backend_service(&self) -> Option<(String, String)> {
+        if self.is_weighted() {
+            return None;
+        }
         self.backend_refs.first().map(|br| {
             (
                 br.namespace
@@ -2677,7 +2694,10 @@ struct L4Claim {
     /// socket and forwards nothing ([`L4Backend::Refused`]).
     cluster_id: Option<String>,
     /// `namespace/name` of the backend Service, and whether it turns a health
-    /// check on itself: what a dropped health check is reported against.
+    /// check on itself: what a dropped health check is reported against. A
+    /// weighted rule's cluster is its own, so no other route or protocol can
+    /// take its check: it carries the cluster id, and its Services' checks are
+    /// settled and reported where it is built ([`weighted::resolve`]).
     service: String,
     asks_for_health_check: bool,
     /// Where a loss is reported: index into the route results, then into that
@@ -2710,43 +2730,59 @@ pub(crate) struct L4Carrier {
 
 /// What a layer-4 route parent claims its sockets with, when it claims them.
 enum L4Backend {
-    /// The cluster the socket forwards to.
+    /// The cluster the socket forwards to: a Service port's, or a weighted
+    /// rule's own ([`weighted::cluster_id`]).
     Cluster(String),
-    /// The backendRef names a port its Service exposes only over another
-    /// protocol ([`Problem::ServicePortProtocolMismatch`]). The route keeps its
-    /// claim, so the refusal never hands an older route's socket to a younger
-    /// one, and forwards nothing: no frontend, so Sōzu binds no listener there
-    /// and a connection is refused, a datagram dropped, as for an unclaimed
-    /// port. Such a route resolved its port before layer-4 routes chose it by
-    /// protocol; releasing its socket would move the port to another route on
-    /// the upgrade.
+    /// The single backendRef names a port its Service exposes only over
+    /// another protocol ([`Problem::ServicePortProtocolMismatch`]). The route
+    /// keeps its claim, so the refusal never hands an older route's socket to
+    /// a younger one, and forwards nothing: no frontend, so Sōzu binds no
+    /// listener there and a connection is refused, a datagram dropped, as for
+    /// an unclaimed port. Such a route resolved its port before layer-4 routes
+    /// chose it by protocol; releasing its socket would move the port to
+    /// another route on the upgrade. A weighted rule never claims this way:
+    /// it was never programmed before, so it has no socket to keep, and such a
+    /// reference is invalid there like any other ([`weighted::resolve`]).
     Refused,
 }
 
-/// Resolve one layer-4 route's backendRef down to a cluster id.
+/// Resolve one layer-4 route's backendRefs down to what its parents claim
+/// their sockets with.
+///
+/// Several `backendRefs` are a weighted split, resolved to a cluster of the
+/// route's own ([`weighted::resolve`]). A single one keeps its Service port's
+/// cluster, and every rejection HTTPRoute applies to it holds unchanged:
+/// Sōzu dials Services only, and a lone `weight: 0` — the drain pattern, easy
+/// to forget down here — is refused rather than served all the traffic.
 ///
 /// `None` claims no socket: the reference names nothing that exists, is not
-/// permitted, or names something Sōzu cannot forward to. Every rejection of
-/// the last kind is one HTTPRoute already knows: Sōzu cannot weight a split,
-/// cannot drain by weight, and dials Services only. They apply unchanged at
-/// layer 4 — `weight: 0` especially, which is easy to forget because there is
-/// no traffic-shaping story down here to remind you of it.
+/// permitted, or names something Sōzu cannot forward to. A single reference
+/// to a port of another protocol claims its socket ([`L4Backend::Refused`]).
 #[allow(clippy::too_many_arguments)]
 fn resolve_l4_backend(
     inputs: &Inputs,
     index: &Index,
     clusters: &mut BTreeMap<String, ir::Cluster>,
     backends: &mut BTreeMap<String, ir::Backend>,
+    weighted_plans: &mut BTreeMap<String, weighted::Plan>,
     referenced: &mut BTreeSet<String>,
     view: &L4RouteView,
     problems: &mut Vec<Problem>,
     resolved_refs: &mut bool,
     resolved_refs_reason: &mut &'static str,
 ) -> Option<L4Backend> {
-    if view.backend_refs.len() > 1 {
-        problems.push(Problem::WeightedBackendsUnsupported);
-        fail_ref(resolved_refs, resolved_refs_reason, "BackendNotFound");
-        return None;
+    if view.is_weighted() {
+        return weighted::resolve(
+            inputs,
+            index,
+            weighted_plans,
+            referenced,
+            view,
+            problems,
+            resolved_refs,
+            resolved_refs_reason,
+        )
+        .map(L4Backend::Cluster);
     }
     // The CRD requires at least one backendRef; an empty list means the object
     // predates that validation or reached us some other way. There is no
@@ -2845,7 +2881,9 @@ fn resolve_l4_backend(
 /// The translator's guard is left as a net that should never fire. A route
 /// whose backendRef resolves contends, and so does one naming a port of
 /// another protocol, which wins its socket to forward nothing
-/// ([`L4Backend::Refused`]); any other unresolved route does not.
+/// ([`L4Backend::Refused`]); any other unresolved route does not. A weighted
+/// rule contends as [`weighted::resolve`] says: unless a reference with a
+/// positive weight is invalid, a port of another protocol included.
 ///
 /// The tie-break is oldest `creationTimestamp`, then `namespace/name`. The
 /// second key is not decoration: `creationTimestamp` has one-second
@@ -2867,6 +2905,10 @@ fn attach_l4_routes(
     views.extend(inputs.udp_routes.iter().map(|r| L4RouteView::of_udp(r)));
 
     let mut claims: Vec<L4Claim> = Vec::new();
+    // Each weighted route's index into `routes`, and its own cluster's id;
+    // and what each such cluster is built from once the sockets are settled.
+    let mut weighted_routes: Vec<(usize, String)> = Vec::new();
+    let mut weighted_plans: BTreeMap<String, weighted::Plan> = BTreeMap::new();
     for view in &views {
         let mut parents = Vec::new();
         let mut route_listeners = BTreeSet::new();
@@ -2920,6 +2962,7 @@ fn attach_l4_routes(
                     index,
                     clusters,
                     backends,
+                    &mut weighted_plans,
                     referenced,
                     view,
                     &mut problems,
@@ -2931,13 +2974,20 @@ fn attach_l4_routes(
                     L4Backend::Refused => None,
                 });
                 if let Some(cluster_id) = claimed {
-                    let (service_ns, service_name) = view.backend_service().unwrap_or_default();
-                    let asks_for_health_check = crate::service_asks_for_health_check(
-                        index
-                            .services
-                            .get(&(service_ns.clone(), service_name.clone()))
-                            .copied(),
-                    );
+                    let (service, asks_for_health_check) = match view.backend_service() {
+                        Some((service_ns, service_name)) => {
+                            let svc = index
+                                .services
+                                .get(&(service_ns.clone(), service_name.clone()))
+                                .copied();
+                            (
+                                format!("{service_ns}/{service_name}"),
+                                crate::service_asks_for_health_check(svc),
+                            )
+                        }
+                        // A weighted rule, which always names its own cluster.
+                        None => (cluster_id.clone().unwrap_or_default(), false),
+                    };
                     // One claim per (parent, socket). A parentRef without a
                     // sectionName can address several listeners; each is its own
                     // socket and its own possible conflict.
@@ -2948,7 +2998,7 @@ fn attach_l4_routes(
                             listener: bind,
                             advertised: u16::try_from(l.port).unwrap_or_default(),
                             cluster_id: cluster_id.clone(),
-                            service: format!("{service_ns}/{service_name}"),
+                            service: service.clone(),
                             asks_for_health_check,
                             route: routes.len(),
                             parent: parents.len(),
@@ -2982,6 +3032,12 @@ fn attach_l4_routes(
             *attached.entry(listener).or_insert(0) += 1;
         }
         if !parents.is_empty() {
+            if view.is_weighted() {
+                weighted_routes.push((
+                    routes.len(),
+                    weighted::cluster_id(view.kind, &view.namespace, &view.name),
+                ));
+            }
             routes.push(RouteResult {
                 kind: view.kind,
                 namespace: view.namespace.clone(),
@@ -3039,6 +3095,19 @@ fn attach_l4_routes(
         }
     }
     l4_frontends.sort_by_key(|f| (f.protocol, f.listener));
+    let routed: BTreeSet<&str> = routing
+        .iter()
+        .filter_map(|i| claims[*i].cluster_id.as_deref())
+        .collect();
+    weighted::build_routed(
+        index,
+        weighted_plans,
+        &weighted_routes,
+        &routed,
+        clusters,
+        backends,
+        routes,
+    );
     let carriers = routing
         .into_iter()
         .filter_map(|i| {

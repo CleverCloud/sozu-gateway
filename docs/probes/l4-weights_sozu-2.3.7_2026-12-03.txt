@@ -1,0 +1,89 @@
+# l4_weights_probe against docker clevercloud/sozu:2.3.7 (deploy config, 2 workers, run as uid 1000), 2026-12-03
+# Image: clevercloud/sozu:2.3.7, image id sha256:662aaaa1495fd143c92d1b4363033523975fe1feb361e8b9f4d4a6b51dbc9907
+#   (`sozu --version`: sozu 2.3.7, +jemallocator +crypto-ring). Run as
+#   `docker run -d --network host --user 1000:1000 --log-opt max-size=20m -v <sockdir>:<sockdir> --entrypoint /bin/sh
+#    clevercloud/sozu:2.3.7 -c 'cp /usr/local/bin/sozu /tmp/l4wd && exec /tmp/l4wd start -c <sockdir>/config.toml'`:
+#   the image's own binary under another name, so that a host-side `pkill sozu` from an unrelated job could not stop it
+#   (one did, mid-run, on a first attempt).
+# Config: deploy/sozu/config.toml at 7edc47b with only command_socket/pid_file_path moved under <sockdir> and the HTTP/HTTPS
+#   listeners moved to 127.0.0.1:33080/33443. The TCP (0.0.0.0:9300) and UDP (0.0.0.0:5300) listeners come from the probe's batch.
+# Probe: crates/sozu-agent/examples/l4_weights_probe.rs (cargo build --release -p sozu-gw-agent --example l4_weights_probe), env
+#   SOZU_SOCK=<sockdir>/sozu.sock, every other variable at its default: pods on 127.0.0.1 and .4 for v1, .2 for v2, .3 for v3;
+#   500 samples; UDP source ports from 20000, the kept socket on 19999. Each phase is the diff from the previous one, applied
+#   through the agent. Every TCP sample is a new connection, every UDP sample a new socket on a port no earlier sample used.
+#   Pods answer their Service's name; "closed, no answer" is a TCP session Sōzu closed with nothing forwarded, "no answer
+#   (WouldBlock)" a datagram with no reply within 500 ms, "error: ConnectionRefused" a TCP connect nothing listened for.
+#   The route's clusters use Sōzu's `random` policy: each tally is a sample of the declared split (binomial, a standard
+#   deviation of about 10 out of 500 for 70/30), not the split itself.
+
+== l4 weights probe: 500 fresh TCP connections and 500 fresh UDP flows per phase ==
+[split] weights v1/v2/v3 [70, 30, 0], Services ["v1", "v2", "v3"], ready pods ["v1 127.0.0.1", "v2 127.0.0.2", "v3 127.0.0.3"]
+[split]   TCPRoute: Accepted=true ResolvedRefs=true problems=[]
+[split]   UDPRoute: Accepted=true ResolvedRefs=true problems=[]
+[split]   backend tcproute/demo/split 127.0.0.1:3000 weight Some(7)
+[split]   backend tcproute/demo/split 127.0.0.2:3000 weight Some(3)
+[split]   backend udproute/demo/split 127.0.0.1:8080 weight Some(7)
+[split]   backend udproute/demo/split 127.0.0.2:8080 weight Some(3)
+[split]   translator emitted ["ADD_TCP_LISTENER", "ADD_UDP_LISTENER", "ACTIVATE_LISTENER", "ACTIVATE_LISTENER", "ADD_CLUSTER", "ADD_CLUSTER", "ADD_BACKEND", "ADD_BACKEND", "ADD_BACKEND", "ADD_BACKEND", "ADD_TCP_FRONTEND", "ADD_UDP_FRONTEND"]
+[split]   TCP answered by {"v1": 349, "v2": 151}
+[split]   UDP answered by {"v1": 345, "v2": 155}
+[moved] weights v1/v2/v3 [30, 70, 0], Services ["v1", "v2", "v3"], ready pods ["v1 127.0.0.1", "v2 127.0.0.2", "v3 127.0.0.3"]
+[moved]   TCPRoute: Accepted=true ResolvedRefs=true problems=[]
+[moved]   UDPRoute: Accepted=true ResolvedRefs=true problems=[]
+[moved]   backend tcproute/demo/split 127.0.0.1:3000 weight Some(3)
+[moved]   backend tcproute/demo/split 127.0.0.2:3000 weight Some(7)
+[moved]   backend udproute/demo/split 127.0.0.1:8080 weight Some(3)
+[moved]   backend udproute/demo/split 127.0.0.2:8080 weight Some(7)
+[moved]   translator emitted ["ADD_BACKEND", "ADD_BACKEND", "ADD_BACKEND", "ADD_BACKEND"]
+[moved]   TCP answered by {"v1": 158, "v2": 342}
+[moved]   UDP answered by {"v1": 151, "v2": 349}
+[scaled] weights v1/v2/v3 [70, 30, 0], Services ["v1", "v2", "v3"], ready pods ["v1 127.0.0.1", "v2 127.0.0.2", "v3 127.0.0.3", "v1 127.0.0.4"]
+[scaled]   TCPRoute: Accepted=true ResolvedRefs=true problems=[]
+[scaled]   UDPRoute: Accepted=true ResolvedRefs=true problems=[]
+[scaled]   backend tcproute/demo/split 127.0.0.1:3000 weight Some(7)
+[scaled]   backend tcproute/demo/split 127.0.0.2:3000 weight Some(6)
+[scaled]   backend tcproute/demo/split 127.0.0.4:3000 weight Some(7)
+[scaled]   backend udproute/demo/split 127.0.0.1:8080 weight Some(7)
+[scaled]   backend udproute/demo/split 127.0.0.2:8080 weight Some(6)
+[scaled]   backend udproute/demo/split 127.0.0.4:8080 weight Some(7)
+[scaled]   translator emitted ["ADD_BACKEND", "ADD_BACKEND", "ADD_BACKEND", "ADD_BACKEND", "ADD_BACKEND", "ADD_BACKEND"]
+[scaled]   TCP answered by {"v1": 359, "v2": 141}
+[scaled]   UDP answered by {"v1": 364, "v2": 136}
+[unready] weights v1/v2/v3 [70, 30, 0], Services ["v1", "v2", "v3"], ready pods ["v2 127.0.0.2", "v3 127.0.0.3"]
+[unready]   TCPRoute: Accepted=true ResolvedRefs=true problems=["Service \"v1\" has no ready endpoints", "backendRef Service demo/v1:3000 with weight 70 has no ready endpoint, and Sōzu cannot reject only its share of the traffic: the rule's port turns away every new connection (UDP flow) until it has one"]
+[unready]   UDPRoute: Accepted=true ResolvedRefs=true problems=["Service \"v1\" has no ready endpoints", "backendRef Service demo/v1:8080 with weight 70 has no ready endpoint, and Sōzu cannot reject only its share of the traffic: the rule's port turns away every new connection (UDP flow) until it has one"]
+[unready]   translator emitted ["REMOVE_BACKEND", "REMOVE_BACKEND", "REMOVE_BACKEND", "REMOVE_BACKEND", "REMOVE_BACKEND", "REMOVE_BACKEND"]
+[unready]   TCP answered by {"closed, no answer": 500}
+[unready]   UDP answered by {"no answer (WouldBlock)": 500}
+[invalid] weights v1/v2/v3 [70, 30, 0], Services ["v2", "v3"], ready pods ["v2 127.0.0.2", "v3 127.0.0.3"]
+[invalid]   TCPRoute: Accepted=true ResolvedRefs=false problems=["backend Service \"v1\" not found", "backendRef Service demo/v1:3000 with weight 70 is invalid, and Sōzu cannot reject only its share of the traffic: the rule is not programmed, and claims no port, until it resolves"]
+[invalid]   UDPRoute: Accepted=true ResolvedRefs=false problems=["backend Service \"v1\" not found", "backendRef Service demo/v1:8080 with weight 70 is invalid, and Sōzu cannot reject only its share of the traffic: the rule is not programmed, and claims no port, until it resolves"]
+[invalid]   translator emitted ["REMOVE_TCP_FRONTEND", "REMOVE_UDP_FRONTEND", "DEACTIVATE_LISTENER", "DEACTIVATE_LISTENER", "REMOVE_LISTENER", "REMOVE_LISTENER", "REMOVE_CLUSTER", "REMOVE_CLUSTER"]
+[invalid]   TCP answered by {"error: ConnectionRefused": 500}
+[invalid]   UDP answered by {"no answer (WouldBlock)": 500}
+[back] weights v1/v2/v3 [70, 30, 0], Services ["v1", "v2", "v3"], ready pods ["v1 127.0.0.1", "v2 127.0.0.2", "v3 127.0.0.3"]
+[back]   TCPRoute: Accepted=true ResolvedRefs=true problems=[]
+[back]   UDPRoute: Accepted=true ResolvedRefs=true problems=[]
+[back]   backend tcproute/demo/split 127.0.0.1:3000 weight Some(7)
+[back]   backend tcproute/demo/split 127.0.0.2:3000 weight Some(3)
+[back]   backend udproute/demo/split 127.0.0.1:8080 weight Some(7)
+[back]   backend udproute/demo/split 127.0.0.2:8080 weight Some(3)
+[back]   translator emitted ["ADD_TCP_LISTENER", "ADD_UDP_LISTENER", "ACTIVATE_LISTENER", "ACTIVATE_LISTENER", "ADD_CLUSTER", "ADD_CLUSTER", "ADD_BACKEND", "ADD_BACKEND", "ADD_BACKEND", "ADD_BACKEND", "ADD_TCP_FRONTEND", "ADD_UDP_FRONTEND"]
+[back]   kept UDP socket (source port 19999) answered by "v1"
+[back]   TCP answered by {"v1": 361, "v2": 139}
+[back]   UDP answered by {"v1": 363, "v2": 137}
+[drained] weights v1/v2/v3 [0, 0, 0], Services ["v1", "v2", "v3"], ready pods ["v1 127.0.0.1", "v2 127.0.0.2", "v3 127.0.0.3"]
+[drained]   TCPRoute: Accepted=true ResolvedRefs=true problems=[]
+[drained]   UDPRoute: Accepted=true ResolvedRefs=true problems=[]
+[drained]   translator emitted ["REMOVE_BACKEND", "REMOVE_BACKEND", "REMOVE_BACKEND", "REMOVE_BACKEND"]
+[drained]   kept UDP socket (source port 19999) answered by "v1"
+[drained]   TCP answered by {"closed, no answer": 500}
+[drained]   UDP answered by {"no answer (WouldBlock)": 500}
+
+# Reading: weights 70/30/0 gave 349/151 (TCP) and 345/155 (UDP), 30/70/0 158/342 and 151/349 with backend upserts only, a
+# second v1 pod (7+7 against 6) 359/141 and 364/136, and the same weights after the rule came back 361/139 and 363/137: every
+# tally within 3 points of the declared split, and the weight-0 Service never answered. With no v1 pod ready, its share was
+# not handed to v2: the rule kept its port with an empty cluster, every TCP session was closed with nothing forwarded and every
+# fresh datagram dropped. With the Service v1 deleted, the rule was not programmed: its listeners were removed, TCP connects
+# refused. With every weight 0, fresh TCP sessions were closed and fresh UDP flows dropped, while the UDP flow the kept socket
+# had opened just before kept reaching its v1 backend: an empty cluster turns away only what is new.
