@@ -1,4 +1,5 @@
-//! Label-selector evaluation for `allowedRoutes.namespaces.selector`.
+//! Label-selector evaluation for `allowedRoutes.namespaces.selector`, and for
+//! the Gateway's `allowedListeners.namespaces.selector`.
 //!
 //! Pure and hand-rolled on purpose. The builder has no `kube` dependency — that
 //! is the purity boundary the whole crate layout exists to keep — and a
@@ -21,6 +22,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use sozu_gw_gateway_api::gateway::{
+    GatewayAllowedListenersNamespacesSelector as ListenersSelector,
     GatewayListenersAllowedRoutesNamespacesSelector as ApiSelector,
     GatewayListenersAllowedRoutesNamespacesSelectorMatchExpressions as ApiExpression,
 };
@@ -86,6 +88,31 @@ impl NamespaceSelector {
         NamespaceSelector::Terms(terms)
     }
 
+    /// Parse a Gateway's `allowedListeners.namespaces.selector`: the same
+    /// `metav1.LabelSelector`, which kopium generates as a type of its own.
+    /// Its absence under `from: Selector` is unevaluable for the same reason.
+    pub(crate) fn parse_allowed_listeners(selector: Option<&ListenersSelector>) -> Self {
+        let Some(selector) = selector else {
+            return NamespaceSelector::Unevaluable(
+                "allowedListeners.namespaces.from is Selector but no selector is set".to_string(),
+            );
+        };
+        let expressions = selector.match_expressions.as_ref().map(|exprs| {
+            exprs
+                .iter()
+                .map(|e| ApiExpression {
+                    key: e.key.clone(),
+                    operator: e.operator.clone(),
+                    values: e.values.clone(),
+                })
+                .collect()
+        });
+        Self::parse(Some(&ApiSelector {
+            match_expressions: expressions,
+            match_labels: selector.match_labels.clone(),
+        }))
+    }
+
     /// The reason this selector cannot be evaluated, if it cannot.
     pub(crate) fn unevaluable(&self) -> Option<&str> {
         match self {
@@ -113,26 +140,37 @@ impl NamespaceSelector {
     }
 }
 
+/// The most a quoted key or operator takes in a reason. Both are unbounded
+/// strings in the CRD, and the reason ends up in condition messages and Event
+/// notes, which the apiserver refuses past 32768 characters and 1024 bytes.
+const SELECTOR_PIECE_MAX: usize = 128;
+/// The most a whole reason takes, in bytes: quoting a piece can escape it
+/// longer than its clip, and the bound must hold whatever the input.
+const SELECTOR_REASON_MAX: usize = 512;
+
 fn parse_expression(expr: &ApiExpression) -> Result<Term, String> {
     let values: BTreeSet<String> = expr.values.iter().flatten().cloned().collect();
     let key = expr.key.clone();
+    let shown_key = crate::clip(&expr.key, SELECTOR_PIECE_MAX);
+    let shown_operator = crate::clip(&expr.operator, SELECTOR_PIECE_MAX);
+    let refusal = |reason: String| Err(crate::clip(&reason, SELECTOR_REASON_MAX).into_owned());
     match expr.operator.as_str() {
-        "In" | "NotIn" if values.is_empty() => Err(format!(
-            "matchExpressions[{key}] operator {:?} needs a non-empty values list",
-            expr.operator
+        "In" | "NotIn" if values.is_empty() => refusal(format!(
+            "matchExpressions[{shown_key}] operator {shown_operator:?} needs a non-empty values \
+             list"
         )),
         "In" => Ok(Term::In { key, values }),
         "NotIn" => Ok(Term::NotIn { key, values }),
-        "Exists" | "DoesNotExist" if !values.is_empty() => Err(format!(
-            "matchExpressions[{key}] operator {:?} must not carry values",
-            expr.operator
+        "Exists" | "DoesNotExist" if !values.is_empty() => refusal(format!(
+            "matchExpressions[{shown_key}] operator {shown_operator:?} must not carry values"
         )),
         "Exists" => Ok(Term::Exists { key }),
         "DoesNotExist" => Ok(Term::DoesNotExist { key }),
         // `operator` is a bare string in the CRD, so a newer Gateway API can
         // add one. Unknown means unevaluable, which means fail closed.
-        other => Err(format!(
-            "matchExpressions[{key}] uses operator {other:?}, which this controller does not know"
+        _ => refusal(format!(
+            "matchExpressions[{shown_key}] uses operator {shown_operator:?}, which this \
+             controller does not know"
         )),
     }
 }
@@ -261,6 +299,52 @@ mod tests {
         // without saying which.
         let missing = NamespaceSelector::parse(None);
         assert!(missing.unevaluable().is_some());
+        assert!(!missing.matches(&labels(&[])));
+    }
+
+    /// Key and operator are unbounded strings in the CRD: the reason quotes
+    /// them clipped on a character boundary, and stays bounded even when
+    /// quoting escapes them longer than their clip.
+    #[test]
+    fn a_reason_stays_bounded_whatever_the_expression_holds() {
+        for (key, operator, values) in [
+            ("ü".repeat(20_000), "é".repeat(16_500), json!(["web"])),
+            ("team".to_string(), "\u{1}".repeat(40_000), json!([])),
+            ("k".repeat(70_000), "In".to_string(), json!([])),
+            ("k".repeat(70_000), "Exists".to_string(), json!(["web"])),
+        ] {
+            let s = NamespaceSelector::parse(Some(&selector(json!({
+                "matchExpressions": [{ "key": key, "operator": operator, "values": values }]
+            }))));
+            let reason = s.unevaluable().expect("unevaluable");
+            assert!(
+                reason.len() <= SELECTOR_REASON_MAX,
+                "{} bytes",
+                reason.len()
+            );
+            assert!(reason.contains('…'), "the cut is marked: {reason}");
+            assert!(!s.matches(&labels(&[("team", "web")])));
+        }
+    }
+
+    /// `allowedListeners` carries the same label selector under a type of its
+    /// own: it must read exactly as the route one does, and name its own
+    /// field when it is missing.
+    #[test]
+    fn an_allowed_listeners_selector_reads_like_a_route_one() {
+        let shape = json!({
+            "matchLabels": { "tier": "web" },
+            "matchExpressions": [{ "key": "env", "operator": "In", "values": ["prod"] }]
+        });
+        let listeners: ListenersSelector = serde_json::from_value(shape.clone()).unwrap();
+        let theirs = NamespaceSelector::parse_allowed_listeners(Some(&listeners));
+        assert_eq!(theirs, NamespaceSelector::parse(Some(&selector(shape))));
+        assert!(theirs.matches(&labels(&[("tier", "web"), ("env", "prod")])));
+
+        let missing = NamespaceSelector::parse_allowed_listeners(None);
+        assert!(missing
+            .unevaluable()
+            .is_some_and(|reason| reason.contains("allowedListeners")));
         assert!(!missing.matches(&labels(&[])));
     }
 }

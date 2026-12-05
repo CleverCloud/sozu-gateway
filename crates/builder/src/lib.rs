@@ -17,15 +17,19 @@ use k8s_openapi::api::networking::v1::Ingress;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::PrivateKeyDer;
 use serde::Serialize;
-use sozu_gw_gateway_api::{Gateway, GatewayClass, HttpRoute, ReferenceGrant, TcpRoute, UdpRoute};
+use sozu_gw_gateway_api::{
+    Gateway, GatewayClass, HttpRoute, ListenerSet, ReferenceGrant, TcpRoute, UdpRoute,
+};
 use sozu_gw_ir as ir;
 
 mod gateway;
+mod listenerset;
 mod selector;
 pub use gateway::{
     AddressType, DroppedRule, GatewayClassResult, GatewayResult, ListenerStatus, RequestedAddress,
     RouteKind, RouteParentResult, RouteResult,
 };
+pub use listenerset::{build_listener_sets, ListenerSetRefusal, ListenerSetResult};
 
 const SERVICE_NAME_LABEL: &str = "kubernetes.io/service-name";
 const LEGACY_CLASS_ANNOTATION: &str = "kubernetes.io/ingress.class";
@@ -393,6 +397,10 @@ pub struct Inputs {
     // their CRDs are absent.
     pub tcp_routes: Vec<Arc<TcpRoute>>,
     pub udp_routes: Vec<Arc<UdpRoute>>,
+    /// Optional like the layer-4 kinds, and never routed: [`build`] ignores
+    /// them. Read only by [`build_listener_sets`], to answer each ListenerSet
+    /// naming one of our Gateways with its refusal.
+    pub listener_sets: Vec<Arc<ListenerSet>>,
 }
 
 /// A problem found while building one Ingress. Surfaced for status + logging;
@@ -806,9 +814,8 @@ pub enum Problem {
         reference: String,
     },
     /// A `Gateway` spec field this controller does not honour. Reported rather
-    /// than ignored: several of these carry security intent (which namespaces
-    /// may contribute listeners), and a field that is silently dropped reads to
-    /// its author as a field that was applied.
+    /// than ignored: a field that is silently dropped reads to its author as a
+    /// field that was applied.
     GatewaySpecUnsupported {
         field: &'static str,
     },
@@ -870,6 +877,27 @@ pub enum Problem {
         /// `None` when the entry has no value.
         value: Option<String>,
     },
+    /// The Gateway's `spec.allowedListeners` asks for ListenerSets, which this
+    /// controller never attaches: a Gateway serves only the listeners it
+    /// declares itself. Not reported for `from: None` (or no field at all),
+    /// which asks for exactly that. `selector_unevaluable` says why a
+    /// `from: Selector` admits nothing (fail closed); the ListenerSets it
+    /// refuses are not told.
+    AllowedListenersUnsupported {
+        selector_unevaluable: Option<String>,
+    },
+    /// A ListenerSet names one of our Gateways, whose `spec.allowedListeners`
+    /// does not admit it (`reason` says why, in the Gateway's terms).
+    ListenerSetNotAllowed {
+        gateway: String,
+        reason: String,
+    },
+    /// A ListenerSet the Gateway admits. It is refused all the same: this
+    /// controller attaches no ListenerSet listener, so none of its listeners
+    /// would carry traffic.
+    ListenerSetUnsupported {
+        gateway: String,
+    },
 }
 
 impl Problem {
@@ -927,6 +955,9 @@ impl Problem {
             Problem::NoValidCACertificate { .. } => "NoValidCACertificate",
             Problem::GatewayParametersUnsupported { .. } => "GatewayParametersUnsupported",
             Problem::GatewayAddressUnsupported { .. } => "GatewayAddressUnsupported",
+            Problem::AllowedListenersUnsupported { .. } => "AllowedListenersUnsupported",
+            Problem::ListenerSetNotAllowed { .. } => "ListenerSetNotAllowed",
+            Problem::ListenerSetUnsupported { .. } => "ListenerSetUnsupported",
         }
     }
 
@@ -1025,8 +1056,9 @@ const CLAIMED_NAMES_MESSAGE_BUDGET: usize = 900;
 const ADDRESS_MESSAGE_BUDGET: usize = 900;
 
 /// `s` cut to at most `max` bytes at a character boundary, `…` marking the
-/// cut, so a cut never splits a UTF-8 sequence and is never silent.
-fn clip(s: &str, max: usize) -> std::borrow::Cow<'_, str> {
+/// cut, so a cut never splits a UTF-8 sequence and is never silent. Public for
+/// the controller, which bounds every message it hands the apiserver.
+pub fn clip(s: &str, max: usize) -> std::borrow::Cow<'_, str> {
     const MARK: &str = "…";
     if s.len() <= max {
         return std::borrow::Cow::Borrowed(s);
@@ -1512,6 +1544,33 @@ impl std::fmt::Display for Problem {
                 );
                 f.write_str(&clip(&message, ADDRESS_MESSAGE_BUDGET))
             }
+            Problem::AllowedListenersUnsupported {
+                selector_unevaluable,
+            } => {
+                write!(
+                    f,
+                    "spec.allowedListeners.namespaces.from is not None, but this controller \
+                     does not support ListenerSets: none is attached to this Gateway, and their \
+                     listeners carry no traffic"
+                )?;
+                match selector_unevaluable {
+                    Some(reason) => write!(
+                        f,
+                        "; its selector cannot be evaluated ({reason}), so every ListenerSet \
+                         reads NotAllowed (fail closed)"
+                    ),
+                    None => Ok(()),
+                }
+            }
+            Problem::ListenerSetNotAllowed { gateway, reason } => write!(
+                f,
+                "Gateway {gateway} does not allow this ListenerSet: {reason}"
+            ),
+            Problem::ListenerSetUnsupported { gateway } => write!(
+                f,
+                "Gateway {gateway} allows this ListenerSet, but this controller does not \
+                 support ListenerSets: its listeners are not attached and carry no traffic"
+            ),
         }
     }
 }

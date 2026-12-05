@@ -40,7 +40,9 @@ use sozu_gw_agent::SozuAgentHandle;
 use sozu_gw_builder::{
     build, BuildConfig, ExposedPort, HealthCheckDefault, Inputs, SozuRequestHeaders,
 };
-use sozu_gw_gateway_api::{Gateway, GatewayClass, HttpRoute, ReferenceGrant, TcpRoute, UdpRoute};
+use sozu_gw_gateway_api::{
+    Gateway, GatewayClass, HttpRoute, ListenerSet, ReferenceGrant, TcpRoute, UdpRoute,
+};
 use sozu_gw_translator as tr;
 
 mod changes;
@@ -353,6 +355,12 @@ struct Stores {
     reference_grants: Store<ReferenceGrant>,
     tcp_routes: Store<TcpRoute>,
     udp_routes: Store<UdpRoute>,
+    listener_sets: Store<ListenerSet>,
+    /// The cluster serves the ListenerSet kind, so each Gateway reports
+    /// `status.attachedListenerSets`. True on a scoped instance too, which
+    /// reports its Gateway's but does not watch the kind (only the default
+    /// instance answers ListenerSets).
+    listener_sets_served: bool,
 }
 
 /// Spawn a watcher+reflector that keeps `writer`'s store fresh and pings `tx`
@@ -704,6 +712,11 @@ struct GatewayApiSupport {
     core: bool,
     tcp_routes: bool,
     udp_routes: bool,
+    /// ListenerSet (`v1` from Gateway API v1.5). Optional too, and never
+    /// routed: watched, by the default instance only, to answer each one
+    /// naming our Gateways with its refusal. Absent, there is no ListenerSet
+    /// to answer.
+    listener_sets: bool,
 }
 
 impl GatewayApiSupport {
@@ -713,6 +726,7 @@ impl GatewayApiSupport {
             core: true,
             tcp_routes: true,
             udp_routes: true,
+            listener_sets: true,
         }
     }
 }
@@ -729,10 +743,11 @@ impl GatewayApiSupport {
 /// Ingress-only mode for its lifetime.
 ///
 /// The optional kinds are probed too, and a **403 on them is fatal, not
-/// "absent"** — the v1.6.1 standard-channel bundle ships tcproutes/udproutes,
-/// so a ClusterRole that predates this grant answers 403 where the CRD is
-/// plainly installed. Reading that as absence would silently drop layer-4
-/// routing on exactly the clusters that have it.
+/// "absent"** — the v1.6.1 standard-channel bundle ships tcproutes/udproutes
+/// and listenersets, so a ClusterRole that predates this grant answers 403
+/// where the CRD is plainly installed. Reading that as absence would silently
+/// drop layer-4 routing on exactly the clusters that have it, and leave every
+/// ListenerSet without the answer the Gateway API requires.
 async fn gateway_api_available(client: &Client) -> Result<GatewayApiSupport> {
     let served = [
         crd_served::<GatewayClass>(client).await?,
@@ -758,6 +773,7 @@ async fn gateway_api_available(client: &Client) -> Result<GatewayApiSupport> {
         core: true,
         tcp_routes: crd_served::<TcpRoute>(client).await?,
         udp_routes: crd_served::<UdpRoute>(client).await?,
+        listener_sets: crd_served::<ListenerSet>(client).await?,
     };
     let absent: Vec<&str> = OPTIONAL_GATEWAY_API_KINDS
         .iter()
@@ -770,6 +786,9 @@ async fn gateway_api_available(client: &Client) -> Result<GatewayApiSupport> {
             "Gateway API layer-4 route CRDs are not installed; TCP/UDP routing via the \
              Gateway API is unavailable (the rest of the Gateway API is unaffected)"
         );
+    }
+    if !support.listener_sets {
+        debug!("ListenerSet CRD not installed; there is no ListenerSet to answer");
     }
     Ok(support)
 }
@@ -1024,9 +1043,13 @@ async fn reconcile(
         reference_grants: stores.reference_grants.state(),
         tcp_routes: stores.tcp_routes.state(),
         udp_routes: stores.udp_routes.state(),
+        listener_sets: stores.listener_sets.state(),
     };
 
-    args.gateway_scope.filter_inputs(&mut inputs);
+    // ListenerSets are answered from every Gateway of our class, before the
+    // scope narrows them, and by the default instance only.
+    let listener_sets =
+        status::answer_listener_sets_then_scope(&cfg, &mut inputs, &args.gateway_scope);
     if let Some(uid) = &args.gateway_uid {
         anyhow::ensure!(
             inputs.gateways.len() == 1 && inputs.gateways[0].metadata.uid.as_ref() == Some(uid),
@@ -1065,7 +1088,9 @@ async fn reconcile(
     // and independent of the apply: a broken Secret must be visible to its
     // owner even when the socket push fails. Best-effort, diffed against the
     // previous pass so resyncs do not flood etcd with duplicate events.
-    problem_events.publish_new(&out).await;
+    problem_events
+        .publish_new(&out, &listener_sets.refusals)
+        .await;
 
     let requests = tr::reconcile(&shadow.ir, &out.ir).context("translate IR to commands")?;
     if requests.is_empty() {
@@ -1170,8 +1195,10 @@ async fn reconcile(
             &published,
             &args.gateway_scope,
             &status::supported_features(exposure, args.sozu_h2c_prior_knowledge),
+            stores.listener_sets_served,
         )
         .await;
+        status::write_listener_set_status(client, &args.controller_name, &listener_sets).await;
     } else {
         debug!("gateway status writes disabled");
     }
@@ -1313,6 +1340,8 @@ async fn main() -> Result<()> {
     // discards every Ingress, so watching them cluster-wide would only hold a
     // cache it never reads and wake this worker on changes it must ignore.
     let serves_ingresses = args.gateway_scope.is_default();
+    // The same holds for ListenerSets: only the default instance answers them.
+    let answers_listener_sets = args.gateway_scope.answers_listener_sets();
     let (ingresses, w) = reflector::store();
     if serves_ingresses {
         spawn_watch::<Ingress>(
@@ -1387,6 +1416,7 @@ async fn main() -> Result<()> {
     let (reference_grants, rg_w) = reflector::store();
     let (tcp_routes, tcp_w) = reflector::store();
     let (udp_routes, udp_w) = reflector::store();
+    let (listener_sets, ls_w) = reflector::store();
     let gw_api = gateway_api_available(&ops_client).await?;
     let gateway_api_enabled = gw_api.core;
     if gateway_api_enabled {
@@ -1442,9 +1472,20 @@ async fn main() -> Result<()> {
         } else {
             drop(udp_w);
         }
+        if gw_api.listener_sets && answers_listener_sets {
+            spawn_watch::<ListenerSet>(
+                Api::all(client.clone()),
+                watch_all(),
+                ls_w,
+                tx.clone(),
+                "listenerset",
+            );
+        } else {
+            drop(ls_w);
+        }
     } else {
         info!("Gateway API CRDs not found; running in Ingress-only mode");
-        drop((gc_w, gw_w, hr_w, rg_w, tcp_w, udp_w));
+        drop((gc_w, gw_w, hr_w, rg_w, tcp_w, udp_w, ls_w));
     }
 
     let stores = Stores {
@@ -1460,6 +1501,8 @@ async fn main() -> Result<()> {
         reference_grants,
         tcp_routes,
         udp_routes,
+        listener_sets,
+        listener_sets_served: gateway_api_enabled && gw_api.listener_sets,
     };
 
     // Wait for the caches to fill so the first reconcile sees a complete picture.
@@ -1484,6 +1527,10 @@ async fn main() -> Result<()> {
             ready_when(gateway_api_enabled, &stores.reference_grants),
             ready_when(gateway_api_enabled && gw_api.tcp_routes, &stores.tcp_routes),
             ready_when(gateway_api_enabled && gw_api.udp_routes, &stores.udp_routes),
+            ready_when(
+                gateway_api_enabled && gw_api.listener_sets && answers_listener_sets,
+                &stores.listener_sets
+            ),
         )
     };
     tokio::time::timeout(Duration::from_secs(120), sync)
@@ -1644,9 +1691,9 @@ async fn main() -> Result<()> {
                 // the fresh process wires the watches. Same reflex as a watch
                 // stream ending — fail fast rather than run blind.
                 //
-                // This covers the layer-4 kinds as well as the core: installing
-                // TCPRoute under a live controller must not leave it blind to
-                // the kind for the rest of the process's life either.
+                // This covers the optional kinds as well as the core: installing
+                // TCPRoute or ListenerSet under a live controller must not leave
+                // it blind to the kind for the rest of the process's life either.
                 if gw_api != GatewayApiSupport::full() {
                     match gateway_api_available(&ops_client).await {
                         Ok(now) if now != gw_api => {
@@ -2266,29 +2313,43 @@ mod tests {
         );
     }
 
-    /// The layer-4 kinds are optional, the rest is not. A cluster with the
-    /// core installed and no TCPRoute/UDPRoute must keep serving the Gateway
-    /// API — reading it as "Gateway API not installed" would take HTTPRoute
-    /// down with it.
+    /// The layer-4 kinds and ListenerSet are optional, the rest is not. A
+    /// cluster with the core installed and no TCPRoute/UDPRoute/ListenerSet
+    /// must keep serving the Gateway API — reading it as "Gateway API not
+    /// installed" would take HTTPRoute down with it.
     #[test]
-    fn layer4_kinds_are_optional_and_the_core_is_not() {
+    fn optional_kinds_are_optional_and_the_core_is_not() {
         let core_only = GatewayApiSupport {
             core: true,
             tcp_routes: false,
             udp_routes: false,
+            listener_sets: false,
         };
-        assert!(core_only.core, "core stays enabled without the L4 kinds");
+        assert!(
+            core_only.core,
+            "core stays enabled without the optional kinds"
+        );
         assert_ne!(
             core_only,
             GatewayApiSupport::full(),
             "a re-probe must still have something to discover"
+        );
+        // A Gateway API older than v1.5 serves no ListenerSet: installing it
+        // later must still restart the controller onto a watch of it.
+        assert_ne!(
+            GatewayApiSupport {
+                listener_sets: false,
+                ..GatewayApiSupport::full()
+            },
+            GatewayApiSupport::full(),
         );
         assert_eq!(
             GatewayApiSupport::default(),
             GatewayApiSupport {
                 core: false,
                 tcp_routes: false,
-                udp_routes: false
+                udp_routes: false,
+                listener_sets: false,
             },
             "the Ingress-only default watches nothing"
         );

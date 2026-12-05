@@ -93,6 +93,15 @@ impl GatewayScope {
         self.gateway_scope.is_none()
     }
 
+    /// Does this instance answer ListenerSets? The default one does, for every
+    /// Gateway of our class, whatever it excludes and Ingress-only included
+    /// (`status::answer_listener_sets_then_scope`). A scoped instance would
+    /// leave its refusals behind: it owns no name a `parentRef` moves to, and
+    /// a provisioned one stops reconciling with its Gateway.
+    pub fn answers_listener_sets(&self) -> bool {
+        self.is_default()
+    }
+
     pub fn owns_gateway(&self, namespace: &str, name: &str) -> bool {
         if self.ingress_only {
             return false;
@@ -305,5 +314,39 @@ mod tests {
         assert!(!sozu_gw_translator::reconcile(&child_ir, &empty)
             .unwrap()
             .is_empty());
+    }
+
+    /// A ListenerSet is answered by the default instance alone, whatever it
+    /// excludes and Ingress-only included: the one instance that survives
+    /// every Gateway. Scoped instances never answer one, so two instances
+    /// never write the same ListenerSet's status.
+    #[test]
+    fn only_the_default_instance_answers_listener_sets() {
+        for (scope, answers) in [
+            (GatewayScope::default(), true),
+            (
+                GatewayScope {
+                    exclude_gateway: vec!["infra/gw".parse().unwrap()],
+                    ..Default::default()
+                },
+                true,
+            ),
+            (
+                GatewayScope {
+                    ingress_only: true,
+                    ..Default::default()
+                },
+                true,
+            ),
+            (
+                GatewayScope {
+                    gateway_scope: Some("infra/gw".parse().unwrap()),
+                    ..Default::default()
+                },
+                false,
+            ),
+        ] {
+            assert_eq!(scope.answers_listener_sets(), answers, "{scope:?}");
+        }
     }
 }

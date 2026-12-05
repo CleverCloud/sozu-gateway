@@ -4,6 +4,70 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## ListenerSets are answered with a refusal
+
+ListenerSets are still not supported: a Gateway serves only the listeners it
+declares itself. What changes is that a ListenerSet naming one of this
+controller's Gateways now gets a status, where it used to keep the CRD's
+`Pending` defaults for good:
+
+- `Accepted: False` and `Programmed: False`, reason `NotAllowed`, when the
+  Gateway's `spec.allowedListeners` does not admit it. That is the default:
+  no field, or `namespaces.from: None`. A `Selector` that cannot be evaluated,
+  or a `from` value this controller does not know, admits nothing.
+- The same two conditions with reason `ListenersNotValid` when the Gateway
+  admits it, and every listener in its `status.listeners` reads
+  `Accepted: False` / `TooManyListeners`. It is refused all the same.
+
+A Warning Event on the ListenerSet says which, and why. A Gateway whose
+`allowedListeners` is anything but `None` gets an `AllowedListenersUnsupported`
+Warning Event (with why its selector cannot be evaluated, when that is so);
+the `GatewaySpecUnsupported` one it used to get for `spec.allowedListeners`,
+whatever its value, is gone (`spec.tls.backend` keeps its own). The statuses and
+reasons of the Gateway's conditions do not change, and nothing is routed
+differently. Their messages can change wherever they list the Gateway's
+problems: `Accepted` whenever its reason is not `Accepted`, which includes a
+partially valid Gateway (`Accepted: True`, reason `ListenersNotValid`), and
+`Programmed` when its reason is `Invalid`. There the `GatewaySpecUnsupported` line for
+`spec.allowedListeners` leaves the message, and an
+`AllowedListenersUnsupported` line joins it when `from` is not `None`. Where
+the cluster serves ListenerSet, a Gateway's status also reports
+`attachedListenerSets: 0` from its next status write on (absent means the
+same).
+
+ListenerSet status is written by the default controller instance only, for
+every Gateway of this controller, including those it leaves to other
+instances (`--exclude-gateway`, or the per-Gateway instances of
+`gatewayProvisioning.enabled`). A deployment made only of `--gateway-scope`
+instances writes none. The refusal's message ends with
+`; refused by <controllerName>`. It goes back to the CRD's own
+`Unknown`/`Pending` pair as soon as this controller no longer answers the
+ListenerSet: its Gateway deleted or moved to another class, or its
+`parentRef` moved to a missing Gateway, another class's or something that is
+no Gateway. A refusal written under another controller name, by another
+sozu-gateway deployment for instance, is left alone.
+
+**Check your RBAC first if you do not use the chart's.** The controller now
+lists and watches `listenersets` and patches `listenersets/status`. Like
+`tcproutes`, the kind is optional, but only a 404 reads as "not installed":
+on a cluster whose Gateway API CRDs serve ListenerSet (v1.5 and later, the
+v1.7.0 standard channel included), a ClusterRole without `get`/`list`/`watch` on
+`listenersets` answers the startup probe with 403, and the controller exits
+on it rather than run without the kind. The chart grants both;
+`listenersets/status` comes with `rbac.allowGatewayStatusWrites`, like the
+other status grants. For the same reason, upgrade the chart together with the
+controller image: a new image under the previous chart's ClusterRole (for
+instance `helm upgrade --reuse-values --set image.controller.tag=…` on the old
+chart version) exits on that 403 and the rollout stalls. Installing the CRD
+under a running controller restarts it once, so that it watches the kind, as
+for `tcproutes`.
+
+On every object, a Warning Event note is now clipped to the 1 KiB the
+apiserver accepts, the cut marked `…`. A longer note used to be refused and,
+remembered as published, was never sent again.
+
+---
+
 ## HTTPRoute `backendRef` filters are applied
 
 Filters on a rule's only `backendRef` (`rules[].backendRefs[].filters`) used
@@ -2332,7 +2396,8 @@ Every Gateway whose GatewayClass names this controller then gets a dedicated
 controller + Sōzu Deployment, Service and ConfigMap in the release namespace.
 Enabled disruption budgets and metrics resources are provisioned with it. Adding
 a Gateway requires no Helm change. The original Deployment and Service continue
-serving Ingress; they remain the only writers of Ingress and GatewayClass status.
+serving Ingress; they remain the only writers of Ingress, GatewayClass and
+ListenerSet status.
 There is no list of Gateway names. The earlier, unreleased `gatewayInstances`
 setting is rejected so it cannot silently stop isolating configured Gateways.
 The Gateway API CRDs must already be installed. Remove any manually scoped

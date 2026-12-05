@@ -31,12 +31,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use k8s_openapi::api::core::v1::ObjectReference;
 use kube::runtime::events::{Event, EventType, Recorder, Reporter};
 use kube::Client;
-use sozu_gw_builder::{BuildOutput, Problem};
+use sozu_gw_builder::{BuildOutput, ListenerSetResult, Problem};
 use tracing::debug;
 
 const GW_API_VERSION: &str = "gateway.networking.k8s.io/v1";
 
-/// A namespaced object that owns problems (Ingress, Gateway or a route).
+/// A namespaced object that owns problems (Ingress, Gateway, a route or a
+/// ListenerSet).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Owner {
     api_version: &'static str,
@@ -67,6 +68,12 @@ impl Owner {
 /// One problem, rendered for publication: (Event reason, human message).
 type Rendered = (String, String);
 
+/// The most an Event note may hold, in bytes. The apiserver refuses a longer
+/// one, and a refused publication is remembered as seen like any other, so it
+/// is never retried: a problem quoting a tenant-chosen string whole would be
+/// lost for good. Notes are clipped on a character boundary instead.
+const EVENT_NOTE_MAX: usize = 1024;
+
 /// Publisher with the memory of the previous pass (the spam control).
 pub struct ProblemEvents {
     recorder: Recorder,
@@ -86,9 +93,12 @@ impl ProblemEvents {
     }
 
     /// Publish a Warning Event for every problem that is new since the
-    /// previous pass, then remember the current pass as the baseline.
-    pub async fn publish_new(&mut self, out: &BuildOutput) {
-        let desired = collect_problems(out);
+    /// previous pass, then remember the current pass as the baseline. The
+    /// ListenerSet refusals are answered apart from the build
+    /// (`status::answer_listener_sets_then_scope`).
+    pub async fn publish_new(&mut self, out: &BuildOutput, listener_sets: &[ListenerSetResult]) {
+        let mut desired = collect_problems(out);
+        add_listener_set_problems(&mut desired, listener_sets);
         for (owner, problems) in &desired {
             let previously = self.seen.get(owner);
             for (reason, note) in problems {
@@ -117,19 +127,25 @@ impl ProblemEvents {
     }
 }
 
+/// The problems to publish, by owner.
+type ProblemMap = BTreeMap<Owner, BTreeSet<Rendered>>;
+
+fn add_problems(map: &mut ProblemMap, owner: Owner, problems: &[Problem]) {
+    if problems.is_empty() {
+        return;
+    }
+    let rendered = problems.iter().map(|p| {
+        let note = sozu_gw_builder::clip(&p.to_string(), EVENT_NOTE_MAX).into_owned();
+        (p.reason().to_string(), note)
+    });
+    map.entry(owner).or_default().extend(rendered);
+}
+
 /// The desired (owner → problems) map for one build output. Pure, so the
 /// diff-not-flood behaviour is testable without an apiserver.
-fn collect_problems(out: &BuildOutput) -> BTreeMap<Owner, BTreeSet<Rendered>> {
-    let mut map: BTreeMap<Owner, BTreeSet<Rendered>> = BTreeMap::new();
-    let mut add = |owner: Owner, problems: &[Problem]| {
-        if problems.is_empty() {
-            return;
-        }
-        let rendered = problems
-            .iter()
-            .map(|p| (p.reason().to_string(), p.to_string()));
-        map.entry(owner).or_default().extend(rendered);
-    };
+fn collect_problems(out: &BuildOutput) -> ProblemMap {
+    let mut map = ProblemMap::new();
+    let mut add = |owner: Owner, problems: &[Problem]| add_problems(&mut map, owner, problems);
 
     for r in &out.results {
         add(
@@ -170,6 +186,23 @@ fn collect_problems(out: &BuildOutput) -> BTreeMap<Owner, BTreeSet<Rendered>> {
         }
     }
     map
+}
+
+/// Each refused ListenerSet's problem, on the ListenerSet.
+fn add_listener_set_problems(map: &mut ProblemMap, listener_sets: &[ListenerSetResult]) {
+    for ls in listener_sets {
+        add_problems(
+            map,
+            Owner {
+                api_version: GW_API_VERSION,
+                kind: "ListenerSet",
+                namespace: ls.namespace.clone(),
+                name: ls.name.clone(),
+                uid: ls.uid.clone(),
+            },
+            &ls.problems,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -349,6 +382,67 @@ mod tests {
             .find(|(r, _)| r == "UnsupportedAppProtocol")
             .unwrap_or_else(|| panic!("{problems:?}"));
         assert!(note.contains("cleartext HTTP/1.1"), "{note}");
+    }
+
+    /// A refused ListenerSet is told on itself, by uid, so `kubectl describe`
+    /// on it shows why; the Gateway it names is told only when it asked for
+    /// ListenerSets.
+    #[test]
+    fn a_refused_listener_set_gets_a_warning_event() {
+        fn object<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> Arc<T> {
+            Arc::new(serde_json::from_value(v).unwrap())
+        }
+        let inputs = sozu_gw_builder::Inputs {
+            gateway_classes: vec![object(serde_json::json!({
+                "metadata": { "name": "sozu" },
+                "spec": { "controllerName": "sozu.io/gateway-controller" }
+            }))],
+            gateways: vec![object(serde_json::json!({
+                "metadata": { "name": "gw", "namespace": "infra" },
+                "spec": { "gatewayClassName": "sozu",
+                    "listeners": [{ "name": "http", "protocol": "HTTP", "port": 80 }] }
+            }))],
+            listener_sets: vec![object(serde_json::json!({
+                "metadata": { "name": "ls", "namespace": "infra", "uid": "ls-uid" },
+                "spec": { "parentRef": { "name": "gw" },
+                    "listeners": [{ "name": "a", "protocol": "HTTP", "port": 80 }] }
+            }))],
+            ..Default::default()
+        };
+        let cfg = sozu_gw_builder::BuildConfig::default();
+        let out = sozu_gw_builder::build(&cfg, &inputs);
+        let mut map = collect_problems(&out);
+        add_listener_set_problems(
+            &mut map,
+            &sozu_gw_builder::build_listener_sets(&cfg, &inputs),
+        );
+        assert_eq!(map.len(), 1, "the Gateway asked for nothing: {map:?}");
+        let (owner, problems) = map.first_key_value().unwrap();
+        assert_eq!(
+            (owner.kind, owner.name.as_str(), owner.uid.as_deref()),
+            ("ListenerSet", "ls", Some("ls-uid"))
+        );
+        let (reason, note) = problems.first().unwrap();
+        assert_eq!(reason, "ListenerSetNotAllowed");
+        assert!(note.contains("Gateway infra/gw"), "{note}");
+    }
+
+    /// A note past the apiserver's 1024 bytes would be refused and, being
+    /// remembered as seen, never published: it is clipped on a character
+    /// boundary instead, the cut marked.
+    #[test]
+    fn an_oversized_note_is_clipped_to_what_the_apiserver_takes() {
+        let mut out = out_with_ingress_problem("demo/web");
+        out.results[0].problems = vec![Problem::ServiceNotFound {
+            service: format!("demo/{}", "é".repeat(5_000)),
+        }];
+        let map = collect_problems(&out);
+        let (_, problems) = map.first_key_value().unwrap();
+        let (reason, note) = problems.first().unwrap();
+        assert_eq!(reason, "ServiceNotFound");
+        assert!(note.len() <= 1024, "{} bytes", note.len());
+        assert!(note.ends_with('…'), "{note}");
+        assert!(note.contains("demo/é"), "{note}");
     }
 
     #[test]

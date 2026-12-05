@@ -18,7 +18,7 @@ GWVER=v1.7.0
 out=$PWD
 crds=$(mktemp -d)
 base="https://raw.githubusercontent.com/kubernetes-sigs/gateway-api/$GWVER/config/crd/standard"
-for f in gatewayclasses gateways httproutes referencegrants tcproutes udproutes; do
+for f in gatewayclasses gateways httproutes referencegrants tcproutes udproutes listenersets; do
   curl -sSfL "$base/gateway.networking.k8s.io_${f}.yaml" -o "$crds/${f}.yaml"
 done
 
@@ -30,6 +30,7 @@ cargo install kopium --version 0.24.0 --locked
   kopium -f httproutes.yaml      > "$out/src/httproute.rs"
   kopium -f tcproutes.yaml       > "$out/src/tcproute.rs"
   kopium -f udproutes.yaml       > "$out/src/udproute.rs"
+  kopium -f listenersets.yaml    > "$out/src/listenerset.rs"
   # NOT bare: see "Pin the served version" below.
   kopium --api-version=v1beta1 -f referencegrants.yaml > "$out/src/referencegrant.rs"
 )
