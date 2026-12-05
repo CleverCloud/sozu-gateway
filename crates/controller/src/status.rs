@@ -1,7 +1,9 @@
 //! Gateway API status reporting (Phase 2).
 //!
-//! Writes Accepted/Programmed (Gateway, GatewayClass) and Accepted/ResolvedRefs
-//! (routes, per parent) conditions back to the objects.
+//! Writes Accepted/Programmed (Gateway, GatewayClass; on a Gateway whose
+//! `spec.tls.frontend` selects `AllowInsecureFallback`, also
+//! InsecureFrontendValidationMode) and Accepted/ResolvedRefs (routes, per
+//! parent) conditions back to the objects.
 //!
 //! **Loop-safe:** it reads the current status, reuses `lastTransitionTime` for
 //! conditions whose (status, reason, message) are unchanged, and skips the PATCH
@@ -615,41 +617,53 @@ fn build_gateway_conditions(
 ) -> Vec<RawCondition> {
     let cur = raw_list(current.data.get("status"), "conditions");
     let all_problems: Vec<&Problem> = gw.problems.iter().collect();
-    build_conditions(
-        GATEWAY_CONDITIONS,
-        &[
-            Desired {
-                type_: "Accepted",
-                status: gw.accepted,
-                reason: gw.accepted_reason,
-                message: if gw.accepted_reason == "Accepted" {
-                    "Accepted by sozu-gateway".to_string()
-                } else {
-                    problems_message(&all_problems, "One or more listeners are invalid")
-                },
+    let mut desired = vec![
+        Desired {
+            type_: "Accepted",
+            status: gw.accepted,
+            reason: gw.accepted_reason,
+            message: if gw.accepted_reason == "Accepted" {
+                "Accepted by sozu-gateway".to_string()
+            } else {
+                problems_message(&all_problems, "One or more listeners are invalid")
             },
-            Desired {
-                type_: "Programmed",
-                status: gw.programmed && awaiting_address.is_none(),
-                reason: if !gw.programmed {
-                    "Invalid"
-                } else if awaiting_address.is_some() {
-                    "AddressNotAssigned"
-                } else {
-                    "Programmed"
-                },
-                message: if !gw.programmed {
-                    problems_message(&all_problems, "No listeners could be programmed")
-                } else if let Some(waiting) = awaiting_address {
-                    waiting.to_string()
-                } else {
-                    "Listeners programmed into Sōzu".to_string()
-                },
+        },
+        Desired {
+            type_: "Programmed",
+            status: gw.programmed && awaiting_address.is_none(),
+            reason: if !gw.programmed {
+                "Invalid"
+            } else if awaiting_address.is_some() {
+                "AddressNotAssigned"
+            } else {
+                "Programmed"
             },
-        ],
-        cur,
-        gw.generation,
-    )
+            message: if !gw.programmed {
+                problems_message(&all_problems, "No listeners could be programmed")
+            } else if let Some(waiting) = awaiting_address {
+                waiting.to_string()
+            } else {
+                "Listeners programmed into Sōzu".to_string()
+            },
+        },
+    ];
+    // Present only while `spec.tls.frontend` selects `AllowInsecureFallback`:
+    // the Gateway API removes it as soon as the mode goes back. The type is
+    // one of `GATEWAY_CONDITIONS`, so leaving it out of this one merge is what
+    // removes it, and the conditions of other controllers are carried through
+    // once, whichever of ours are wanted.
+    if gw.insecure_frontend_validation {
+        desired.push(Desired {
+            type_: "InsecureFrontendValidationMode",
+            status: true,
+            reason: "ConfigurationChanged",
+            message: "spec.tls.frontend selects AllowInsecureFallback; this controller \
+                      cannot request client certificates on Sōzu that way, so the HTTPS \
+                      listeners it covers are not served (see their Accepted condition)"
+                .to_string(),
+        });
+    }
+    build_conditions(GATEWAY_CONDITIONS, &desired, cur, gw.generation)
 }
 
 async fn write_gateway(
@@ -1900,6 +1914,114 @@ mod tests {
         );
     }
 
+    /// An HTTPS listener refused for the client-certificate validation it asks
+    /// for says why in its Accepted condition, in either mode, and its
+    /// unread CA reference fails ResolvedRefs, saying it was not read. The
+    /// whole of it is merged in once, around a condition another controller
+    /// keeps on the listener, and rebuilding from what was written is a no-op.
+    #[test]
+    fn client_certificate_validation_is_told_on_its_listener() {
+        let listener = |name: &str| sozu_gw_builder::ListenerStatus {
+            name: name.into(),
+            supported_kinds: vec!["HTTPRoute".into()],
+            attached_routes: 0,
+            accepted: false,
+            accepted_reason: "UnsupportedValue",
+            programmed: false,
+            programmed_reason: "Invalid",
+            resolved_refs: false,
+            resolved_refs_reason: "CACertificateRefNotResolved",
+        };
+        let mut gw = gateway_result();
+        gw.listeners = vec![listener("valid-only"), listener("fallback")];
+        gw.problems = vec![];
+        for (name, port, insecure_fallback) in
+            [("valid-only", 443, false), ("fallback", 8443, true)]
+        {
+            gw.problems.extend([
+                Problem::CACertificateRefNotResolved {
+                    listener: name.into(),
+                    reference: "core/ConfigMap demo/client-ca".into(),
+                },
+                Problem::ClientCertificateValidationUnsupported {
+                    listener: name.into(),
+                    port,
+                    insecure_fallback,
+                },
+            ]);
+        }
+        let foreign = foreign_condition("example.net/ClientAuthAudit", 1);
+        let mut current: DynamicObject = serde_json::from_value(current_gateway()).unwrap();
+        current.data["status"]["listeners"] = json!([{
+            "name": "valid-only", "attachedRoutes": 0, "supportedKinds": [],
+            "conditions": [foreign]
+        }]);
+        let listeners = build_listeners_status(&gw, &current);
+        let condition = |index: usize, type_: &str| {
+            let mut found = listeners[index]
+                .conditions
+                .iter()
+                .filter(|c| c["type"] == type_);
+            let condition = typed(found.next().expect("the condition"));
+            assert!(found.next().is_none(), "{type_} written once");
+            condition
+        };
+        for index in [0, 1] {
+            let accepted = condition(index, "Accepted");
+            assert_eq!(
+                (accepted.status.as_str(), accepted.reason.as_str()),
+                ("False", "UnsupportedValue")
+            );
+            assert!(
+                accepted.message.contains("fail closed"),
+                "{}",
+                accepted.message
+            );
+            // Never `True` for a reference this controller did not read.
+            let resolved = condition(index, "ResolvedRefs");
+            assert_eq!(
+                (resolved.status.as_str(), resolved.reason.as_str()),
+                ("False", "CACertificateRefNotResolved")
+            );
+            assert!(
+                resolved.message.contains("does not read ConfigMaps"),
+                "{}",
+                resolved.message
+            );
+            let programmed = condition(index, "Programmed");
+            assert_eq!(
+                (programmed.status.as_str(), programmed.reason.as_str()),
+                ("False", "Invalid")
+            );
+        }
+        assert!(!condition(0, "Accepted")
+            .message
+            .contains("AllowInsecureFallback"));
+        assert!(condition(1, "Accepted")
+            .message
+            .contains("AllowInsecureFallback"));
+        // The other controller's condition stays where it was, once, beside
+        // the three of ours; the listener it was not on gets ours alone.
+        assert_eq!(listeners[0].conditions.len(), 4);
+        assert_eq!(listeners[0].conditions[0], foreign);
+        assert_eq!(
+            listeners[0]
+                .conditions
+                .iter()
+                .filter(|c| **c == foreign)
+                .count(),
+            1
+        );
+        assert_eq!(listeners[1].conditions.len(), 3);
+
+        current.data["status"] = json!({ "listeners": listeners });
+        assert_eq!(
+            serde_json::to_value(build_listeners_status(&gw, &current)).unwrap(),
+            serde_json::to_value(&listeners).unwrap(),
+            "rebuilding from our own status must be a no-op"
+        );
+    }
+
     fn features(names: &[&str]) -> Vec<GatewayClassStatusSupportedFeatures> {
         names
             .iter()
@@ -2643,6 +2765,7 @@ mod tests {
             accepted: true,
             accepted_reason: "Accepted",
             programmed: true,
+            insecure_frontend_validation: false,
             problems: vec![],
             listeners: vec![],
         }
@@ -2853,6 +2976,79 @@ mod tests {
             2,
             "deployments without a publish Service retain the programming status"
         );
+    }
+
+    /// The Gateway API's `InsecureFrontendValidationMode` comes with the
+    /// fallback and goes with it, merged with the other conditions of ours in
+    /// one pass: a condition another controller keeps on the Gateway stays in
+    /// its place, once, through both writes.
+    #[tokio::test]
+    async fn insecure_frontend_validation_mode_comes_and_goes_with_the_fallback() {
+        let conditions = |object: &serde_json::Value| -> Vec<RawCondition> {
+            object["status"]["conditions"].as_array().unwrap().clone()
+        };
+        let condition = |object: &serde_json::Value, type_: &str| {
+            conditions(object).into_iter().find(|c| c["type"] == type_)
+        };
+        let published = || {
+            Publication::Ready(vec![GatewayStatusAddresses {
+                r#type: Some("IPAddress".into()),
+                value: "198.51.100.10".into(),
+            }])
+        };
+        let foreign = foreign_condition("example.net/GatewayCheck", 1);
+        let mut current = current_gateway();
+        current["status"]["conditions"] = json!([foreign]);
+        let mut gateway = gateway_result();
+        gateway.insecure_frontend_validation = true;
+        let (client, state) = mock_client(current, false, false);
+        write_gateway(&client, &gateway, &published())
+            .await
+            .unwrap();
+        let accepted_since = {
+            let state = state.lock().unwrap();
+            let insecure = condition(&state.object, "InsecureFrontendValidationMode").unwrap();
+            assert_eq!(insecure["status"], "True");
+            assert_eq!(insecure["reason"], "ConfigurationChanged");
+            assert_eq!(insecure["observedGeneration"], 1);
+            assert_eq!(state.patches, 1);
+            let types: Vec<_> = conditions(&state.object)
+                .iter()
+                .map(|c| c["type"].clone())
+                .collect();
+            assert_eq!(
+                types,
+                [
+                    "example.net/GatewayCheck",
+                    "Accepted",
+                    "Programmed",
+                    "InsecureFrontendValidationMode"
+                ]
+            );
+            assert_eq!(conditions(&state.object)[0], foreign);
+            condition(&state.object, "Accepted").unwrap()["lastTransitionTime"].clone()
+        };
+        write_gateway(&client, &gateway, &published())
+            .await
+            .unwrap();
+        assert_eq!(state.lock().unwrap().patches, 1, "a fixed point");
+
+        // Back to AllowValidOnly, or no validation: the condition goes, and
+        // the others keep their transition times and their places.
+        gateway.insecure_frontend_validation = false;
+        write_gateway(&client, &gateway, &published())
+            .await
+            .unwrap();
+        let state = state.lock().unwrap();
+        assert_eq!(state.patches, 2);
+        assert!(condition(&state.object, "InsecureFrontendValidationMode").is_none());
+        assert_eq!(
+            condition(&state.object, "Accepted").unwrap()["lastTransitionTime"],
+            accepted_since
+        );
+        let after = conditions(&state.object);
+        assert_eq!(after.len(), 3);
+        assert_eq!(after[0], foreign);
     }
 
     #[tokio::test]

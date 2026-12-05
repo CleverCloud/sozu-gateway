@@ -4,6 +4,95 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## A Gateway HTTPS listener that asks for client certificates is no longer served
+
+A Gateway's `spec.tls.frontend` asks its HTTPS listeners to validate client
+certificates (mTLS), by `default` or for a port (`perPort`). This controller
+has never enforced it: such a Gateway read `Accepted`/`Programmed`, its HTTPS
+listeners served **every client without asking for a certificate**, and only a
+`GatewaySpecUnsupported` Warning Event said `spec.tls` was ignored. An owner
+who required client certificates had none of the protection asked for. On the
+first reconcile after the upgrade:
+
+- **An HTTPS listener that `spec.tls.frontend` asks to validate client
+  certificates is refused, in either mode**: `Accepted: False` /
+  `UnsupportedValue`, `Programmed: False`, and a
+  `ClientCertificateValidationUnsupported` Warning Event on the Gateway. Its
+  routes no longer attach to it and its certificates are no longer loaded, so
+  its HTTPS hostnames stop being served by that Gateway. The Gateway's other
+  listeners — HTTP ones, and HTTPS ones on a port whose `perPort` entry asks
+  for no validation — are served as before, and so are other Gateways and
+  every Ingress on the same Sōzu listener.
+  - Under `AllowValidOnly` — the default mode, and how a mode this release
+    does not know is read — serving the listener would admit the clients its
+    owner shut out.
+  - `AllowInsecureFallback` requests a client certificate and admits a client
+    whatever it presents. Sōzu cannot do that (its optional client
+    authentication refuses a certificate it cannot verify), and serving the
+    listener without requesting one is not what the mode asks either, so it is
+    refused too. The Gateway still reads `InsecureFrontendValidationMode:
+    True` / `ConfigurationChanged`, the condition the Gateway API sets on that
+    configuration, and **a Gateway already in this mode loses those listeners
+    as well**.
+- **The refused listener's hostnames become free on the shared HTTPS
+  listener.** The Gateways and Ingresses of an instance share Sōzu's HTTPS
+  listener on a port, where a hostname's routes and SNI name go to the oldest
+  object still serving them. A refused listener serves neither, so another Ingress or
+  Gateway that declares the same hostname, however recent, now answers it with
+  its own backend and certificate. Another object's wildcard host
+  (`*.example.com`) that covers it, or another Gateway's hostname-less HTTPS
+  listener, answers it too, under whichever certificate Sōzu then serves for
+  the name (Sōzu passes a request whose exact host has no route to a covering
+  wildcard host, then to the hostname-less routes). The refused listener's
+  clients then reach that other backend instead of an error, as they would if
+  the Gateway were deleted. Check for such overlaps before upgrading. Its
+  certificate, no longer loaded, no longer serves other listeners' names
+  either: a name several labels under another HTTPS wildcard listener at
+  that Sōzu listener, which only the refused listener's certificate was
+  registered for, is no longer programmed there, and its route reports
+  `HostnameWithoutCertificate`, again as if the Gateway were deleted (see
+  [the deeper-name rule](#httproute-hostnames-meet-wildcard-listeners-at-any-depth)).
+- **The CA references never read `ResolvedRefs: True`**, even on a listener
+  already refused for its port or its hostname, which keeps that `Accepted`
+  reason otherwise. One invalid on its
+  face — a kind other than a core `ConfigMap`, or a ConfigMap in another
+  namespace that no `ReferenceGrant` opens to the Gateway — sets the
+  listener's `ResolvedRefs: False` / `InvalidCACertificateKind` or
+  `RefNotPermitted` (`CACertificateRefInvalid` Event), and when every entry
+  is, the listener is refused `NoValidCACertificate`, whatever else refuses
+  it. A ConfigMap that may resolve sets `ResolvedRefs: False`
+  / `CACertificateRefNotResolved`, a reason of this controller's: ConfigMaps
+  are not watched, so whether it exists and holds `ca.crt` is unknown, and it
+  is never reported as resolved.
+- `spec.tls.backend` is reported as before (now named `spec.tls.backend`):
+  Sōzu never opens TLS to a backend, so that certificate is never presented,
+  and the Gateway is served as before.
+
+Find the Gateways of this controller with a validation block:
+
+```sh
+classes=$(kubectl get gatewayclasses -o json | jq -c '[.items[]
+  | select(.spec.controllerName == "sozu.io/gateway-controller") | .metadata.name]')
+kubectl get gateways -A -o json | jq -r --argjson classes "$classes" '.items[]
+  | select(.spec.gatewayClassName as $c | $classes | index($c))
+  | select(any(.spec.tls.frontend | (.default, .perPort[]?.tls) | .validation; . != null))
+  | "\(.metadata.namespace)/\(.metadata.name)"'
+```
+
+The list is a superset: a block that covers no HTTPS listener (a `perPort`
+entry for a port only HTTP listeners use, a `default` every HTTPS port
+overrides) is listed although nothing is refused. After the upgrade, the
+listeners' `Accepted` condition is authoritative.
+
+Nothing in what reached your backends changes for a listener that keeps being
+served. To serve a refused one again, authenticate clients elsewhere (in the
+backend, or in front of Sōzu) and remove the validation from
+`spec.tls.frontend`, for its port or by default: the listener is then served
+as before, without client certificates. Downgrading serves the refused
+listeners again, without client authentication.
+
+---
+
 ## Status conditions written by other controllers are kept
 
 The controller wrote each `conditions` list of a GatewayClass, a Gateway and
