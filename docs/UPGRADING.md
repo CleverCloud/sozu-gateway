@@ -4,6 +4,106 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## A `BackendTLSPolicy` closes the Service ports it targets
+
+Sōzu cannot open TLS to a backend
+([sozu#1218](https://github.com/sozu-proxy/sozu/issues/1218)). A
+`BackendTLSPolicy` used to be ignored altogether: the controller did not watch
+the kind, so a route to a Service a policy targets was served as before, in
+cleartext, to a port that expects TLS — measured, the backend answered `400` —
+and the policy never got a status. The Gateway API forbids exactly that: an
+implementation that cannot honour a policy must not fall back to plaintext,
+and the client must receive a 5xx.
+
+The controller now watches `BackendTLSPolicy` wherever its `v1` CRD is served
+(Gateway API v1.4 and later), whether or not the rest of the Gateway API is
+installed: an Ingress to a targeted port is closed too. On the first reconcile
+after the upgrade:
+
+- **Requests to a targeted port are answered `503`, by Sōzu.** A TCP port of
+  the Service a policy targets — the one its `sectionName` names, or every TCP
+  port without one — that an Ingress or HTTPRoute proxies to keeps its routes
+  and is programmed with no backends. Its routes are not dropped, so no other
+  rule (`/` beside `/api`) answers in their place. Every policy closes what it
+  targets, valid or not: none can be honoured. A client connection already
+  open when the policy lands gets the `503` on its next request too (measured
+  on a local Sōzu 2.3.7 with an HTTP/1.1 keep-alive connection: the
+  connection to the removed backend is not reused).
+- **Layer 4 is left alone, mostly.** A port only TCPRoutes reach keeps its
+  backends: a TCPRoute forwards the client's own bytes, TLS included, and the
+  Gateway opens no TLS for it. One Service port is one cluster, though, so a
+  TCPRoute with a single backendRef sharing a closed port with an HTTP route
+  loses its backends too. A weighted TCPRoute or UDPRoute rule forwards
+  through a cluster of its own, which pools the endpoints of its Services'
+  ports ([weighted backendRefs](#tcproute-and-udproute-rules-split-traffic-over-weighted-backendrefs)),
+  so it keeps forwarding, even to a port the policy closes for HTTP routes,
+  and is not told. UDP ports are never closed: a policy covers none, and a
+  UDPRoute resolves its Service's UDP entry, a cluster of its own
+  ([by protocol](#a-layer-4-route-resolves-its-service-port-by-protocol)).
+- **Routes say why.** An HTTPRoute to a closed port, and a single-backendRef
+  TCPRoute sharing one, reads `ResolvedRefs: False` / `UnsupportedProtocol`; it and an Ingress
+  get a `BackendTlsPolicyUnsupported` Warning Event.
+- **The policy gets a status.** `status.ancestors` has an entry per Gateway
+  whose routes reach a closed port (a single-backendRef TCPRoute sharing one
+  included), with
+  `Accepted: False` — `NoValidCACertificate` when no `caCertificateRefs` entry
+  is usable, `Conflicted` for the newer of two policies on one target,
+  `Invalid` otherwise, which here means "cannot be honoured by Sōzu" for a
+  policy that is itself valid (the message says so) — and `ResolvedRefs`,
+  `False` / `InvalidKind` for a reference that is not a core ConfigMap or
+  `InvalidCACertificateRef` for a ConfigMap that is missing or holds no
+  parseable PEM `ca.crt` (under `data` or `binaryData`). A target that
+  attaches to nothing closes nothing and is reported to every Gateway whose
+  routes reach its Service (a weighted layer-4 rule's through any reference
+  with a positive weight): `Invalid` when it covers only UDP ports (the
+  policy applies to TCP only), `TargetNotFound` when its `sectionName` names
+  no port; a target covering both TCP and UDP ports closes the TCP ones and
+  warns of the others. Entries of other controllers and other instances, and
+  conditions of other types in this controller's own entries, are written
+  back exactly as read, in their place
+  ([conditions of other controllers](#status-conditions-written-by-other-controllers-are-kept)).
+  Without the rest of the Gateway API there is no Gateway to name, so a policy
+  gets no status there; the Ingress Events still say why.
+
+List what changes with `kubectl get backendtlspolicies -A`. A Service that must
+keep serving through this gateway needs its policy removed (or retargeted):
+there is no way to keep the policy and the traffic, short of Sōzu learning
+backend TLS.
+
+**RBAC.** The chart grants `backendtlspolicies` `get`/`list`/`watch`,
+`backendtlspolicies/status` `update`/`patch` (under
+`rbac.allowGatewayStatusWrites`), and `configmaps` `get`/`list`/`watch`
+cluster-wide: any ConfigMap may hold a policy's CA, so all are watched, but
+only their `ca.crt` key is kept, and only one a policy names wakes a rebuild. A
+ClusterRole of your own needs the same grants. Without the `BackendTLSPolicy`
+grant the controller stops at startup, on a cluster without the rest of the
+Gateway API too (a 403 on its probe is fatal, by design: reading it as "not
+installed" would serve those ports in cleartext). Without the `configmaps`
+grant it runs and still closes the ports, but logs a watch error on every retry
+and never writes a policy status.
+
+**ConfigMap list cost.** Where the `BackendTLSPolicy` CRD and the rest of the
+Gateway API are served, each controller Pod that serves Gateways (each Gateway
+instance in provisioning mode; not an `--ingress-only` one) lists every
+ConfigMap of the cluster when it starts and whenever its watch has to relist.
+The list runs in pages of 50, and each ConfigMap is trimmed to its `ca.crt` as
+it arrives, so what stays in memory is the CA bundles; the transient cost is a
+page of full objects (up to 1 MiB each) and the apiserver work of the list.
+Neither the first reconcile nor `/readyz` waits for it: routing never reads a
+ConfigMap, and policy status is written once the list is in.
+
+**What is not covered.** A cluster serving `BackendTLSPolicy` only as
+`v1alpha3` (the experimental channel before Gateway API v1.4) still has its
+policies ignored: install current CRDs. A CRD installed under a running
+controller is picked up by the re-probe of the next resync, which restarts it
+(as for TCPRoute); with `controller.resyncSecs: 0`, by a restart only.
+
+The IR and the shadow file are unchanged — a closed port is a cluster without
+backends — so a downgrade needs no Sōzu restart: an older controller adds the
+backends back on its first reconcile, and serves them in cleartext again.
+
+---
+
 ## ListenerSets are answered with a refusal
 
 ListenerSets are still not supported: a Gateway serves only the listeners it
@@ -357,9 +457,9 @@ first reconcile after the upgrade:
   `RefNotPermitted` (`CACertificateRefInvalid` Event), and when every entry
   is, the listener is refused `NoValidCACertificate`, whatever else refuses
   it. A ConfigMap that may resolve sets `ResolvedRefs: False`
-  / `CACertificateRefNotResolved`, a reason of this controller's: ConfigMaps
-  are not watched, so whether it exists and holds `ca.crt` is unknown, and it
-  is never reported as resolved.
+  / `CACertificateRefNotResolved`, a reason of this controller's: it
+  validates no client certificate, so it never looks the ConfigMap up or
+  checks its `ca.crt`, and never reports it as resolved.
 - `spec.tls.backend` is reported as before (now named `spec.tls.backend`):
   Sōzu never opens TLS to a backend, so that certificate is never presented,
   and the Gateway is served as before.

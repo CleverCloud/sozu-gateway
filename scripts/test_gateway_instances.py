@@ -219,7 +219,13 @@ class GatewayProvisioning(RenderedChart):
             "resources": ["gatewayclasses", "gateways"], "verbs": ["get", "list", "watch"]}])
         for role in [r for r in resources if r["kind"] == "ClusterRole"]:
             for rule in role["rules"]:
-                self.assertFalse(set(rule["resources"]) & {"deployments", "configmaps", "poddisruptionbudgets", "servicemonitors"})
+                workload = set(rule["resources"]) & {"deployments", "configmaps", "poddisruptionbudgets", "servicemonitors"}
+                if workload == {"configmaps"} and role["metadata"]["name"] == "sozu":
+                    # A BackendTLSPolicy may name a CA ConfigMap in any
+                    # namespace: the route controller reads them, writes none.
+                    self.assertEqual(rule["verbs"], ["get", "list", "watch"])
+                else:
+                    self.assertFalse(workload)
         manager = select(resources, "Deployment", "sozu-provisioner")
         self.assertEqual(manager["spec"]["strategy"]["type"], "Recreate")
         self.assertEqual(manager["spec"]["replicas"], 1)

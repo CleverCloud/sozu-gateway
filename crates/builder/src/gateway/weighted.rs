@@ -163,6 +163,9 @@ pub(super) fn resolve(
     // once each: those whose pods the cluster serves, now or once they are
     // ready. A drained canary's settings must not decide the stable one's.
     let mut services: Vec<(String, String)> = Vec::new();
+    // The clusters of the Service ports those references resolved to: what
+    // the rule reaches, for `backend_tls` (`Plan::port_clusters()`).
+    let mut port_clusters: BTreeSet<String> = BTreeSet::new();
     // References with a positive weight that do not resolve, and those whose
     // Service has no ready endpoint.
     let mut invalid: Vec<(String, i32)> = Vec::new();
@@ -226,8 +229,8 @@ pub(super) fn resolve(
         };
         // A number exposed only over the other protocol is refused here
         // (`ServicePortProtocolMismatch`), as for a single reference.
-        let addresses = match target.addresses(index, problems) {
-            Ok(addresses) => addresses,
+        let (port_cluster, addresses) = match target.resolve(index, problems) {
+            Ok(resolved) => resolved,
             Err(problem) => {
                 fail(problems, problem, "BackendNotFound");
                 continue;
@@ -247,6 +250,9 @@ pub(super) fn resolve(
         let service = (target.namespace.clone(), target.service.clone());
         if weight > 0 && !services.contains(&service) {
             services.push(service);
+        }
+        if weight > 0 {
+            port_clusters.insert(port_cluster);
         }
         // Widened before summing: sixteen references of at most 1000000 each.
         shares.entry(target).or_insert((0, !addresses.is_empty())).0 +=
@@ -301,6 +307,7 @@ pub(super) fn resolve(
     plans.entry(id.clone()).or_insert(Plan {
         health_check,
         shares: served,
+        port_clusters,
     });
     Some(id)
 }
@@ -312,6 +319,20 @@ pub(super) struct Plan {
     health_check: Option<ir::HealthCheck>,
     /// The Service ports the cluster serves; empty when it serves none.
     shares: Vec<ServedShare>,
+    /// The ids of the Service ports' own clusters for every reference with a
+    /// positive weight that resolved, ready or not: the ports the rule sends
+    /// traffic to, now or once they are ready. The rule's cluster pools their
+    /// endpoints and never shares one of those clusters.
+    port_clusters: BTreeSet<String>,
+}
+
+impl Plan {
+    /// The ids of the Service ports' own clusters for every reference with a
+    /// positive weight that resolved, ready or not: what a
+    /// [`super::L4Carrier`] of the rule reaches.
+    pub(super) fn port_clusters(&self) -> &BTreeSet<String> {
+        &self.port_clusters
+    }
 }
 
 /// A Service port a weighted rule's cluster serves, and the weight of the
@@ -326,7 +347,7 @@ struct ServedShare {
 /// ([`PortRef::L4Number`]), as for a single reference.
 ///
 /// [`resolve`] and [`build_routed`] both resolve a share through
-/// [`Target::addresses`], from this one value: the protocol travels in the
+/// [`Target::resolve`], from this one value: the protocol travels in the
 /// [`Plan`], so the second resolution cannot pick another entry than the
 /// first, a `targetPort` other than the one whose readiness was checked.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -338,17 +359,18 @@ struct Target {
 }
 
 impl Target {
-    /// The Service port's ready endpoints, sorted and free of duplicates, or
-    /// why it does not resolve: a missing Service or port, or a number exposed
-    /// only over another protocol (`ServicePortProtocolMismatch`).
-    fn addresses(
+    /// The id of the Service port's own cluster and the port's ready
+    /// endpoints, sorted and free of duplicates, or why it does not resolve:
+    /// a missing Service or port, or a number exposed only over another
+    /// protocol (`ServicePortProtocolMismatch`).
+    fn resolve(
         &self,
         index: &Index,
         problems: &mut Vec<Problem>,
-    ) -> Result<Vec<SocketAddr>, Problem> {
+    ) -> Result<(String, Vec<SocketAddr>), Problem> {
         let port = PortRef::L4Number(self.port, self.protocol);
         resolve_backends(index, &self.namespace, &self.service, &port, problems)
-            .map(|(_, _, addresses)| addresses)
+            .map(|(cluster_id, _, addresses)| (cluster_id, addresses))
     }
 }
 
@@ -411,8 +433,9 @@ pub(super) fn build_routed(
             .shares
             .iter()
             .map(|share| {
-                let resolved = share.target.addresses(index, &mut reported);
-                (share.weight, resolved.unwrap_or_default())
+                let resolved = share.target.resolve(index, &mut reported);
+                let addresses = resolved.map(|(_, addresses)| addresses);
+                (share.weight, addresses.unwrap_or_default())
             })
             .collect();
         let shares: Vec<Share> = addresses

@@ -90,6 +90,7 @@ expression: out
   "gateway_classes": [],
   "gateways": [],
   "routes": [],
+  "backend_tls_policies": [],
   "referenced_services": [
     "demo/web"
   ]

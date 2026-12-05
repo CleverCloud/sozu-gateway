@@ -8,7 +8,9 @@
 //! refusal of every ListenerSet naming one of our Gateways (Accepted and
 //! Programmed, and its listeners when the refusal is about them), written by
 //! the default instance alone, for every Gateway of our class
-//! ([`answer_listener_sets_then_scope`]).
+//! ([`answer_listener_sets_then_scope`]). And Accepted/ResolvedRefs on each
+//! BackendTLSPolicy, per ancestor Gateway (`status.ancestors`, see
+//! [`policy_ancestors`]).
 //!
 //! **Loop-safe:** it reads the current status, reuses `lastTransitionTime` for
 //! conditions whose (status, reason, message) are unchanged, and skips the PATCH
@@ -20,9 +22,11 @@
 //! exactly as it was read, in its place: a condition of a type the Gateway API
 //! does not define at that level — on a GatewayClass, a Gateway, a listener,
 //! our own route parent entry, a ListenerSet or one of the listener entries it
-//! still writes (a `NotAllowed` refusal or a release drops them whole) — and a
-//! route parent entry of another controller
-//! or instance (see [`RawCondition`] and [`build_conditions`]). The types the
+//! still writes (a `NotAllowed` refusal or a release drops them whole), our own
+//! BackendTLSPolicy ancestor entry — and a policy ancestor entry of another
+//! controller or instance; another controller's route parent entry is kept as
+//! read too, but ahead of ours, which are written last (see [`RawCondition`]
+//! and [`build_conditions`]). The types the
 //! API defines are ours, and one we no longer want is removed. Every write
 //! carries the `resourceVersion` it was merged against, so it cannot land on a
 //! newer version and drop what that version added; a conflict is merged again
@@ -50,13 +54,16 @@ use serde_json::{json, Value};
 use tracing::{debug, warn};
 
 use sozu_gw_builder::{
-    build_listener_sets, clip, AddressType, BuildConfig, DroppedRule, ExposedPort, ExposedProtocol,
-    GatewayClassResult, GatewayResult, IngressResult, Inputs, ListenerSetRefusal,
-    ListenerSetResult, Problem, RequestedAddress, RouteKind, RouteResult,
+    build_listener_sets, clip, AddressType, BackendTlsPolicyResult, BuildConfig, DroppedRule,
+    ExposedPort, ExposedProtocol, GatewayClassResult, GatewayResult, IngressResult, Inputs,
+    ListenerSetRefusal, ListenerSetResult, PolicyAncestorResult, Problem, RequestedAddress,
+    RouteKind, RouteResult,
 };
 use sozu_gw_gateway_api::gateway::{GatewayStatusAddresses, GatewayStatusListenersSupportedKinds};
 use sozu_gw_gateway_api::gatewayclass::GatewayClassStatusSupportedFeatures;
-use sozu_gw_gateway_api::{Gateway, GatewayClass, HttpRoute, ListenerSet, TcpRoute, UdpRoute};
+use sozu_gw_gateway_api::{
+    BackendTlsPolicy, Gateway, GatewayClass, HttpRoute, ListenerSet, TcpRoute, UdpRoute,
+};
 
 const GW_GROUP: &str = "gateway.networking.k8s.io";
 
@@ -260,9 +267,10 @@ fn now() -> Time {
 }
 
 /// The condition types the Gateway API defines on a GatewayClass, a Gateway, a
-/// Gateway listener, a route's parent entry, a ListenerSet and an entry of a
-/// ListenerSet's `status.listeners` (the `…ConditionType` constants of
-/// `apis/v1`, deprecated and reserved ones included). Those are the
+/// Gateway listener, a route's parent entry, a ListenerSet, an entry of a
+/// ListenerSet's `status.listeners` and a BackendTLSPolicy's ancestor entry
+/// (the `…ConditionType` constants of `apis/v1`, deprecated and reserved ones
+/// included). Those are the
 /// implementation's to write, so on an object this controller reconciles they
 /// are this controller's, whether or not it writes them today: one that a pass
 /// does not want is removed, so a condition written only some of the time
@@ -301,6 +309,9 @@ const LISTENER_SET_LISTENER_CONDITIONS: &[&str] = &[
     "Ready",
     "ResolvedRefs",
 ];
+/// `PolicyConditionType` (`Accepted`), and the one type GEP-1897 adds for a
+/// BackendTLSPolicy (`BackendTLSPolicyConditionResolvedRefs`).
+const POLICY_ANCESTOR_CONDITIONS: &[&str] = &["Accepted", "ResolvedRefs"];
 
 /// The CRDs cap every one of those `conditions` lists at eight entries.
 const MAX_CONDITIONS: usize = 8;
@@ -388,6 +399,22 @@ fn build_conditions(
     generation: Option<i64>,
 ) -> Vec<RawCondition> {
     let current = current.unwrap_or_default();
+    merge_conditions(
+        level,
+        &desired_conditions(desired, current, generation),
+        current,
+    )
+}
+
+/// Each of `desired` as [`build_conditions`] writes it, under its type: its
+/// message clipped, its `lastTransitionTime` reused from `current` when
+/// nothing observable changed. Split out for the one writer that keeps some of
+/// its own conditions as read before merging ([`policy_conditions`]).
+fn desired_conditions(
+    desired: &[Desired],
+    current: &[RawCondition],
+    generation: Option<i64>,
+) -> Vec<(&'static str, RawCondition)> {
     let ours = |d: &Desired| {
         let status = if d.status { "True" } else { "False" };
         let message = clip(&d.message, MAX_MESSAGE_BYTES).into_owned();
@@ -410,8 +437,7 @@ fn build_conditions(
         }
         (d.type_, condition)
     };
-    let ours: Vec<(&str, RawCondition)> = desired.iter().map(ours).collect();
-    merge_conditions(level, &ours, current)
+    desired.iter().map(ours).collect()
 }
 
 /// `current` with `ours`, each under its type, put in as
@@ -2066,6 +2092,322 @@ async fn release_listener_set(
     }
 }
 
+// ---- BackendTLSPolicy status (.status.ancestors) ---------------------------
+
+/// The most `status.ancestors` entries a policy carries, every controller's
+/// together (the CRD's `maxItems`). A full list takes no more: the policy is
+/// closed all the same, only not reported towards the Gateways left out.
+const MAX_POLICY_ANCESTORS: usize = 16;
+
+/// The controller and the ancestor an entry of `status.ancestors` names, as
+/// read. `None` for an entry that names neither readably: no controller can
+/// own it under the map key the API gives the list, so it is kept as read.
+fn ancestor_identity(entry: &Value) -> Option<(&str, RouteParentRef)> {
+    let controller = entry.get("controllerName")?.as_str()?;
+    let ancestor_ref = serde_json::from_value(entry.get("ancestorRef")?.clone()).ok()?;
+    Some((controller, ancestor_ref))
+}
+
+/// Whether an entry is this instance's to rewrite: ours by controller name,
+/// and about a Gateway this instance serves (another instance of the same
+/// controller writes its own Gateways' entries).
+fn owned_ancestor(
+    controller_name: &str,
+    scope: &GatewayScope,
+    namespace: &str,
+    (controller, ancestor_ref): (&str, &RouteParentRef),
+) -> bool {
+    controller == controller_name
+        && scope.owns_parent(
+            namespace,
+            ancestor_ref.group.as_deref(),
+            ancestor_ref.kind.as_deref(),
+            ancestor_ref.namespace.as_deref(),
+            &ancestor_ref.name,
+        )
+}
+
+/// Whether a cached policy holds an entry this instance owns: one that needs
+/// pruning once nothing supports it. Most cached policies hold none, so this
+/// runs far more often than a write; it reads the typed cache, as
+/// [`RouteParents::has_owned_parent`] does.
+fn has_owned_ancestor(
+    policy: &BackendTlsPolicy,
+    controller_name: &str,
+    scope: &GatewayScope,
+    namespace: &str,
+) -> bool {
+    policy
+        .status
+        .iter()
+        .flat_map(|s| s.ancestors.iter())
+        .any(|a| {
+            a.controller_name == controller_name
+                && scope.owns_parent(
+                    namespace,
+                    a.ancestor_ref.group.as_deref(),
+                    a.ancestor_ref.kind.as_deref(),
+                    a.ancestor_ref.namespace.as_deref(),
+                    &a.ancestor_ref.name,
+                )
+        })
+}
+
+/// The conditions of an ancestor entry of ours: [`build_conditions`], but for
+/// a condition of ours the entry already holds observed at a later generation
+/// than this pass reconciled, which stays as read. The policy status contract
+/// forbids updating that one ("wait for a future reconciliation and status
+/// update"): whoever wrote it saw a spec this result did not.
+fn policy_conditions(
+    desired: &[Desired],
+    current: Option<&[RawCondition]>,
+    generation: Option<i64>,
+) -> Vec<RawCondition> {
+    let current = current.unwrap_or_default();
+    let mut ours = desired_conditions(desired, current, generation);
+    if let Some(generation) = generation {
+        for (type_, condition) in &mut ours {
+            let newer = current.iter().find(|c| {
+                condition_type(c) == Some(*type_)
+                    && c.get("observedGeneration")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|seen| seen > generation)
+            });
+            if let Some(newer) = newer {
+                *condition = newer.clone();
+            }
+        }
+    }
+    merge_conditions(POLICY_ANCESTOR_CONDITIONS, &ours, current)
+}
+
+/// The ancestorRef this controller writes for a Gateway, every default
+/// spelled out.
+fn gateway_ancestor_ref(a: &PolicyAncestorResult) -> RouteParentRef {
+    RouteParentRef {
+        group: Some(GW_GROUP.to_string()),
+        kind: Some("Gateway".to_string()),
+        name: a.gateway_name.clone(),
+        namespace: Some(a.gateway_namespace.clone()),
+        port: None,
+        section_name: None,
+    }
+}
+
+/// The `status.ancestors[]` we want on a policy, **in place**: every entry
+/// another controller or instance owns kept exactly as read where it stands,
+/// each of ours still wanted rewritten where it stands, ours no longer wanted
+/// dropped, and only the Gateways not listed yet appended, in ancestor order,
+/// while the list has room. No writer ever moves an entry, so two instances
+/// of this controller (one scoped Gateway each), or another controller with
+/// its own order, never undo each other's order: with "ours last", two
+/// instances swapped their entries on every pass. The list is atomic and
+/// keyed by ancestor and controller, so the order means nothing.
+///
+/// Entries are handled as read (raw JSON), and an entry of ours keeps every
+/// condition of a type it does not own, in place, as [`build_conditions`]
+/// does for every other level; see [`RawCondition`]. Pure, and a fixed point
+/// when fed its own output.
+fn policy_ancestors(
+    controller_name: &str,
+    policy: &BackendTlsPolicyResult,
+    current: &[Value],
+    generation: Option<i64>,
+    scope: &GatewayScope,
+) -> Vec<Value> {
+    let entry = |a: &PolicyAncestorResult, existing: Option<&Value>| {
+        let desired = [
+            // Never `True`: nothing programmed can honour a policy.
+            Desired {
+                type_: "Accepted",
+                status: false,
+                reason: a.accepted_reason,
+                message: a.accepted_message.clone(),
+            },
+            Desired {
+                type_: "ResolvedRefs",
+                status: a.resolved_refs,
+                reason: a.resolved_refs_reason,
+                message: a.resolved_refs_message.clone(),
+            },
+        ];
+        let conditions = policy_conditions(&desired, raw_list(existing, "conditions"), generation);
+        json!({
+            "ancestorRef": gateway_ancestor_ref(a),
+            "conditions": conditions,
+            "controllerName": controller_name,
+        })
+    };
+    let mut wanted: Vec<Option<&PolicyAncestorResult>> = policy
+        .ancestors
+        .iter()
+        .filter(|a| scope.owns_gateway(&a.gateway_namespace, &a.gateway_name))
+        .map(Some)
+        .collect();
+    let mut ancestors: Vec<Value> = Vec::with_capacity(current.len());
+    for c in current {
+        let identity = ancestor_identity(c);
+        let Some((_, ancestor_ref)) = identity.as_ref().filter(|(controller, ancestor_ref)| {
+            owned_ancestor(
+                controller_name,
+                scope,
+                &policy.namespace,
+                (controller, ancestor_ref),
+            )
+        }) else {
+            ancestors.push(c.clone());
+            continue;
+        };
+        // The first entry naming a wanted Gateway is rewritten; a stale one,
+        // or a second spelling of one Gateway, is dropped. The API's defaults
+        // fill what a reference leaves out, the namespace being the policy's
+        // own, so an entry of ours written without them keeps its conditions.
+        let slot = wanted.iter_mut().find(|w| {
+            w.is_some_and(|a| ancestor_ref.same_parent(&gateway_ancestor_ref(a), &policy.namespace))
+        });
+        if let Some(a) = slot.and_then(Option::take) {
+            ancestors.push(entry(a, Some(c)));
+        }
+    }
+    for a in wanted.into_iter().flatten() {
+        if ancestors.len() >= MAX_POLICY_ANCESTORS {
+            break;
+        }
+        ancestors.push(entry(a, None));
+    }
+    ancestors
+}
+
+/// A policy result computed from a specific cached generation (see
+/// [`RouteStatusUpdate`]).
+pub struct PolicyStatusUpdate {
+    policy: BackendTlsPolicyResult,
+    generation: Option<i64>,
+}
+
+/// The policies whose status may need a write: those with an ancestor now,
+/// and those still carrying an entry of ours to prune. The rest cost no GET.
+pub fn policy_updates(
+    results: &[BackendTlsPolicyResult],
+    inputs: &Inputs,
+    controller_name: &str,
+    scope: &GatewayScope,
+) -> Vec<PolicyStatusUpdate> {
+    let index: HashMap<(&str, &str), &BackendTlsPolicyResult> = results
+        .iter()
+        .map(|r| ((r.namespace.as_str(), r.name.as_str()), r))
+        .collect();
+    let mut updates = Vec::new();
+    for object in &inputs.backend_tls_policies {
+        let meta = object.meta();
+        let namespace = meta.namespace.as_deref().unwrap_or("default");
+        let name = meta.name.as_deref().unwrap_or_default();
+        let result = index.get(&(namespace, name)).copied();
+        let reached = result.is_some_and(|r| !r.ancestors.is_empty());
+        if !reached && !has_owned_ancestor(object, controller_name, scope, namespace) {
+            continue;
+        }
+        updates.push(PolicyStatusUpdate {
+            policy: result.cloned().unwrap_or_else(|| BackendTlsPolicyResult {
+                namespace: namespace.to_string(),
+                name: name.to_string(),
+                uid: meta.uid.clone(),
+                ancestors: vec![],
+            }),
+            generation: meta.generation,
+        });
+    }
+    updates
+}
+
+/// Write `status.ancestors` on every policy in `updates`. Best-effort and
+/// loop-safe, as [`write_status`].
+pub async fn write_policy_status(
+    client: &Client,
+    controller_name: &str,
+    updates: &[PolicyStatusUpdate],
+    scope: &GatewayScope,
+) {
+    for update in updates {
+        if let Err(e) = write_policy(client, controller_name, update, scope).await {
+            warn!(namespace = %update.policy.namespace, name = %update.policy.name, error = %e, "failed to write BackendTLSPolicy status");
+        }
+    }
+}
+
+async fn write_policy(
+    client: &Client,
+    controller_name: &str,
+    update: &PolicyStatusUpdate,
+    scope: &GatewayScope,
+) -> Result<(), kube::Error> {
+    let policy = &update.policy;
+    let api = raw_api::<BackendTlsPolicy>(client, Some(&policy.namespace));
+    let mut conflicts = 0;
+    loop {
+        let current = api.get(&policy.name).await?;
+        if current.metadata.generation != update.generation || current.metadata.uid != policy.uid {
+            // As for a route: the watch rebuilds the changed policy, and this
+            // result must not claim to have observed its new spec.
+            return Ok(());
+        }
+        let current_ancestors = raw_list(current.data.get("status"), "ancestors");
+        let ancestors = policy_ancestors(
+            controller_name,
+            policy,
+            current_ancestors.unwrap_or_default(),
+            update.generation,
+            scope,
+        );
+        if list_unchanged(current_ancestors, &ancestors) {
+            return Ok(());
+        }
+        for entry in &ancestors {
+            let Some(identity) = ancestor_identity(entry) else {
+                continue;
+            };
+            if !owned_ancestor(
+                controller_name,
+                scope,
+                &policy.namespace,
+                (identity.0, &identity.1),
+            ) {
+                continue;
+            }
+            crowded_out(
+                POLICY_ANCESTOR_CONDITIONS,
+                raw_list(Some(entry), "conditions").unwrap_or_default(),
+                &format!("the conditions of ancestor {}", identity.1.name),
+            )?;
+        }
+        let version = current.metadata.resource_version.as_ref().ok_or_else(|| {
+            kube::Error::Service(Box::new(std::io::Error::other(
+                "BackendTLSPolicy has no resourceVersion",
+            )))
+        })?;
+        // `ancestors` is required by the CRD: an empty list is written as such.
+        let patch = json!({
+            "metadata": { "resourceVersion": version },
+            "status": { "ancestors": ancestors }
+        });
+        match api
+            .patch_status(&policy.name, &PatchParams::default(), &Patch::Merge(&patch))
+            .await
+        {
+            Err(kube::Error::Api(error)) if error.code == 409 && conflicts < 2 => {
+                // Another instance wrote between GET and PATCH: merge again
+                // from a fresh read, at most three attempts in all.
+                conflicts += 1;
+            }
+            Err(error) => return Err(error),
+            Ok(_) => {
+                debug!(namespace = %policy.namespace, name = %policy.name, "BackendTLSPolicy status updated");
+                return Ok(());
+            }
+        }
+    }
+}
+
 // ---- Ingress status (.status.loadBalancer.ingress) -------------------------
 
 /// Map the publish Service's load-balancer address(es) into the shape an Ingress
@@ -3339,7 +3681,7 @@ mod tests {
                 ("False", "CACertificateRefNotResolved")
             );
             assert!(
-                resolved.message.contains("does not read ConfigMaps"),
+                resolved.message.contains("does not look the ConfigMap up"),
                 "{}",
                 resolved.message
             );
@@ -3985,7 +4327,8 @@ mod tests {
                     let versioned = gateway
                         || state.object["kind"] == "HTTPRoute"
                         || state.object["kind"] == "GatewayClass"
-                        || state.object["kind"] == "ListenerSet";
+                        || state.object["kind"] == "ListenerSet"
+                        || state.object["kind"] == "BackendTLSPolicy";
                     if versioned {
                         assert!(patch["metadata"]["resourceVersion"].is_string());
                     }
@@ -6629,5 +6972,671 @@ mod tests {
             released,
             "fixed point"
         );
+    }
+
+    // ---- BackendTLSPolicy ancestors ----------------------------------------
+
+    const POLICY_CONTROLLER: &str = "sozu.io/gateway-controller";
+
+    fn policy_result(gateways: &[&str]) -> BackendTlsPolicyResult {
+        BackendTlsPolicyResult {
+            namespace: "demo".to_string(),
+            name: "btls".to_string(),
+            uid: Some("66666666-6666-6666-6666-666666666666".to_string()),
+            ancestors: gateways
+                .iter()
+                .map(|gateway| PolicyAncestorResult {
+                    gateway_namespace: "demo".to_string(),
+                    gateway_name: gateway.to_string(),
+                    accepted_reason: "NoValidCACertificate",
+                    accepted_message: "no caCertificateRefs entry is usable".to_string(),
+                    resolved_refs: false,
+                    resolved_refs_reason: "InvalidKind",
+                    resolved_refs_message: "only a core ConfigMap is supported".to_string(),
+                })
+                .collect(),
+        }
+    }
+
+    /// An entry of `status.ancestors` as the apiserver holds it, naming
+    /// Gateway `demo/<gateway>` with every default spelled out.
+    fn ancestor(controller: &str, gateway: &str, conditions: Vec<RawCondition>) -> Value {
+        json!({
+            "ancestorRef": { "group": GW_GROUP, "kind": "Gateway", "name": gateway,
+                "namespace": "demo" },
+            "conditions": conditions,
+            "controllerName": controller,
+        })
+    }
+
+    fn ancestor_name(entry: &Value) -> &str {
+        entry["ancestorRef"]["name"].as_str().unwrap()
+    }
+
+    fn entry_conditions(entry: &Value) -> &[RawCondition] {
+        raw_list(Some(entry), "conditions").unwrap()
+    }
+
+    fn entry_types(entry: &Value) -> Vec<&str> {
+        entry_conditions(entry)
+            .iter()
+            .filter_map(condition_type)
+            .collect()
+    }
+
+    fn policy_ancestors_of(
+        gateways: &[&str],
+        current: &[Value],
+        generation: Option<i64>,
+        scope: &GatewayScope,
+    ) -> Vec<Value> {
+        policy_ancestors(
+            POLICY_CONTROLLER,
+            &policy_result(gateways),
+            current,
+            generation,
+            scope,
+        )
+    }
+
+    #[test]
+    fn policy_ancestors_keep_what_is_not_ours_and_are_a_fixed_point() {
+        // Another controller's entry, written with a timestamp
+        // `metav1.Condition` would re-spell and a field this build does not
+        // know: it must go back exactly as read.
+        let mut theirs = ancestor(
+            "example.net/other",
+            "gw",
+            vec![foreign_condition("Accepted", 1)],
+        );
+        theirs["ancestorRef"]["example.net/note"] = json!("kept");
+        // A condition type someone else set on our own entry, ahead of ours.
+        let audited = foreign_condition("example.net/Audited", 1);
+        let ours_before = ancestor(
+            POLICY_CONTROLLER,
+            "gw",
+            vec![audited.clone(), foreign_condition("Accepted", 1)],
+        );
+        let stale = ancestor(
+            POLICY_CONTROLLER,
+            "gone",
+            vec![foreign_condition("Accepted", 1)],
+        );
+        // An entry naming no controller: nobody's we know, kept as read.
+        let unreadable = json!({ "ancestorRef": { "name": "gw" }, "conditions": [] });
+        let current = vec![theirs.clone(), ours_before, stale, unreadable.clone()];
+        let scope = GatewayScope::default();
+        let written = policy_ancestors_of(&["gw"], &current, Some(2), &scope);
+
+        assert_eq!(written.len(), 3, "the stale entry of ours is pruned");
+        assert_eq!(
+            written[0], theirs,
+            "another controller's entry is untouched"
+        );
+        assert_eq!(written[2], unreadable);
+        let ours = &written[1];
+        assert_eq!(ours["controllerName"], POLICY_CONTROLLER);
+        assert_eq!(
+            entry_types(ours),
+            vec!["example.net/Audited", "Accepted", "ResolvedRefs"]
+        );
+        assert_eq!(entry_conditions(ours)[0], audited, "kept byte for byte");
+        let accepted = typed(&entry_conditions(ours)[1]);
+        assert_eq!(
+            (accepted.status.as_str(), accepted.reason.as_str()),
+            ("False", "NoValidCACertificate")
+        );
+        assert_eq!(accepted.observed_generation, Some(2));
+        let resolved = typed(&entry_conditions(ours)[2]);
+        assert_eq!(
+            (resolved.status.as_str(), resolved.reason.as_str()),
+            ("False", "InvalidKind")
+        );
+
+        assert_eq!(
+            policy_ancestors_of(&["gw"], &written, Some(2), &scope),
+            written,
+            "rewriting our own output changes nothing"
+        );
+    }
+
+    #[test]
+    fn policy_ancestors_leave_other_instances_entries_and_stop_at_sixteen() {
+        // Another instance of this controller serves `demo/elsewhere`.
+        let scope = GatewayScope {
+            exclude_gateway: vec!["demo/elsewhere".parse().unwrap()],
+            ..Default::default()
+        };
+        let sibling = ancestor(
+            POLICY_CONTROLLER,
+            "elsewhere",
+            vec![foreign_condition("Accepted", 1)],
+        );
+        let mut current = vec![sibling.clone()];
+        for i in 0..14 {
+            current.push(ancestor(
+                "example.net/other",
+                &format!("theirs-{i:02}"),
+                vec![foreign_condition("Accepted", 1)],
+            ));
+        }
+        let written = policy_ancestors_of(&["a", "b", "c"], &current, Some(1), &scope);
+        assert_eq!(written.len(), MAX_POLICY_ANCESTORS);
+        assert_eq!(
+            written[..15],
+            current[..],
+            "every entry this instance does not own stays, where it stands"
+        );
+        assert_eq!(written[0], sibling);
+        // The one room left goes to the first of ours.
+        assert_eq!(ancestor_name(&written[15]), "a");
+    }
+
+    /// Two instances of this controller, each serving its own Gateway, write
+    /// one policy in turn, from any starting order: each writes at most once,
+    /// then neither moves the other's entry again, nor another controller's.
+    /// Putting "ours" last made them swap on every pass.
+    #[test]
+    fn policy_ancestors_settle_between_alternating_instances() {
+        for (a_owns, b_owns) in [("alpha", "zeta"), ("zeta", "alpha")] {
+            let a = GatewayScope {
+                gateway_scope: Some(format!("demo/{a_owns}").parse().unwrap()),
+                ..Default::default()
+            };
+            let b = GatewayScope {
+                exclude_gateway: vec![format!("demo/{a_owns}").parse().unwrap()],
+                ..Default::default()
+            };
+            let theirs = ancestor(
+                "example.net/other",
+                "gw",
+                vec![foreign_condition("Accepted", 1)],
+            );
+            let ours = |gateway: &str| {
+                ancestor(
+                    POLICY_CONTROLLER,
+                    gateway,
+                    vec![foreign_condition("Accepted", 1)],
+                )
+            };
+            let starts = [
+                vec![ours("zeta"), theirs.clone(), ours("alpha")],
+                vec![ours("alpha"), ours("zeta"), theirs.clone()],
+                vec![theirs.clone()],
+            ];
+            for start in starts {
+                let mut current = start;
+                let mut writes = 0;
+                for round in 0..6 {
+                    let (scope, gateway) = if round % 2 == 0 {
+                        (&a, a_owns)
+                    } else {
+                        (&b, b_owns)
+                    };
+                    let next = policy_ancestors_of(&[gateway], &current, Some(1), scope);
+                    if next != current {
+                        assert!(round < 2, "round {round} still rewrites: {next:?}");
+                        writes += 1;
+                    }
+                    current = next;
+                }
+                assert!(writes <= 2);
+                assert_eq!(current[position(&current, "gw")], theirs);
+                let mut names: Vec<&str> = current.iter().map(ancestor_name).collect();
+                names.sort_unstable();
+                assert_eq!(names, vec!["alpha", "gw", "zeta"]);
+                // Another controller moving its entry elsewhere is not undone.
+                let theirs_at = position(&current, "gw");
+                let moved = current.remove(theirs_at);
+                current.insert(if theirs_at == 0 { 2 } else { 0 }, moved);
+                for (scope, gateway) in [(&a, a_owns), (&b, b_owns)] {
+                    assert_eq!(
+                        policy_ancestors_of(&[gateway], &current, Some(1), scope),
+                        current
+                    );
+                }
+            }
+        }
+    }
+
+    fn position(ancestors: &[Value], name: &str) -> usize {
+        ancestors
+            .iter()
+            .position(|a| ancestor_name(a) == name)
+            .unwrap()
+    }
+
+    #[test]
+    fn an_entry_of_ours_written_without_defaults_keeps_others_conditions() {
+        let audited = foreign_condition("example.net/Audited", 1);
+        let bare = json!({
+            "ancestorRef": { "name": "gw" },
+            "conditions": [audited, foreign_condition("Accepted", 1)],
+            "controllerName": POLICY_CONTROLLER,
+        });
+        let scope = GatewayScope::default();
+        let written = policy_ancestors_of(&["gw"], std::slice::from_ref(&bare), Some(2), &scope);
+        assert_eq!(written.len(), 1, "one ancestor, one entry: {written:?}");
+        assert_eq!(written[0]["ancestorRef"]["namespace"], "demo");
+        assert_eq!(written[0]["ancestorRef"]["group"], GW_GROUP);
+        assert_eq!(
+            entry_types(&written[0]),
+            vec!["example.net/Audited", "Accepted", "ResolvedRefs"]
+        );
+        assert_eq!(entry_conditions(&written[0])[0], audited);
+        assert_eq!(
+            policy_ancestors_of(&["gw"], &written, Some(2), &scope),
+            written
+        );
+    }
+
+    #[test]
+    fn a_condition_observed_at_a_later_generation_is_left_alone() {
+        let later = foreign_condition("Accepted", 5);
+        let current = vec![ancestor(POLICY_CONTROLLER, "gw", vec![later.clone()])];
+        let scope = GatewayScope::default();
+        let written = policy_ancestors_of(&["gw"], &current, Some(4), &scope);
+        assert_eq!(
+            entry_conditions(&written[0])[0],
+            later,
+            "not ours to update yet"
+        );
+        let resolved = typed(&entry_conditions(&written[0])[1]);
+        assert_eq!(resolved.type_, "ResolvedRefs");
+        assert_eq!(resolved.observed_generation, Some(4));
+        // At the generation it saw, or a later one, it is updated as usual.
+        let written = policy_ancestors_of(&["gw"], &current, Some(5), &scope);
+        assert_eq!(
+            typed(&entry_conditions(&written[0])[0]).reason,
+            "NoValidCACertificate"
+        );
+    }
+
+    /// Our ancestor entry carrying conditions of other controllers past the
+    /// CRD's limit: the write is refused with the reason, never sent for the
+    /// apiserver to refuse by count, and nothing of theirs is removed.
+    #[tokio::test]
+    async fn policy_conditions_crowded_out_are_told_not_sent() {
+        let foreign: Vec<RawCondition> = (0..7)
+            .map(|i| foreign_condition(&format!("example.net/Check{i}"), 1))
+            .collect();
+        let mut object = current_policy();
+        object["status"] = json!({
+            "ancestors": [ancestor(POLICY_CONTROLLER, "gw", foreign)]
+        });
+        let (client, state) = mock_client(object, false, false);
+        let update = PolicyStatusUpdate {
+            policy: policy_result(&["gw"]),
+            generation: Some(1),
+        };
+        let error = write_policy(
+            &client,
+            POLICY_CONTROLLER,
+            &update,
+            &GatewayScope::default(),
+        )
+        .await
+        .expect_err("nine conditions cannot be written");
+        assert!(
+            error.to_string().contains("ancestor gw") && error.to_string().contains("Check6"),
+            "{error}"
+        );
+        assert_eq!(state.lock().unwrap().patches, 0);
+    }
+
+    fn cached_policy(ancestors: Value) -> Arc<BackendTlsPolicy> {
+        Arc::new(
+            serde_json::from_value(json!({
+                "metadata": { "namespace": "demo", "name": "btls", "generation": 1,
+                    "uid": "66666666-6666-6666-6666-666666666666", "resourceVersion": "1" },
+                "spec": { "targetRefs": [{ "group": "", "kind": "Service", "name": "web" }],
+                    "validation": { "hostname": "web.example.com",
+                        "wellKnownCACertificates": "System" } },
+                "status": { "ancestors": ancestors }
+            }))
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn only_policies_with_something_to_write_cost_a_request() {
+        let scope = GatewayScope::default();
+        let quiet = Inputs {
+            backend_tls_policies: vec![cached_policy(json!([]))],
+            ..Default::default()
+        };
+        assert!(
+            policy_updates(&[policy_result(&[])], &quiet, POLICY_CONTROLLER, &scope).is_empty()
+        );
+        assert_eq!(
+            policy_updates(&[policy_result(&["gw"])], &quiet, POLICY_CONTROLLER, &scope).len(),
+            1
+        );
+        // An entry of ours that nothing supports any more is pruned.
+        let stale = Inputs {
+            backend_tls_policies: vec![cached_policy(json!([ancestor(
+                POLICY_CONTROLLER,
+                "gone",
+                vec![foreign_condition("Accepted", 1)]
+            )]))],
+            ..Default::default()
+        };
+        let updates = policy_updates(&[policy_result(&[])], &stale, POLICY_CONTROLLER, &scope);
+        assert_eq!(updates.len(), 1);
+        assert!(updates[0].policy.ancestors.is_empty());
+        // Another instance's entry is not this instance's to prune.
+        let elsewhere = GatewayScope {
+            exclude_gateway: vec!["demo/gone".parse().unwrap()],
+            ..Default::default()
+        };
+        assert!(
+            policy_updates(&[policy_result(&[])], &stale, POLICY_CONTROLLER, &elsewhere).is_empty()
+        );
+    }
+
+    /// A CA under `binaryData` end to end: through the watcher's trim, the
+    /// build and the policy status, it reads as present and judged on its
+    /// bytes, never as a ConfigMap without `ca.crt` (GEP-1897 names the key,
+    /// not the field); and a refusal of a ConfigMap-sized one fits the
+    /// 32768 bytes the apiserver allows a condition message.
+    #[test]
+    fn a_ca_held_as_binary_data_reaches_the_policy_status() {
+        use k8s_openapi::api::core::v1::ConfigMap;
+        use k8s_openapi::ByteString;
+        const CA: &str = include_str!("../../builder/tests/fixtures/cert_a.pem");
+        fn object<T: serde::de::DeserializeOwned>(v: Value) -> T {
+            serde_json::from_value(v).unwrap()
+        }
+        let long_line: Vec<u8> = b"-----BEGIN "
+            .iter()
+            .copied()
+            .chain(std::iter::repeat_n(b'A', 1_000_000))
+            .collect();
+        for (ca, resolved, reason, accepted) in [
+            (CA.as_bytes(), "True", "ResolvedRefs", "Invalid"),
+            (
+                b"\xff\xfe not a certificate".as_slice(),
+                "False",
+                "InvalidCACertificateRef",
+                "NoValidCACertificate",
+            ),
+            (
+                long_line.as_slice(),
+                "False",
+                "InvalidCACertificateRef",
+                "NoValidCACertificate",
+            ),
+        ] {
+            let mut config_map: ConfigMap = object(json!({
+                "metadata": { "name": "ca", "namespace": "demo" },
+                "data": { "app.properties": "a=b" }
+            }));
+            config_map.binary_data = Some(
+                [
+                    ("ca.crt".to_string(), ByteString(ca.to_vec())),
+                    ("blob".to_string(), ByteString(b"x".to_vec())),
+                ]
+                .into(),
+            );
+            crate::trim_config_map(&mut config_map);
+            let inputs = Inputs {
+                gateway_classes: vec![Arc::new(object(json!({
+                    "metadata": { "name": "sozu" },
+                    "spec": { "controllerName": POLICY_CONTROLLER }
+                })))],
+                gateways: vec![Arc::new(object(json!({
+                    "metadata": { "name": "gw", "namespace": "demo" },
+                    "spec": { "gatewayClassName": "sozu",
+                        "listeners": [{ "name": "http", "protocol": "HTTP", "port": 80 }] }
+                })))],
+                http_routes: vec![Arc::new(object(json!({
+                    "metadata": { "name": "web", "namespace": "demo" },
+                    "spec": { "parentRefs": [{ "name": "gw" }],
+                        "rules": [{ "backendRefs": [{ "name": "web", "port": 443 }] }] }
+                })))],
+                services: vec![Arc::new(object(json!({
+                    "metadata": { "name": "web", "namespace": "demo" },
+                    "spec": { "ports": [{ "name": "https", "port": 443, "targetPort": 8443 }] }
+                })))],
+                endpointslices: vec![Arc::new(object(json!({
+                    "metadata": { "name": "web-1", "namespace": "demo",
+                        "labels": { "kubernetes.io/service-name": "web" } },
+                    "addressType": "IPv4",
+                    "ports": [{ "name": "https", "port": 8443 }],
+                    "endpoints": [{ "addresses": ["10.244.0.20"],
+                        "conditions": { "ready": true } }]
+                })))],
+                backend_tls_policies: vec![Arc::new(object(json!({
+                    "metadata": { "name": "btls", "namespace": "demo", "generation": 1 },
+                    "spec": { "targetRefs": [{ "group": "", "kind": "Service", "name": "web" }],
+                        "validation": { "hostname": "web.example.com", "caCertificateRefs": [
+                            { "group": "", "kind": "ConfigMap", "name": "ca" }] } }
+                })))],
+                config_maps: vec![Arc::new(config_map)],
+                ..Default::default()
+            };
+            let out = sozu_gw_builder::build(&BuildConfig::default(), &inputs);
+            let scope = GatewayScope::default();
+            let updates = policy_updates(
+                &out.backend_tls_policies,
+                &inputs,
+                POLICY_CONTROLLER,
+                &scope,
+            );
+            assert_eq!(updates.len(), 1);
+            let written = policy_ancestors(
+                POLICY_CONTROLLER,
+                &updates[0].policy,
+                &[],
+                updates[0].generation,
+                &scope,
+            );
+            assert_eq!(written.len(), 1);
+            let conditions: Vec<Condition> =
+                entry_conditions(&written[0]).iter().map(typed).collect();
+            assert_eq!(
+                (conditions[0].type_.as_str(), conditions[0].status.as_str()),
+                ("Accepted", "False")
+            );
+            assert_eq!(conditions[0].reason, accepted);
+            assert_eq!(conditions[1].type_, "ResolvedRefs");
+            assert_eq!(
+                (conditions[1].status.as_str(), conditions[1].reason.as_str()),
+                (resolved, reason),
+                "{}",
+                conditions[1].message
+            );
+            assert!(!conditions[1].message.contains("has no ca.crt key"));
+            assert!(
+                conditions.iter().all(|c| c.message.len() <= 32768),
+                "{} bytes",
+                conditions[1].message.len()
+            );
+        }
+    }
+
+    fn current_policy() -> Value {
+        let mut object = serde_json::to_value(cached_policy(json!([])).as_ref()).unwrap();
+        object["apiVersion"] = json!("gateway.networking.k8s.io/v1");
+        object["kind"] = json!("BackendTLSPolicy");
+        object
+    }
+
+    #[tokio::test]
+    async fn policy_status_is_written_once_then_left_alone() {
+        // Another controller's entry, kept byte for byte by both passes.
+        let theirs = ancestor(
+            "example.net/other",
+            "gw",
+            vec![foreign_condition("Accepted", 1)],
+        );
+        let mut object = current_policy();
+        object["status"] = json!({ "ancestors": [theirs.clone()] });
+        let (client, state) = mock_client(object, false, false);
+        let update = PolicyStatusUpdate {
+            policy: policy_result(&["gw"]),
+            generation: Some(1),
+        };
+        let scope = GatewayScope::default();
+        write_policy_status(
+            &client,
+            POLICY_CONTROLLER,
+            std::slice::from_ref(&update),
+            &scope,
+        )
+        .await;
+        write_policy_status(
+            &client,
+            POLICY_CONTROLLER,
+            std::slice::from_ref(&update),
+            &scope,
+        )
+        .await;
+        let state = state.lock().unwrap();
+        assert_eq!(state.patches, 1, "the second pass finds nothing to change");
+        let ancestors = state.object["status"]["ancestors"].as_array().unwrap();
+        assert_eq!(ancestors.len(), 2);
+        assert_eq!(ancestors[0], theirs);
+        assert_eq!(ancestors[1]["ancestorRef"]["name"], "gw");
+        assert_eq!(ancestors[1]["controllerName"], POLICY_CONTROLLER);
+        assert_eq!(ancestors[1]["conditions"][0]["status"], "False");
+    }
+
+    #[tokio::test]
+    async fn concurrent_policy_writers_retry_without_losing_ancestors() {
+        let (client, state) = mock_client(current_policy(), true, false);
+        // Two instances of this controller, each serving its own Gateway.
+        let a = GatewayScope {
+            gateway_scope: Some("demo/gw".parse().unwrap()),
+            ..Default::default()
+        };
+        let b = GatewayScope {
+            exclude_gateway: vec!["demo/gw".parse().unwrap()],
+            ..Default::default()
+        };
+        let first = PolicyStatusUpdate {
+            policy: policy_result(&["gw"]),
+            generation: Some(1),
+        };
+        let second = PolicyStatusUpdate {
+            policy: policy_result(&["other"]),
+            generation: Some(1),
+        };
+        let (x, y) = tokio::join!(
+            write_policy(&client, POLICY_CONTROLLER, &first, &a),
+            write_policy(&client, POLICY_CONTROLLER, &second, &b),
+        );
+        x.unwrap();
+        y.unwrap();
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(state.patches, 3, "the loser re-reads and merges");
+            assert_eq!(state.conflicts, 1);
+            let names: Vec<&str> = state.object["status"]["ancestors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(ancestor_name)
+                .collect();
+            assert_eq!(names.len(), 2, "{names:?}");
+            assert!(names.contains(&"gw") && names.contains(&"other"));
+        }
+        write_policy(&client, POLICY_CONTROLLER, &first, &a)
+            .await
+            .unwrap();
+        write_policy(&client, POLICY_CONTROLLER, &second, &b)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.lock().unwrap().patches,
+            3,
+            "each leaves the other's entry where it is"
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_status_conflicts_are_bounded_and_new_specs_are_not_misreported() {
+        let scope = GatewayScope::default();
+        let update = PolicyStatusUpdate {
+            policy: policy_result(&["gw"]),
+            generation: Some(1),
+        };
+        let (client, state) = mock_client(current_policy(), false, true);
+        let result = write_policy(&client, POLICY_CONTROLLER, &update, &scope).await;
+        assert!(matches!(result, Err(kube::Error::Api(error)) if error.code == 409));
+        assert_eq!(state.lock().unwrap().patches, 3, "three attempts, no more");
+
+        // A newer spec than the one built from: its observedGeneration would
+        // claim what this result never saw.
+        let mut changed = current_policy();
+        changed["metadata"]["generation"] = json!(2);
+        let (client, state) = mock_client(changed, false, false);
+        write_policy(&client, POLICY_CONTROLLER, &update, &scope)
+            .await
+            .unwrap();
+        assert_eq!(state.lock().unwrap().patches, 0);
+
+        // Another object of the same name.
+        let mut recreated = current_policy();
+        recreated["metadata"]["uid"] = json!("77777777-7777-7777-7777-777777777777");
+        let (client, state) = mock_client(recreated, false, false);
+        write_policy(&client, POLICY_CONTROLLER, &update, &scope)
+            .await
+            .unwrap();
+        assert_eq!(state.lock().unwrap().patches, 0);
+    }
+
+    /// No ancestor any more: our entries go, the CRD's required `ancestors`
+    /// is written as an empty list, and another controller's entry stays.
+    #[tokio::test]
+    async fn a_policy_no_longer_reached_drops_only_our_entries() {
+        let theirs = ancestor(
+            "example.net/other",
+            "gw",
+            vec![foreign_condition("Accepted", 1)],
+        );
+        for (current, expected) in [
+            (
+                vec![
+                    ancestor(
+                        POLICY_CONTROLLER,
+                        "gw",
+                        vec![foreign_condition("Accepted", 1)],
+                    ),
+                    theirs.clone(),
+                ],
+                json!([theirs.clone()]),
+            ),
+            (
+                vec![ancestor(
+                    POLICY_CONTROLLER,
+                    "gw",
+                    vec![foreign_condition("Accepted", 1)],
+                )],
+                json!([]),
+            ),
+        ] {
+            let mut object = current_policy();
+            object["status"] = json!({ "ancestors": current });
+            let (client, state) = mock_client(object, false, false);
+            let update = PolicyStatusUpdate {
+                policy: policy_result(&[]),
+                generation: Some(1),
+            };
+            write_policy(
+                &client,
+                POLICY_CONTROLLER,
+                &update,
+                &GatewayScope::default(),
+            )
+            .await
+            .unwrap();
+            let state = state.lock().unwrap();
+            assert_eq!(state.patches, 1);
+            assert_eq!(
+                state.last_patch.as_ref().unwrap()["status"]["ancestors"],
+                expected
+            );
+        }
     }
 }

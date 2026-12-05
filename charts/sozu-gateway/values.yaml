@@ -170,7 +170,8 @@ rbac:
   # on it: they follow allowGatewayStatusWrites below.
   allowStatusWrites: false
   # Grant the Gateway API status writes: GatewayClasses, Gateways, every route
-  # kind, and the refusal each ListenerSet naming our Gateways reads. Unlike
+  # kind, the refusal each ListenerSet naming our Gateways reads, and the
+  # status.ancestors of each BackendTLSPolicy our routes reach. Unlike
   # the optional Ingress LB-address write above, status is integral to the
   # Gateway API — it IS its UX (Accepted/Programmed/ResolvedRefs, and the
   # address a Gateway is reached at) — so this defaults to on. Turn it off for
