@@ -4,6 +4,110 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## HTTPRoute `backendRef` filters are applied
+
+Filters on a rule's only `backendRef` (`rules[].backendRefs[].filters`) used
+to be reported (`FilterUnsupported`, a Warning Event on the route) while the
+rule was served **without** them. That backendRef receives every request the
+rule matches, so on the first reconcile after the upgrade its filters are
+programmed as the rule's own, run after the rule's: header edits,
+`URLRewrite`, `RequestRedirect`. Some filter orders a rule's own list
+holds are refused as well (below). A refused rule is dropped as any other
+(a `FilterUnsupported` Warning Event on the route, `PartiallyInvalid: True` /
+`UnsupportedValue` while another rule of the route is served, `Accepted:
+False` / `UnsupportedValue` when none is, see
+[dropped rules](#a-route-with-dropped-rules-stays-accepted-partiallyinvalid))
+and is no longer programmed. To list the routes this may affect, those with a
+rule whose only backendRef carries filters or whose own filters hold one of
+those orders:
+
+```sh
+kubectl get httproute -A -o json | jq -r '
+  def edits_host($verbs): .type == "RequestHeaderModifier"
+    and any(.requestHeaderModifier[$verbs[]]?[]?;
+      (.name? // .) | ascii_downcase == "host");
+  def newly_refused: . as $f
+    | any(range(length) as $i | range($i + 1; length) as $j | [$f[$i], $f[$j]];
+        (.[0].type == "URLRewrite" and .[0].urlRewrite.hostname != null
+          and (.[1] | edits_host(["set", "add"])))
+        or ((.[0] | edits_host(["set", "add", "remove"]))
+          and .[1].type == "RequestRedirect"
+          and .[1].requestRedirect.hostname == null))
+      or ([.[] | select(.type == "RequestRedirect")] | length) > 1;
+  .items[]
+  | select(any(.spec.rules[]?;
+      ([.backendRefs[]?] | length == 1 and (.[0].filters // [] | length) > 0)
+      or ([.filters[]?] | newly_refused)))
+  | "\(.metadata.namespace)/\(.metadata.name)"'
+```
+
+- **Some of those rules are now dropped** where they used to be served
+  without the filters: a backendRef filter that a rule's own would be refused
+  for (`CORS`, an empty header value or one holding a control character, an
+  edit of a framing or connection header, a `303` or `307` redirect, a
+  redirect beside a `ResponseHeaderModifier`, a rewrite or
+  redirect target Sōzu would misread), and a `URLRewrite` on both the rule and
+  its backendRef, or a `RequestRedirect` on one beside a `URLRewrite` on the
+  other, which the CRD, checking each list alone, admits. So are two
+  `RequestRedirect`s in one rule, where the last used to win (only past the
+  CRD, which refuses them within a list). A filter type or a redirect
+  `scheme` this build does not know rejects the whole route
+  (`Accepted: False` / `UnsupportedValue`, no `PartiallyInvalid`), on the
+  backendRef as on the rule.
+- **One header edited on both levels follows the order.** A header the
+  backendRef's filter `set`s or `remove`s loses the values the rule's filter
+  appended to it; Sōzu, which applies every deletion before it appends any
+  value, would otherwise have kept them. `Host` is the exception: Sōzu
+  forwards a `URLRewrite` hostname over any `Host` edit and never removes
+  `Host`. A `set` or `add` of `Host` that runs after a `URLRewrite`
+  hostname drops the rule, including in the rule's own list, which used to be
+  served with the rewritten host. A `remove` of `Host` still does nothing, and
+  keeps the value an earlier filter gave it.
+- **A `Host` edit before a `RequestRedirect` that names no `hostname` drops
+  the rule**, on either level and in a redirect rule's own list, which used to
+  be served (the [redirect section](#a-redirect-beside-response-header-edits-is-refused)
+  below kept a `RequestHeaderModifier` beside a redirect, and still does for
+  any other edit). The Gateway API takes such a redirect's host from the
+  request as the filters before it left it, but Sōzu builds the `Location`
+  from the host the client sent and answers before it applies any request
+  header edit
+  ([measured on 2.3.7](probes/redirect-response-headers_sozu-2.3.7_2026-12-03.txt)):
+  the client was sent back to its own host. Give the redirect the `hostname`
+  the `Host` edit meant, and drop the edit.
+- **The filters now count in what a route does**, as a rule's do: another
+  object with the identical match (host, path, method, headers) to the same
+  Service is no longer folded into it silently; the newer is reported
+  `RouteCollision` and the oldest claimant's filters serve that key. Where
+  Sōzu's order would decide between a header match and a route ranked above
+  it that now differ by those filters, the header match is skipped
+  (`HeaderMatchOverlap` or `HeaderMatchOutranksRoute`).
+- **A rule dropped for its filters still has its backendRef checked**, on
+  either level: a missing Service, a cross-namespace reference without a
+  `ReferenceGrant` or an unsupported kind, and a weighted split or a single
+  `weight: 0` reference (`BackendNotFound`), now also reads `ResolvedRefs:
+  False` with its reason, where a rule dropped for a rule-level filter used
+  to leave `ResolvedRefs: True`. The rule is still not programmed, and its
+  Service gets no cluster.
+- **A `ResponseHeaderModifier` beside a `RequestRedirect`** was already
+  refused in a rule's own list
+  ([below](#a-redirect-beside-response-header-edits-is-refused)): Sōzu answers
+  the redirect itself and never applies the response edits to it. It is now
+  refused the same way when either filter is on the backendRef, the report
+  naming it ("on backendRef …", or "across the rule and backendRef …").
+- **A route that loses a key to a redirect** reads `<redirect>` as the
+  winner of its `RouteCollision`, also when that redirect carries a cluster
+  (an Ingress's HTTPS redirect used to be named by its cluster).
+- **Unchanged:** `RequestMirror` and `ExtensionRef` on a backendRef are still
+  reported and the rule served without them, as on a rule, and so is a
+  `URLRewrite` `ReplacePrefixMatch`. A rule with several backendRefs is still
+  not programmed, reported in `ResolvedRefs` alone; filters on any of them are
+  now reported as well.
+
+The IR and the shadow format are unchanged. A downgraded controller re-adds
+those frontends without the backendRef's filters on its first reconcile.
+
+---
+
 ## A route with dropped rules stays accepted (`PartiallyInvalid`)
 
 What Sōzu serves does not change but for values the controller does not
@@ -32,6 +136,8 @@ accepted when at least one of its rules is implemented):
 - A `backendRef` problem is unchanged, whether the reference is unresolved or
   asks for what Sōzu cannot do (several `backendRefs`, a single `weight: 0`):
   `ResolvedRefs: False`, the route still `Accepted`, and no `PartiallyInvalid`.
+  (The filters of a rule's only `backendRef` are the rule's since
+  [`backendRef` filters are applied](#httproute-backendref-filters-are-applied).)
 - **A value the controller does not know still rejects the whole route**
   (`Accepted: False` / `UnsupportedValue`, as the Gateway API asks), whatever
   its other rules, and now wherever it sits: a filter `type`, a header match
@@ -441,7 +547,8 @@ closed), up to 5 attempts, the first included — and never on a response status
   ([dropped rules](#a-route-with-dropped-rules-stays-accepted-partiallyinvalid)).
   The requests that rule matched now go to whichever other rule matches them, or get Sōzu's
   `404`. To serve it again, remove `backoff`, or remove the `retry` block that holds
-  `attempts: 0` (Sōzu's own retries then apply, as they did before). A `RequestRedirect` rule is the exception for all but `backoff`:
+  `attempts: 0` (Sōzu's own retries then apply, as they did before). A `RequestRedirect` rule (on
+  the rule, or on its only `backendRef`) is the exception for all but `backoff`:
   Sōzu answers it without a backend, so it makes no retry, stays served with `attempts: 0`, and
   its `codes` and `attempts` are not reported.
 - **`codes`, and `attempts` of 1 or more, are reported**: a `RetryUnsupported` Warning Event, and
@@ -461,7 +568,8 @@ kubectl get httproutes -A -o json | jq -r '.items[]
   | select([.spec.rules[]? | select(.retry != null)
       | (.retry | has("backoff"))
         or (.retry.attempts == 0 and (.backendRefs // [] | length > 0)
-            and ([.filters[]? | select(.type == "RequestRedirect")] | length == 0))]
+            and ([.filters[]?, (.backendRefs | select(length == 1) | .[0].filters[]?)
+                  | select(.type == "RequestRedirect")] | length == 0))]
     | any)
   | "\(.metadata.namespace)/\(.metadata.name)"'
 ```
@@ -552,8 +660,10 @@ requests get no redirect and fall to whatever else matches them — another rule
 or route, or Sōzu's `404`. The route's other rules keep routing.
 A `ResponseHeaderModifier` that names no header asks for nothing and is not
 refused; a `RequestHeaderModifier` beside a redirect is programmed as before
-(no request is forwarded for it to edit). To list the routes this affects
-before upgrading:
+(no request is forwarded for it to edit), but for an edit of `Host` before a
+redirect naming no `hostname`, dropped since
+[`backendRef` filters are applied](#httproute-backendref-filters-are-applied).
+To list the routes this affects before upgrading:
 
 ```sh
 kubectl get httproute -A -o json | jq -r '.items[]

@@ -508,7 +508,7 @@ pub enum Problem {
     /// the regex rule kind (`kind_twin`), with a different match or effect.
     /// This route is dropped — never silently applied on top
     /// — in favour of `winner` (a cluster id, or `"<redirect>"` for a
-    /// cluster-less redirect frontend). Applies to Ingress and Gateway API
+    /// frontend that answers a redirect). Applies to Ingress and Gateway API
     /// routes alike.
     RouteCollision {
         hostname: String,
@@ -2851,10 +2851,13 @@ fn resolve_frontend_collisions(
             Problem::RouteCollision {
                 hostname: sf.frontend.hostname.clone(),
                 path: path_value(&sf.frontend.path).to_string(),
-                winner: winner
-                    .cluster_id
-                    .clone()
-                    .unwrap_or_else(|| "<redirect>".to_string()),
+                // A redirect frontend answers on that key whatever cluster
+                // it carries (an Ingress's HTTPS redirect, a backendRef's
+                // RequestRedirect): Sōzu never reaches the cluster.
+                winner: match (&winner.filters.redirect, &winner.cluster_id) {
+                    (None, Some(cluster_id)) => cluster_id.clone(),
+                    _ => "<redirect>".to_string(),
+                },
                 key_only: !same_match,
                 // Contested as one key, held by Sōzu as two: the keys differ
                 // by the rule kind alone.

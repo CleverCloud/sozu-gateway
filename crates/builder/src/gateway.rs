@@ -18,7 +18,8 @@
 //!    latter never beside a redirect, whose answer Sōzu sends without it),
 //!    RequestRedirect (scheme, status, hostname/path/port targets), and
 //!    URLRewrite `hostname` (Sōzu's `rewrite_host`, faithful since 2.3.4) and
-//!    `path` of type `ReplaceFullPath` (`rewrite_path`);
+//!    `path` of type `ReplaceFullPath` (`rewrite_path`), on the rule or on its
+//!    single backendRef, whose filters run after the rule's;
 //!  - cross-namespace `backendRefs`/`certificateRefs` honour `ReferenceGrant`.
 //!
 //! Every path match but the root `/` is matched against the request path
@@ -31,15 +32,15 @@
 //! what a weight means there.
 //!
 //! Not yet: query matches, weighted multi-backend split on an HTTPRoute (incl.
-//! a single weight-0 drain, on every route kind), rule timeouts and retries
-//! (`retry_gaps`), per-backendRef filters, TLS Passthrough, RequestMirror,
-//! `ReplacePrefixMatch` (redirect and URLRewrite), and the Gateway's
-//! `spec.tls`: an HTTPS listener asked to validate client certificates is
-//! refused rather than served without the check (`refuse_client_validation`),
-//! and the backend client certificate, which only a BackendTLSPolicy would
-//! use, is reported. Header matches are programmed, but Sōzu ranks them above
-//! path and method, so the builder lifts the routes that outrank them
-//! (`lift_header_matches`).
+//! a single weight-0 drain, on every route kind, and the filters of one
+//! backendRef among several), rule timeouts and retries (`retry_gaps`), TLS
+//! Passthrough, RequestMirror, `ReplacePrefixMatch` (redirect and URLRewrite),
+//! and the Gateway's `spec.tls`: an HTTPS listener asked to validate client
+//! certificates is refused rather than served without the check
+//! (`refuse_client_validation`), and the backend client certificate, which
+//! only a BackendTLSPolicy would use, is reported. Header matches are
+//! programmed, but Sōzu ranks them above path and method, so the builder lifts
+//! the routes that outrank them (`lift_header_matches`).
 //! Query match and weighted HTTP split are Sōzu limits (weights are honoured,
 //! since 2.3.2 by every policy, but a backend is selected per connection, not
 //! per request, and there is no native 500). `ReplacePrefixMatch` needs the
@@ -69,11 +70,11 @@ use sozu_gw_gateway_api::gateway::{
     GatewayTlsFrontendPerPortTlsValidationMode as PerPortValidationMode,
 };
 use sozu_gw_gateway_api::httproute::{
-    HttpRouteRules, HttpRouteRulesFilters, HttpRouteRulesFiltersRequestRedirectPathType,
-    HttpRouteRulesFiltersRequestRedirectScheme, HttpRouteRulesFiltersType,
-    HttpRouteRulesFiltersUrlRewritePathType, HttpRouteRulesMatches, HttpRouteRulesMatchesHeaders,
-    HttpRouteRulesMatchesHeadersType, HttpRouteRulesMatchesMethod, HttpRouteRulesMatchesPath,
-    HttpRouteRulesMatchesPathType, HttpRouteRulesMatchesQueryParams,
+    HttpRouteRules, HttpRouteRulesBackendRefsFilters, HttpRouteRulesFilters,
+    HttpRouteRulesFiltersRequestRedirectPathType, HttpRouteRulesFiltersRequestRedirectScheme,
+    HttpRouteRulesFiltersType, HttpRouteRulesFiltersUrlRewritePathType, HttpRouteRulesMatches,
+    HttpRouteRulesMatchesHeaders, HttpRouteRulesMatchesHeadersType, HttpRouteRulesMatchesMethod,
+    HttpRouteRulesMatchesPath, HttpRouteRulesMatchesPathType, HttpRouteRulesMatchesQueryParams,
     HttpRouteRulesMatchesQueryParamsType, HttpRouteRulesRetry,
 };
 use sozu_gw_gateway_api::{Gateway, TcpRoute, UdpRoute};
@@ -198,10 +199,12 @@ pub struct RouteParentResult {
     pub problems: Vec<Problem>,
     /// The rules, or matches of a rule, not programmed because of what they
     /// ask for, in rule order: what `PartiallyInvalid` reports while another
-    /// rule keeps the parent `Accepted`. Backend references never put a rule
-    /// here: the Gateway API keeps a rule whose reference cannot be resolved
-    /// (it answers `500`), and a weighted split or a `weight: 0`, which Sōzu
-    /// cannot serve, stays reported in `ResolvedRefs` alone, as before. Always
+    /// rule keeps the parent `Accepted`. What backend references resolve to
+    /// never puts a rule here: the Gateway API keeps a rule whose reference
+    /// cannot be resolved (it answers `500`), and a weighted split or a
+    /// `weight: 0`, which Sōzu cannot serve, stays reported in `ResolvedRefs`
+    /// alone, as before. The filters of a rule's single backendRef do, as the
+    /// rule's own filters would. Always
     /// empty for a TCPRoute or a UDPRoute, whose rules carry nothing but
     /// backend references.
     pub dropped_rules: Vec<DroppedRule>,
@@ -1462,15 +1465,46 @@ fn attach_rule(
     dropped: &mut Vec<DroppedRule>,
 ) {
     // backendRefs: exactly one Service backend (Sōzu cannot weight-split).
+    let refs: Vec<_> = rule.backend_refs.iter().flatten().collect();
     // Parse the route filters into IR filters (Phase 3). Unsupported filters /
     // sub-fields are reported and skipped, never silently mis-applied.
     let filter_problems = problems.len();
+    // A backendRef's filters run "if and only if the request is being
+    // forwarded to the backend defined here" (Gateway API v1.7.0,
+    // `httproute_types.go:1896`). A rule's only backendRef is sent every
+    // request the rule matches, so its filters apply to all of them, as a
+    // frontend's do, after the rule's own: those process the request before
+    // it is forwarded (`:146-148`). The filters of one backendRef among
+    // several are refused below, with the split.
+    let mut unreadable = false;
+    let backend_ref_filters = match refs.as_slice() {
+        [br] if br.filters.as_ref().is_some_and(|f| !f.is_empty()) => {
+            match as_rule_filters(br.filters.as_deref().unwrap_or(&[])) {
+                Some(filters) => Some((br.name.as_str(), filters)),
+                None => {
+                    problems.push(Problem::FilterUnsupported {
+                        kind: format!(
+                            "on backendRef {}, a filter this controller build cannot read as a \
+                             rule filter",
+                            shown_backend_ref(&br.name)
+                        ),
+                    });
+                    unreadable = true;
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
     let ParsedFilters {
         filters,
         unprogrammable,
         unknown_value,
     } = parse_filters(
         rule.filters.as_deref().unwrap_or(&[]),
+        backend_ref_filters
+            .as_ref()
+            .map(|(name, filters)| (*name, filters.as_slice())),
         keeps_query_on_rewrite(rule),
         problems,
     );
@@ -1497,8 +1531,12 @@ fn attach_rule(
     // fully valid while this rule is not programmed: `PartiallyInvalid` names
     // it, or `Accepted` turns `False` when no other rule is left. What
     // rejects the route whatever the rule's other refusals, a `backoff`
-    // beside the filter included, is reported too.
-    if unprogrammable {
+    // beside the filter included, is reported too. The rule's backendRefs
+    // are still checked below, so that `ResolvedRefs` says what they resolve
+    // to whatever happens to the filters ("In all cases", v1.7.0
+    // `httproute_types.go:1855-1858`); nothing is programmed.
+    let unprogrammable = unprogrammable || unreadable;
+    let reported: Vec<Problem> = if unprogrammable {
         let reasons = problems[filter_problems..].to_vec();
         let rejecting = gaps.into_iter().filter(|gap| gap.rejects_route());
         drop_whole_rule(
@@ -1512,28 +1550,33 @@ fn attach_rule(
             problems,
             dropped,
         );
-        return;
-    }
+        Vec::new()
+    } else {
+        let skip = gaps.iter().any(|gap| gap.skips_rule());
+        let reported: Vec<Problem> = gaps
+            .into_iter()
+            .filter(|gap| !skip || gap.skips_rule())
+            .map(|gap| Problem::RetryUnsupported { gap })
+            .collect();
+        if skip {
+            drop_whole_rule(rule_index, rule, reported, false, problems, dropped);
+            return;
+        }
+        reported
+    };
 
-    let skip = gaps.iter().any(|gap| gap.skips_rule());
-    let reported: Vec<Problem> = gaps
-        .into_iter()
-        .filter(|gap| !skip || gap.skips_rule())
-        .map(|gap| Problem::RetryUnsupported { gap })
-        .collect();
-    if skip {
-        drop_whole_rule(rule_index, rule, reported, false, problems, dropped);
-        return;
-    }
     // Reduce the rule's matches to (path, method, header matches) triples. No
     // `matches` means "match everything" → prefix "/". Query matches are
     // skipped. Done before the backend is resolved, whose failures return
     // early: what a rule's matches ask for decides whether it is dropped,
     // so a refused match must count whether or not its Service exists yet,
     // or creating that Service would flip the route's `Accepted` and its
-    // listeners' `attachedRoutes` without the route changing.
+    // listeners' `attachedRoutes` without the route changing. A rule dropped
+    // whole for its filters is listed once, its unknown match values
+    // included (`drop_whole_rule`), so its matches are not reduced.
     let mut route_matches: Vec<(ir::PathMatch, Option<String>, Vec<ir::HeaderMatch>)> = Vec::new();
     match rule.matches.as_ref() {
+        _ if unprogrammable => {}
         None => route_matches.push((ir::PathMatch::Prefix("/".to_string()), None, vec![])),
         Some(ms) if ms.is_empty() => {
             route_matches.push((ir::PathMatch::Prefix("/".to_string()), None, vec![]))
@@ -1611,9 +1654,11 @@ fn attach_rule(
     // below, a weighted split and a single `weight: 0` included, is reported
     // in `ResolvedRefs` only, never as a dropped rule: the Gateway API keeps
     // a rule with invalid backends (answering `500`) and the route accepted.
-    let refs: Vec<_> = rule.backend_refs.iter().flatten().collect();
+    // A redirect on that backendRef keeps its cluster: Sōzu answers a
+    // frontend's redirect before it looks at the cluster, the shape every
+    // redirect case of the `rewrite_redirect_probe` record carries.
     let cluster_id: Option<String> = if refs.is_empty() {
-        if filters.redirect.is_some() {
+        if filters.redirect.is_some() || unprogrammable {
             None
         } else {
             problems.push(Problem::NoReadyEndpoints {
@@ -1623,6 +1668,23 @@ fn attach_rule(
             return;
         }
     } else if refs.len() > 1 {
+        // The filters of one backendRef among several run only on the
+        // requests forwarded to it, and Sōzu's live on the frontend, which
+        // runs them on every request it matches whichever backend serves it.
+        // Reported on their own, so that a rule with them stays refused
+        // should several backendRefs ever be served.
+        for br in &refs {
+            if br.filters.as_ref().is_some_and(|f| !f.is_empty()) {
+                problems.push(Problem::FilterUnsupported {
+                    kind: format!(
+                        "on backendRef {}, filters of one backendRef among several (Sōzu \
+                         applies a frontend's filters to every request it forwards, whichever \
+                         backend serves it)",
+                        shown_backend_ref(&br.name)
+                    ),
+                });
+            }
+        }
         problems.push(Problem::WeightedBackendsUnsupported);
         fail_ref(resolved_refs, resolved_refs_reason, "BackendNotFound");
         return;
@@ -1651,14 +1713,6 @@ fn attach_rule(
             });
             fail_ref(resolved_refs, resolved_refs_reason, "BackendNotFound");
             return;
-        }
-        // Per-backendRef filters have no Sōzu equivalent (filters wire onto
-        // the frontend, at rule level). RequestMirror precedent: report the
-        // unsupported piece and route without it, never half-apply it.
-        if br.filters.as_ref().is_some_and(|f| !f.is_empty()) {
-            problems.push(Problem::FilterUnsupported {
-                kind: format!("filters on backendRef {}", br.name),
-            });
         }
         let backend_ns = br.namespace.clone().unwrap_or_else(|| route_ns.to_string());
         if backend_ns != route_ns
@@ -1693,6 +1747,25 @@ fn attach_rule(
         // Read here and not in `add_service_route`, which TCPRoute/UDPRoute
         // share: a layer-4 route to a TLS port is passthrough.
         let protocol = HttpBackendProtocol::of(index, &backend_ns, &br.name, &port_ref);
+        // A rule refused for its filters programs nothing, so its Service
+        // gets no cluster: the backendRef is only looked up, for the status.
+        if unprogrammable {
+            match crate::service_port(index, &backend_ns, &br.name, &port_ref) {
+                Err(problem) => {
+                    problems.push(problem);
+                    fail_ref(resolved_refs, resolved_refs_reason, "BackendNotFound");
+                }
+                Ok(_) => {
+                    if let Some(problem) = protocol.problem(&br.name) {
+                        if !problems.contains(&problem) {
+                            problems.push(problem);
+                        }
+                        fail_ref(resolved_refs, resolved_refs_reason, "UnsupportedProtocol");
+                    }
+                }
+            }
+            return;
+        }
         match add_service_route(
             index,
             clusters,
@@ -1731,6 +1804,10 @@ fn attach_rule(
             }
         }
     };
+    // A refused rule with no backendRef, a redirect rule: nothing to check.
+    if unprogrammable {
+        return;
+    }
 
     for (path, method, header_matches) in &route_matches {
         for (l, hosts) in candidates {
@@ -2476,6 +2553,75 @@ fn host_target_refusal(target: &str) -> Option<&'static str> {
     None
 }
 
+/// A backendRef's filters as rule filters. The Gateway API declares both
+/// lists as `[]HTTPRouteFilter` (v1.7.0 `httproute_types.go:271` and `:1911`);
+/// kopium names the two schemas apart, so the conversion goes through the JSON
+/// form they share. `None` when a filter does not come back whole, which only
+/// a drift between the two generated types can cause: a field the rule type
+/// lacks would be dropped, and the rule must not be served without it.
+fn as_rule_filters(
+    filters: &[HttpRouteRulesBackendRefsFilters],
+) -> Option<Vec<HttpRouteRulesFilters>> {
+    filters
+        .iter()
+        .map(|filter| {
+            let json = serde_json::to_value(filter).ok()?;
+            let converted: HttpRouteRulesFilters = serde_json::from_value(json.clone()).ok()?;
+            (serde_json::to_value(&converted).ok()? == json).then_some(converted)
+        })
+        .collect()
+}
+
+/// Drop the values earlier filters append to a header that a later filter on
+/// the same side deletes (its `set` and `remove` names), before that filter's
+/// own edits go in. Filters run in order, the rule's then its backendRef's, so
+/// such a value is gone once the later filter has run; but Sōzu applies a
+/// frontend's edits in two passes, every deletion on the headers as they
+/// arrived, then every appended value (`apply_request_rewrites_and_headers`
+/// and `apply_response_header_edits` in the 2.3.7 source), where it would
+/// survive. Header names compare case-insensitively. A request's `Host` is
+/// the exception, which [`parse_filters`] settles: Sōzu forwards its last
+/// `Host` value as the authority, below a hostname rewrite, and a deletion
+/// never removes it, so a `remove` of `Host` is left out of `deleted`.
+fn drop_overwritten_values<'a>(
+    mods: &mut Vec<ir::HeaderMod>,
+    on: ir::HeaderTarget,
+    deleted: impl IntoIterator<Item = &'a str>,
+) {
+    let deleted: Vec<&str> = deleted.into_iter().collect();
+    mods.retain(|m| {
+        m.on != on
+            || m.value.is_none()
+            || !deleted.iter().any(|name| name.eq_ignore_ascii_case(&m.key))
+    });
+}
+
+/// How a refusal that weighs filters against one another names where they
+/// sit, one entry per filter, `true` for the backendRef's: nothing when all
+/// are the rule's own, as before backendRef filters were read, the backendRef
+/// when all are its, and both otherwise.
+fn filters_origin(on_backend_ref: &[bool], backend_ref: Option<&str>) -> String {
+    match backend_ref {
+        Some(name) if on_backend_ref.iter().all(|on| *on) => {
+            format!("on backendRef {}, ", shown_backend_ref(name))
+        }
+        Some(name) if on_backend_ref.iter().any(|on| *on) => {
+            format!(
+                "across the rule and backendRef {}, ",
+                shown_backend_ref(name)
+            )
+        }
+        _ => String::new(),
+    }
+}
+
+/// A backendRef's name as a filter report quotes it, cut to
+/// [`HEADER_NAME_SHOWN`]: the CRD holds it to 253 bytes, an older or
+/// hand-edited one to nothing, and the report is an Event note.
+fn shown_backend_ref(name: &str) -> std::borrow::Cow<'_, str> {
+    crate::clip(name, HEADER_NAME_SHOWN)
+}
+
 /// Parse HTTPRoute filters into neutral IR filters. Supported: header modifiers
 /// (set→delete+append, add→append, remove→delete), RequestRedirect (scheme,
 /// status, hostname/path/port targets) and URLRewrite (`hostname`, and a
@@ -2484,24 +2630,71 @@ fn host_target_refusal(target: &str) -> Option<&'static str> {
 /// URLRewrite `ReplacePrefixMatch`) are reported, and so are the combinations
 /// Sōzu cannot serve as asked: a RequestRedirect beside a URLRewrite or beside
 /// a ResponseHeaderModifier.
+///
+/// `backend_ref` carries the name and the filters of the rule's single
+/// backendRef. They run after the rule's and are checked like them, the pair
+/// included: one URLRewrite per rule ("At most one of these filters may be
+/// used on a Route rule", v1.7.0 `httproute_types.go:999`), never beside a
+/// RequestRedirect, and a header a later filter deletes loses the values an
+/// earlier one appended ([`drop_overwritten_values`]). What its filters report
+/// names the backendRef, and what weighs filters of both levels against one
+/// another says so.
 fn parse_filters(
-    filters: &[HttpRouteRulesFilters],
+    rule_filters: &[HttpRouteRulesFilters],
+    backend_ref: Option<(&str, &[HttpRouteRulesFilters])>,
     keeps_query: bool,
     problems: &mut Vec<Problem>,
 ) -> ParsedFilters {
     let mut ff = ir::FrontendFilters::default();
     let mut unprogrammable = false;
     let mut unknown_value = false;
-    // A RequestRedirect beside a URLRewrite, and a second URLRewrite, are both
-    // refused by the v1.6.1 CRD (CEL rules on `rules[].filters`), so they reach
-    // here only past an older or hand-edited CRD. They are refused whatever
-    // the list order: the two filters write the same Sōzu fields, and letting
-    // the order pick a winner would serve something nobody asked for.
-    let has_redirect = filters
+    let backend_name = backend_ref.map(|(name, _)| name);
+    // Every filter in the order they run, with whether it is the backendRef's.
+    let filters: Vec<(bool, &HttpRouteRulesFilters)> = rule_filters
         .iter()
-        .any(|f| matches!(f.r#type, HttpRouteRulesFiltersType::RequestRedirect));
-    let mut rewrite_seen = false;
-    for filter in filters {
+        .map(|filter| (false, filter))
+        .chain(
+            backend_ref
+                .map_or(&[][..], |(_, filters)| filters)
+                .iter()
+                .map(|filter| (true, filter)),
+        )
+        .collect();
+    // The refusals that weigh two filters against each other, worded with
+    // where those sit ([`filters_origin`]) and kept apart from the prefixing
+    // of the backendRef's own reports below.
+    let mut pair_problems: Vec<Problem> = Vec::new();
+    // A RequestRedirect beside a URLRewrite, and a second URLRewrite, are both
+    // refused by the CRD within one list (CEL rules on `rules[].filters` and
+    // `backendRefs[].filters`, v1.7.0 `httproute_types.go:265-270` and
+    // `:1905-1910`), so they reach here across a rule and its backendRef, or
+    // past an older or hand-edited CRD. They are refused whatever the order:
+    // the two filters write the same Sōzu fields, and letting the order pick a
+    // winner would serve something nobody asked for. So is a second
+    // RequestRedirect, which the CRD refuses beside any backendRef (`:150`).
+    let redirects_on: Vec<bool> = filters
+        .iter()
+        .filter(|(_, f)| matches!(f.r#type, HttpRouteRulesFiltersType::RequestRedirect))
+        .map(|(on, _)| *on)
+        .collect();
+    let has_redirect = !redirects_on.is_empty();
+    // Where the first URLRewrite and RequestRedirect sit, `true` on the
+    // backendRef.
+    let mut rewrite_seen: Option<bool> = None;
+    let mut redirect_seen: Option<bool> = None;
+    // Where a programmed hostname rewrite sits.
+    let mut host_rewrite: Option<bool> = None;
+    // Where the request edits of `Host` (`set`, `add` or `remove`) seen so
+    // far sit.
+    let mut host_edits_on: Vec<bool> = Vec::new();
+    // Where the edits that delete `X-Forwarded-Host` sit.
+    let mut xfh_deleted_on: Vec<bool> = Vec::new();
+    // Where the problems of the backendRef's own filters start.
+    let mut backend_problems = None;
+    for (at, &(on_backend_ref, filter)) in filters.iter().enumerate() {
+        if at == rule_filters.len() {
+            backend_problems = Some(problems.len());
+        }
         // Before anything else the filter asks for, so the reason given for
         // the route's rejection names the value whatever else is refused.
         if let Some(kind) = unknown_filter_value(filter) {
@@ -2513,6 +2706,54 @@ fn parse_filters(
         match &filter.r#type {
             HttpRouteRulesFiltersType::RequestHeaderModifier => {
                 if let Some(m) = &filter.request_header_modifier {
+                    let is_host = |name: &str| name.eq_ignore_ascii_case("host");
+                    let writes_host = m.set.iter().flatten().any(|s| is_host(&s.name))
+                        || m.add.iter().flatten().any(|a| is_host(&a.name));
+                    if writes_host || m.remove.iter().flatten().any(|name| is_host(name)) {
+                        host_edits_on.push(on_backend_ref);
+                    }
+                    // Sōzu forwards a hostname rewrite as the request's
+                    // authority whatever `Host` edit the frontend carries, so
+                    // one that runs after the rewrite cannot take effect:
+                    // the backend would get the rewritten host, not the
+                    // later value (2.3.7 `apply_request_rewrites_and_headers`,
+                    // measured on 2.3.6, PROTOCOL.md §13).
+                    if let (true, Some(rewrite_on)) = (writes_host, host_rewrite) {
+                        pair_problems.push(Problem::FilterUnsupported {
+                            kind: format!(
+                                "{}RequestHeaderModifier setting Host after a URLRewrite \
+                                 hostname (Sōzu forwards the rewritten host over any Host edit)",
+                                filters_origin(&[rewrite_on, on_backend_ref], backend_name)
+                            ),
+                        });
+                        unprogrammable = true;
+                    }
+                    if m.set
+                        .iter()
+                        .flatten()
+                        .map(|s| s.name.as_str())
+                        .chain(m.remove.iter().flatten().map(String::as_str))
+                        .any(|name| name.eq_ignore_ascii_case("x-forwarded-host"))
+                    {
+                        xfh_deleted_on.push(on_backend_ref);
+                    }
+                    // A deletion of `Host` never removes the authority Sōzu
+                    // forwards (2.3.7 `apply_request_rewrites_and_headers`,
+                    // measured on 2.3.7): it does nothing, so it takes away
+                    // no value an earlier filter gave `Host` either, which
+                    // the backend then gets, as a lone one leaves it the
+                    // client's.
+                    drop_overwritten_values(
+                        &mut ff.header_mods,
+                        ir::HeaderTarget::Request,
+                        m.set.iter().flatten().map(|s| s.name.as_str()).chain(
+                            m.remove
+                                .iter()
+                                .flatten()
+                                .map(String::as_str)
+                                .filter(|name| !is_host(name)),
+                        ),
+                    );
                     for s in m.set.iter().flatten() {
                         unprogrammable |= !push_header_value(
                             &mut ff.header_mods,
@@ -2545,6 +2786,15 @@ fn parse_filters(
             }
             HttpRouteRulesFiltersType::ResponseHeaderModifier => {
                 if let Some(m) = &filter.response_header_modifier {
+                    drop_overwritten_values(
+                        &mut ff.header_mods,
+                        ir::HeaderTarget::Response,
+                        m.set
+                            .iter()
+                            .flatten()
+                            .map(|s| s.name.as_str())
+                            .chain(m.remove.iter().flatten().map(String::as_str)),
+                    );
                     for s in m.set.iter().flatten() {
                         unprogrammable |= !push_header_value(
                             &mut ff.header_mods,
@@ -2575,7 +2825,20 @@ fn parse_filters(
                     }
                 }
             }
+            HttpRouteRulesFiltersType::RequestRedirect if redirect_seen.is_some() => {
+                pair_problems.push(Problem::FilterUnsupported {
+                    kind: format!(
+                        "{}RequestRedirect repeated in one rule",
+                        filters_origin(
+                            &[redirect_seen.unwrap_or(on_backend_ref), on_backend_ref],
+                            backend_name
+                        )
+                    ),
+                });
+                unprogrammable = true;
+            }
             HttpRouteRulesFiltersType::RequestRedirect => {
+                redirect_seen = Some(on_backend_ref);
                 if let Some(r) = &filter.request_redirect {
                     let scheme = match r.scheme.as_ref() {
                         None => None,
@@ -2724,6 +2987,32 @@ fn parse_filters(
                     // comes back to this route, as after a `scheme` or `port`
                     // naming the listener's own, which were never refused
                     // either.
+                    //
+                    // With no hostname of its own, the redirect takes the
+                    // request's `Host` (v1.7.0 `httproute_types.go:1253-1255`),
+                    // as the filters before it left it. Sōzu builds the
+                    // `Location` from the authority the client sent and
+                    // answers before it applies any request header edit
+                    // (2.3.7 `lib/src/protocol/mux/router.rs`:
+                    // `build_redirect_location`, called at :1352, reads
+                    // `context.authority`, the redirect returns at :1372,
+                    // `apply_request_rewrites_and_headers` runs at :1427), so
+                    // a `Host` edit before it would be lost: the client would
+                    // be sent back to its own host.
+                    if hostname.is_none() && !host_edits_on.is_empty() {
+                        let mut on = host_edits_on.clone();
+                        on.push(on_backend_ref);
+                        pair_problems.push(Problem::FilterUnsupported {
+                            kind: format!(
+                                "{}RequestHeaderModifier editing Host before a RequestRedirect \
+                                 without a hostname (Sōzu builds the Location from the host the \
+                                 client sent)",
+                                filters_origin(&on, backend_name)
+                            ),
+                        });
+                        unprogrammable = true;
+                    }
+
                     ff.redirect = Some(ir::Redirect {
                         scheme,
                         status,
@@ -2738,19 +3027,33 @@ fn parse_filters(
                 // silently overwrite the other. The Gateway API keeps them
                 // apart anyway (URLRewrite needs a backendRef, RequestRedirect
                 // forbids one), so this is a malformed rule, not a gap.
-                problems.push(Problem::FilterUnsupported {
-                    kind: "URLRewrite combined with RequestRedirect".to_string(),
+                let redirect_on = if redirects_on.contains(&on_backend_ref) {
+                    on_backend_ref
+                } else {
+                    !on_backend_ref
+                };
+                pair_problems.push(Problem::FilterUnsupported {
+                    kind: format!(
+                        "{}URLRewrite combined with RequestRedirect",
+                        filters_origin(&[on_backend_ref, redirect_on], backend_name)
+                    ),
                 });
                 unprogrammable = true;
             }
-            HttpRouteRulesFiltersType::UrlRewrite if rewrite_seen => {
-                problems.push(Problem::FilterUnsupported {
-                    kind: "URLRewrite repeated in one rule".to_string(),
+            HttpRouteRulesFiltersType::UrlRewrite if rewrite_seen.is_some() => {
+                pair_problems.push(Problem::FilterUnsupported {
+                    kind: format!(
+                        "{}URLRewrite repeated in one rule",
+                        filters_origin(
+                            &[rewrite_seen.unwrap_or(on_backend_ref), on_backend_ref],
+                            backend_name
+                        )
+                    ),
                 });
                 unprogrammable = true;
             }
             HttpRouteRulesFiltersType::UrlRewrite => {
-                rewrite_seen = true;
+                rewrite_seen = Some(on_backend_ref);
                 // The CRD requires `urlRewrite` on this type; without it the
                 // filter asks for nothing.
                 let Some(rewrite) = &filter.url_rewrite else {
@@ -2879,7 +3182,12 @@ fn parse_filters(
                 // `Host` line and an HTTP/2 backend as `:authority`; through
                 // 2.3.3 an HTTP/1 backend got two `Host` lines, which Go's
                 // `net/http` answers 400. It also wins over a request header
-                // edit of `Host`. All measured (PROTOCOL.md §13).
+                // edit of `Host`, which is the order asked for when that edit
+                // runs first; one that runs after is refused above. All
+                // measured (PROTOCOL.md §13).
+                if hostname.is_some() {
+                    host_rewrite = Some(on_backend_ref);
+                }
                 ff.rewrite = Some(ir::Rewrite {
                     hostname: hostname.map(str::to_string),
                     path,
@@ -2907,6 +3215,18 @@ fn parse_filters(
             }
         }
     }
+    // Name the backendRef in what its own filters report: the same words from
+    // the rule's filters would send the reader to the wrong list. A report
+    // quoting a header name is already held to its Event budget
+    // ([`refuse_header_edit`]), so the prefixed one is held to it again.
+    if let (Some(from), Some(name)) = (backend_problems, backend_name) {
+        for problem in problems.iter_mut().skip(from) {
+            if let Problem::FilterUnsupported { kind } = problem {
+                let prefixed = format!("on backendRef {}, {kind}", shown_backend_ref(name));
+                *kind = crate::clip(&prefixed, HEADER_EDIT_MESSAGE_BUDGET).into_owned();
+            }
+        }
+    }
     // On a host rewrite Sōzu writes its own `X-Forwarded-Host`, carrying the
     // host the client sent, after the frontend's request edits have run, so an
     // edit that deletes that header cannot take effect: a Gateway `set` would
@@ -2914,17 +3234,15 @@ fn parse_filters(
     // upstream 2.3.6 source (`apply_request_rewrites_and_headers`, under the
     // default `forwarded_headers = "both"` the chart keeps), not measured. An
     // `add` appends to the value Sōzu forwards, which is what it asks for.
-    if ff.rewrite.as_ref().is_some_and(|r| r.hostname.is_some())
-        && ff.header_mods.iter().any(|m| {
-            m.on == ir::HeaderTarget::Request
-                && m.value.is_none()
-                && m.key.eq_ignore_ascii_case("x-forwarded-host")
-        })
-    {
-        problems.push(Problem::FilterUnsupported {
-            kind: "URLRewrite hostname with a RequestHeaderModifier that sets or removes \
-                   X-Forwarded-Host (Sōzu writes its own after the edits on a host rewrite)"
-                .to_string(),
+    if let (Some(rewrite_on), false) = (host_rewrite, xfh_deleted_on.is_empty()) {
+        let mut on = xfh_deleted_on;
+        on.push(rewrite_on);
+        pair_problems.push(Problem::FilterUnsupported {
+            kind: format!(
+                "{}URLRewrite hostname with a RequestHeaderModifier that sets or removes \
+                 X-Forwarded-Host (Sōzu writes its own after the edits on a host rewrite)",
+                filters_origin(&on, backend_name)
+            ),
         });
         unprogrammable = true;
     }
@@ -2935,30 +3253,40 @@ fn parse_filters(
     // route's edit). Measured on 2.3.7 for 301/302/308, on both listeners and
     // over HTTP/2 (`docs/probes/redirect-response-headers_sozu-2.3.7_2026-12-03.txt`).
     // A redirect without them is not what the rule asks for, so the rule is
-    // refused, whatever the filter order; a ResponseHeaderModifier naming no
-    // header asks for nothing. Request edits stay: a redirect forwards no
-    // request for them to edit (and one of `Host` does not move a
-    // hostname-less redirect's `Location`, same record; the redirect's own
-    // `hostname` does). Sōzu's per-frontend `redirect_template` could carry
-    // the edits, but a template Sōzu cannot compile is accepted and then
-    // answered without them, and its compiler is sozu-lib's, not linked here
-    // (PROTOCOL.md §13, `docs/probes/redirect-template_sozu-2.3.7_2026-12-03.txt`).
-    let edits_responses = filters.iter().any(|f| {
-        matches!(f.r#type, HttpRouteRulesFiltersType::ResponseHeaderModifier)
-            && f.response_header_modifier.as_ref().is_some_and(|m| {
-                m.set.iter().flatten().next().is_some()
-                    || m.add.iter().flatten().next().is_some()
-                    || m.remove.iter().flatten().next().is_some()
-            })
-    });
-    if has_redirect && edits_responses {
-        problems.push(Problem::FilterUnsupported {
-            kind: "ResponseHeaderModifier beside a RequestRedirect (Sōzu answers the redirect \
-                   without the rule's response header edits)"
-                .to_string(),
+    // refused, whatever the filter order and whichever of the rule and its
+    // backendRef carries each; a ResponseHeaderModifier naming no header asks
+    // for nothing. Request edits stay: a redirect forwards no request for them
+    // to edit. One of `Host` does not move a hostname-less redirect's
+    // `Location` (same record; the redirect's own `hostname` does), which is
+    // why one that runs before such a redirect is refused above. Sōzu's
+    // per-frontend `redirect_template` could carry the edits, but a template
+    // Sōzu cannot compile is accepted and then answered without them, and its
+    // compiler is sozu-lib's, not linked here (PROTOCOL.md §13,
+    // `docs/probes/redirect-template_sozu-2.3.7_2026-12-03.txt`).
+    let response_edits_on: Vec<bool> = filters
+        .iter()
+        .filter(|(_, f)| {
+            matches!(f.r#type, HttpRouteRulesFiltersType::ResponseHeaderModifier)
+                && f.response_header_modifier.as_ref().is_some_and(|m| {
+                    m.set.iter().flatten().next().is_some()
+                        || m.add.iter().flatten().next().is_some()
+                        || m.remove.iter().flatten().next().is_some()
+                })
+        })
+        .map(|(on, _)| *on)
+        .collect();
+    if has_redirect && !response_edits_on.is_empty() {
+        let on: Vec<bool> = response_edits_on.into_iter().chain(redirects_on).collect();
+        pair_problems.push(Problem::FilterUnsupported {
+            kind: format!(
+                "{}ResponseHeaderModifier beside a RequestRedirect (Sōzu answers the redirect \
+                 without the rule's response header edits)",
+                filters_origin(&on, backend_name)
+            ),
         });
         unprogrammable = true;
     }
+    problems.extend(pair_problems);
     ParsedFilters {
         filters: ff,
         unprogrammable,
@@ -3781,7 +4109,8 @@ fn reference_granted(
 
 #[cfg(test)]
 mod tests {
-    use super::{effective_hostnames, host_intersection, wildcard_covers};
+    use super::{as_rule_filters, effective_hostnames, host_intersection, wildcard_covers};
+    use sozu_gw_gateway_api::httproute::HttpRouteRulesBackendRefsFilters;
 
     #[test]
     fn an_empty_route_hostname_list_reads_as_an_absent_one() {
@@ -3800,6 +4129,48 @@ mod tests {
             effective_hostnames(Some(&[]), Some("app.example.com")),
             ["app.example.com"]
         );
+    }
+
+    /// Every field of every filter a backendRef can carry comes through the
+    /// conversion to a rule filter, so the drift guard in `as_rule_filters`
+    /// never refuses what the generated types can hold.
+    #[test]
+    fn every_backend_ref_filter_field_converts_whole() {
+        let json = serde_json::json!([
+            { "type": "RequestHeaderModifier", "requestHeaderModifier": {
+                "set": [{ "name": "a", "value": "1" }],
+                "add": [{ "name": "b", "value": "2" }],
+                "remove": ["c"] } },
+            { "type": "ResponseHeaderModifier", "responseHeaderModifier": {
+                "set": [{ "name": "a", "value": "1" }],
+                "add": [{ "name": "b", "value": "2" }],
+                "remove": ["c"] } },
+            { "type": "RequestMirror", "requestMirror": {
+                "backendRef": { "group": "", "kind": "Service", "name": "m",
+                    "namespace": "ns", "port": 80 },
+                "fraction": { "numerator": 1, "denominator": 2 },
+                "percent": 50 } },
+            { "type": "RequestRedirect", "requestRedirect": {
+                "hostname": "h.example.com",
+                "path": { "type": "ReplaceFullPath", "replaceFullPath": "/f",
+                    "replacePrefixMatch": "/p" },
+                "port": 8443, "scheme": "https", "statusCode": 301 } },
+            { "type": "URLRewrite", "urlRewrite": {
+                "hostname": "h.example.com",
+                "path": { "type": "ReplacePrefixMatch", "replaceFullPath": "/f",
+                    "replacePrefixMatch": "/p" } } },
+            { "type": "ExtensionRef", "extensionRef": {
+                "group": "example.com", "kind": "Filter", "name": "f" } },
+            { "type": "CORS", "cors": {
+                "allowCredentials": true, "allowHeaders": ["h"], "allowMethods": ["GET"],
+                "allowOrigins": ["https://o.example"], "exposeHeaders": ["e"], "maxAge": 5 } },
+            // A type this build does not know reads as `Unknown` on both sides.
+            { "type": "Unknown" }
+        ]);
+        let filters: Vec<HttpRouteRulesBackendRefsFilters> =
+            serde_json::from_value(json.clone()).expect("backendRef filters");
+        let converted = as_rule_filters(&filters).expect("every filter converts");
+        assert_eq!(serde_json::to_value(converted).unwrap(), json);
     }
 
     #[test]

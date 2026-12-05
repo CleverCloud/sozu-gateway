@@ -709,8 +709,11 @@ included: the backend's `X-Served-By`, and the `Sozu-Id` Sōzu adds to every for
 it does to its own answers (`HttpContext::on_response_headers`, `lib/src/protocol/kawa_h1/editor.rs`).
 `Request` headers are not applied either, there being no forwarded request, and a request edit
 of `Host` does not change the `Location` of a redirect without `rewrite_host`. The builder
-therefore refuses a `RequestRedirect` beside a `ResponseHeaderModifier` that names a header, and
-programs request edits beside one as before. Raw run:
+therefore refuses a `RequestRedirect` beside a `ResponseHeaderModifier` that names a header,
+whichever of the rule and its only backendRef carries each, and programs request edits beside one
+as before, but for an edit of `Host` that runs before a redirect naming no `hostname`: the
+Gateway API takes that redirect's host from the request as the edit left it, which Sōzu cannot
+do, so the rule is refused. Raw run:
 [docs/probes/redirect-response-headers_sozu-2.3.7_2026-12-03.txt](docs/probes/redirect-response-headers_sozu-2.3.7_2026-12-03.txt).
 
 Sōzu has a way to send headers with a redirect, not wired: a frontend's own `redirect_template`
