@@ -23,8 +23,8 @@ use sozu_gw_ir as ir;
 mod gateway;
 mod selector;
 pub use gateway::{
-    AddressType, GatewayClassResult, GatewayResult, ListenerStatus, RequestedAddress, RouteKind,
-    RouteParentResult, RouteResult,
+    AddressType, DroppedRule, GatewayClassResult, GatewayResult, ListenerStatus, RequestedAddress,
+    RouteKind, RouteParentResult, RouteResult,
 };
 
 const SERVICE_NAME_LABEL: &str = "kubernetes.io/service-name";
@@ -705,6 +705,15 @@ pub enum Problem {
     /// (first value only, an order-independent AND), so the match is skipped
     /// rather than widened to ignore the parameters.
     QueryMatchUnsupported,
+    /// An HTTPRoute match whose `field` (its path `type`, its `method` or a
+    /// query match `type`) holds a value this build's generated types do not
+    /// know: the cluster's Gateway API CRDs are newer than the controller.
+    /// The match is skipped rather than guessed at (an unknown path type read
+    /// as `PathPrefix` would widen it), and the route reads `Accepted: False`
+    /// / `UnsupportedValue`, as the Gateway API asks for such a value.
+    UnknownMatchValue {
+        field: &'static str,
+    },
     /// An HTTPRoute header match this gateway cannot honour as written: a name
     /// or value Sōzu refuses (which would fail every reconcile of the shared
     /// instance), a header Sōzu itself sets or rewrites before it routes (so
@@ -899,6 +908,7 @@ impl Problem {
             Problem::TimeoutsUnsupported => "TimeoutsUnsupported",
             Problem::RetryUnsupported { .. } => "RetryUnsupported",
             Problem::QueryMatchUnsupported => "QueryMatchUnsupported",
+            Problem::UnknownMatchValue { .. } => "UnknownMatchValue",
             Problem::HeaderMatchRefused { .. } => "HeaderMatchRefused",
             Problem::HeaderMatchPrecedenceLimit { .. } => "HeaderMatchPrecedenceLimit",
             Problem::HeaderMatchLimit { .. } => "HeaderMatchLimit",
@@ -952,13 +962,15 @@ impl Problem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum RetryGap {
     /// `backoff` is set. The Gateway API asks an implementation that retries
-    /// with no backoff for `Accepted: False` / `UnsupportedValue` whenever the
-    /// field is set; the rule is skipped.
+    /// with no backoff for `Accepted: False` / `UnsupportedValue` on the route
+    /// whenever the field is set, its other rules valid or not; the rule is
+    /// skipped.
     Backoff,
     /// `attempts` asks for no retries, which the Gateway API says MUST
     /// disable them. Sōzu's own retries cannot be switched off per route, and
     /// serving the rule would do what its author ruled out; the rule is
-    /// skipped. (The v1.7.0 CRD refuses a negative value.)
+    /// skipped, a dropped rule like one with a filter that cannot be honoured.
+    /// (The v1.7.0 CRD refuses a negative value.)
     Disabled { attempts: i64 },
     /// `codes` is set: no response status is retried. The rule is served
     /// without it, and the backend's answer reaches the client as it is.
@@ -970,10 +982,18 @@ pub enum RetryGap {
 }
 
 impl RetryGap {
-    /// Whether this gap takes the rule out (`Accepted: False` /
+    /// Whether this gap takes the rule out (a dropped rule, reported with
     /// `UnsupportedValue`), rather than serving it without the field.
     pub fn skips_rule(self) -> bool {
         matches!(self, RetryGap::Backoff | RetryGap::Disabled { .. })
+    }
+
+    /// Whether this gap rejects the whole route (`Accepted: False` /
+    /// `UnsupportedValue`), its other rules valid or not, rather than
+    /// leaving it accepted with the rule in `PartiallyInvalid`: what the
+    /// Gateway API asks on `backoff` alone.
+    pub fn rejects_route(self) -> bool {
+        matches!(self, RetryGap::Backoff)
     }
 }
 
@@ -1299,6 +1319,11 @@ impl std::fmt::Display for Problem {
             Problem::QueryMatchUnsupported => write!(
                 f,
                 "query parameter matches are not supported by Sōzu; the match was skipped"
+            ),
+            Problem::UnknownMatchValue { field } => write!(
+                f,
+                "match {field} holds a value this controller build does not know (its Gateway API \
+                 CRDs are newer than the types it was generated against); the match was skipped"
             ),
             Problem::HeaderMatchRefused { header, reason } => write!(
                 f,
@@ -4508,8 +4533,10 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
     let (frontends, folded, collisions) = resolve_frontend_collisions(frontends, &owner_claims);
     // Then Gateway API precedence between header-matched and plain routes,
     // which Sōzu does not apply on its own (see `lift_header_matches`). A
-    // header match it has to skip leaves the route Accepted, like every other
-    // skipped match; only a collision downgrades it.
+    // header match it has to skip is reported and leaves the route's
+    // conditions as they are: it is skipped on one hostname because of the
+    // routes around it, not refused for what it says, so it is no dropped
+    // rule (`PartiallyInvalid`). Only a collision downgrades `Accepted`.
     let (frontends, copies, lift_problems) = lift_header_matches(frontends, &folded);
     let reports = collisions
         .into_iter()

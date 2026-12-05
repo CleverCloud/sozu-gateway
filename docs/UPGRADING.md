@@ -4,6 +4,61 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## A route with dropped rules stays accepted (`PartiallyInvalid`)
+
+What Sōzu serves does not change but for values the controller does not
+know (the bullet on them below); the HTTPRoute status does, on the first
+reconcile after the upgrade, as the Gateway API specifies (a route is
+accepted when at least one of its rules is implemented):
+
+- **A route some of whose rules are dropped reads `Accepted: True`**, with a
+  `PartiallyInvalid: True` / `UnsupportedValue` condition on each parent whose
+  message starts with `Dropped Rule` and lists the rules (or matches) dropped
+  and why. It used to read `Accepted: False` / `UnsupportedValue` whenever one
+  rule carried a filter the controller cannot honour (a CORS filter, a `303`
+  or `307` redirect, a `ReplacePrefixMatch` redirect, a header edit with an
+  empty value or a control character, or of a framing or connection header,
+  a redirect beside a response header edit, …) or a `retry` with
+  `attempts: 0`, while its other rules were served. It now also counts toward
+  its listeners' `attachedRoutes`.
+- **A match refused on its own is reported in the status too.** A query match,
+  a refused header match or a `RegularExpression` Sōzu cannot compile was
+  skipped with only a Warning Event, the route reading fully valid; it is now
+  listed in `PartiallyInvalid`.
+- **A route with no rule left reads `Accepted: False` / `UnsupportedValue`**,
+  including one whose only matches are refused that way, which used to read
+  `Accepted: True` while nothing of it was programmed. It no longer counts
+  toward `attachedRoutes`.
+- A `backendRef` problem is unchanged, whether the reference is unresolved or
+  asks for what Sōzu cannot do (several `backendRefs`, a single `weight: 0`):
+  `ResolvedRefs: False`, the route still `Accepted`, and no `PartiallyInvalid`.
+- **A value the controller does not know still rejects the whole route**
+  (`Accepted: False` / `UnsupportedValue`, as the Gateway API asks), whatever
+  its other rules, and now wherever it sits: a filter `type`, a header match
+  `type`, a `URLRewrite` or `RequestRedirect` path `type`, a redirect
+  `scheme` and a redirect `statusCode` did so already; a match's path `type`,
+  `method` or query `type` now do too. Only CRDs newer than the controller
+  can carry one. Its match is no longer guessed at: an unknown path type was
+  served as a prefix, an unknown method sent as a literal word; neither is
+  programmed now (`UnknownMatchValue`, a Warning Event).
+- **A `retry.backoff` still rejects the whole route** (`Accepted: False` /
+  `UnsupportedValue`, no `PartiallyInvalid`), whatever its other rules: the
+  Gateway API asks exactly that, on the route, of an implementation that
+  retries with no backoff. Its rule is not programmed, as before.
+
+Nothing to do unless something reads route status: an alert or a rollout
+check that treats `Accepted: False` as "something in this route is not
+served" should also look for `PartiallyInvalid`. To list the HTTPRoutes it
+affects after the upgrade:
+
+```sh
+kubectl get httproutes -A -o json | jq -r '.items[]
+  | select(any(.status.parents[]?.conditions[]?; .type == "PartiallyInvalid"))
+  | "\(.metadata.namespace)/\(.metadata.name)"'
+```
+
+---
+
 ## Gateway `spec.addresses` is checked
 
 A Gateway's `spec.addresses` used to be ignored without a word: the Gateway
@@ -377,13 +432,16 @@ honoured: Sōzu retries on every route the same way, whatever the route says —
 or timed-out backend connection only (plus an idempotent request whose idle backend connection was
 closed), up to 5 attempts, the first included — and never on a response status.
 
-- **A rule with `backoff`, or with `attempts: 0`, is no longer programmed.** The route reads
-  `Accepted: False` / `UnsupportedValue` and gets a `RetryUnsupported` Warning Event. The Gateway
-  API asks for exactly this status from an implementation that retries with no backoff, and
-  `attempts: 0` must disable retries, which Sōzu cannot do for one route. The requests that rule
-  matched now go to whichever other rule matches them, or get Sōzu's `404`. To serve it again,
-  remove `backoff`, or remove the `retry` block that holds `attempts: 0` (Sōzu's own retries then
-  apply, as they did before). A `RequestRedirect` rule is the exception for all but `backoff`:
+- **A rule with `backoff`, or with `attempts: 0`, is no longer programmed**, and the route gets a
+  `RetryUnsupported` Warning Event. With `backoff`, the route reads `Accepted: False` /
+  `UnsupportedValue` whatever its other rules: the Gateway API asks for exactly this status from
+  an implementation that retries with no backoff. `attempts: 0` must disable retries, which Sōzu
+  cannot do for one route: its rule is a dropped rule, told in `PartiallyInvalid` while another
+  rule of the route is served, `Accepted: False` / `UnsupportedValue` when none is
+  ([dropped rules](#a-route-with-dropped-rules-stays-accepted-partiallyinvalid)).
+  The requests that rule matched now go to whichever other rule matches them, or get Sōzu's
+  `404`. To serve it again, remove `backoff`, or remove the `retry` block that holds
+  `attempts: 0` (Sōzu's own retries then apply, as they did before). A `RequestRedirect` rule is the exception for all but `backoff`:
   Sōzu answers it without a backend, so it makes no retry, stays served with `attempts: 0`, and
   its `codes` and `attempts` are not reported.
 - **`codes`, and `attempts` of 1 or more, are reported**: a `RetryUnsupported` Warning Event, and
@@ -484,11 +542,14 @@ to be programmed whole, and Sōzu answered its redirect **without** the response
 edits: the `301`/`302`/`308` is Sōzu's own answer, and the frontend's response
 header edits apply only to a response a backend sends
 ([measured on 2.3.7](probes/redirect-response-headers_sozu-2.3.7_2026-12-03.txt),
-on both listeners and over HTTP/2). Such a rule is now refused instead
-(`Accepted: False` / `UnsupportedValue`, a `FilterUnsupported` Warning Event on
-the route) and **no longer programmed**: from the first reconcile after the
-upgrade, its requests get no redirect and fall to whatever else matches them —
-another rule or route, or Sōzu's `404`. The route's other rules keep routing.
+on both listeners and over HTTP/2). Such a rule is now refused instead (a
+`FilterUnsupported` Warning Event on the route, and a dropped rule:
+`PartiallyInvalid: True` / `UnsupportedValue` while another rule of the route
+is served, `Accepted: False` / `UnsupportedValue` when none is, see
+[dropped rules](#a-route-with-dropped-rules-stays-accepted-partiallyinvalid))
+and **no longer programmed**: from the first reconcile after the upgrade, its
+requests get no redirect and fall to whatever else matches them — another rule
+or route, or Sōzu's `404`. The route's other rules keep routing.
 A `ResponseHeaderModifier` that names no header asks for nothing and is not
 refused; a `RequestHeaderModifier` beside a redirect is programmed as before
 (no request is forwarded for it to edit). To list the routes this affects
@@ -664,14 +725,18 @@ back on the first entry.
 An HTTPRoute `RequestHeaderModifier` or `ResponseHeaderModifier` that names
 `Content-Length`, `Transfer-Encoding`, `Trailer`, `Connection`, `Keep-Alive`,
 `Proxy-Connection`, `TE` or `Upgrade`, in any case, in `set`, `add` or
-`remove`, or `Expect` in a request `set` or `add`, is now refused:
-`Accepted: False` / `UnsupportedValue`, a `FilterUnsupported` Warning Event,
-and the rule carrying it is no longer programmed. The route's other rules keep
-serving, and the requests that rule matched go to whatever else matches them
-on that hostname — a shorter prefix or `/` of the same route, another route or
-an Ingress — or get Sōzu's 404 when nothing does, until the entry is removed
-from the filter. Such an edit used to be programmed, and Sōzu writes it as
-given while it frames the body as it received it
+`remove`, or `Expect` in a request `set` or `add`, is now refused: a
+`FilterUnsupported` Warning Event, and the rule carrying it is no longer
+programmed, a dropped rule (`PartiallyInvalid: True` / `UnsupportedValue`
+while another rule of the route is served, `Accepted: False` /
+`UnsupportedValue` when none is, see
+[dropped rules](#a-route-with-dropped-rules-stays-accepted-partiallyinvalid)).
+The route's other rules keep serving, and the requests that rule matched go to
+whatever else matches them on that hostname — a shorter prefix or `/` of the
+same route, another route or an Ingress — or get Sōzu's 404 when nothing does,
+until the entry is removed from the filter. Such an edit used to be
+programmed, and Sōzu writes it as given while it frames the body as it
+received it
 ([measured on 2.3.7](probes/framing-headers_sozu-2.3.7_2026-12-03.txt)):
 
 - after a response `set Content-Length: 5` Sōzu still sends the whole body,

@@ -661,8 +661,9 @@ occurrences with a case-insensitive name comparison before appending the non-emp
 The two entries belong to one frontend configuration, not separate control-plane updates.
 
 A literal empty Gateway `set` or `add` value remains unrepresentable: the legacy wire encoding
-would delete it. The builder rejects the affected rule with `FilterUnsupported` and
-`Accepted=False` / `UnsupportedValue` instead of silently changing its meaning. The IR schema
+would delete it. The builder drops the affected rule with `FilterUnsupported` and
+`UnsupportedValue` (in `PartiallyInvalid`, or `Accepted=False` when the route has no other rule)
+instead of silently changing its meaning. The IR schema
 is unchanged; an older shadow containing the former append-only `set` is updated by replacing
 the frontend on the next reconcile.
 
