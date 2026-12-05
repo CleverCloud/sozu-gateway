@@ -71,8 +71,8 @@ all socket/kube-client I/O lives in `sozu-agent` and `controller`.
 One **singleton, global** reconcile — not per-object. Reflector caches for Ingress, IngressClass,
 Service, EndpointSlice, Secret (field-selected to `type=kubernetes.io/tls`) — and, when the
 Gateway API CRDs are present, GatewayClass, Gateway, HTTPRoute, ReferenceGrant (and the optional
-TCPRoute, UDPRoute, ListenerSet, BackendTLSPolicy, with ConfigMaps trimmed to `ca.crt` beside the
-last; BackendTLSPolicy alone is watched without the rest too) — each
+TCPRoute, UDPRoute, GRPCRoute, ListenerSet, BackendTLSPolicy, with ConfigMaps trimmed to `ca.crt`
+beside the last; BackendTLSPolicy alone is watched without the rest too) — each
 ping a single mpsc channel on any change (EndpointSlice pings are pre-filtered to services some
 route actually references, ConfigMap pings to those a policy names); a debounced
 (`SOZU_GW_DEBOUNCE_MS`) reconcile rebuilds the *entire* desired IR from the caches, diffs it
@@ -271,9 +271,9 @@ that shape.
 
 `crates/gateway-api` holds **kopium-generated** CRD types (v1.7.0 standard channel,
 `--schema=disabled`; regenerate per its README — do not hand-edit). The builder's
-[`gateway` module](crates/builder/src/gateway.rs) maps GatewayClass/Gateway/HTTPRoute through the
-**same** Service→pod-IP resolver and into the **same** IR as Ingress (a route and an Ingress to one
-Service share a cluster). `allowedRoutes.namespaces.from: Selector` is evaluated against a Namespace label
+[`gateway` module](crates/builder/src/gateway.rs) maps GatewayClass/Gateway/HTTPRoute/GRPCRoute
+through the **same** Service→pod-IP resolver and into the **same** IR as Ingress (a route and an
+Ingress to one Service share a cluster). `allowedRoutes.namespaces.from: Selector` is evaluated against a Namespace label
 index (a cluster-wide Namespace watch, labels only); a selector this build *cannot* evaluate still
 fails closed and is reported. Gateway listeners map to the static listeners by protocol and must
 declare the **advertised** ports (default `80`/`443`, `--exposure` — the Service's client-facing
@@ -344,6 +344,80 @@ reach the controller as flags the chart renders from the same values as Sōzu's 
 agent's settlements and evictions, and the failed-batch replay with its simulation
 (`translator::replay_if_exact`), treat verbs 66-69 as their plain siblings, under a key that
 carries the predicates. See [PROTOCOL.md §14](PROTOCOL.md).
+
+**GRPCRoute** ([`gateway/grpc.rs`](crates/builder/src/gateway/grpc.rs)) shares the HTTPRoute
+parent attachment (`attach_http_family_route`, the HTTPS deep-name certificate check
+`HostnameWithoutCertificate` included), backend resolution (`resolve_rule_backend`),
+header-match code (`header_matches` over `HeaderMatchSpec`, of several entries naming one header
+only the first read, its type included), filter parsing (a `GRPCRouteFilter` is read as the
+`HTTPRouteFilter` of the same type through their shared JSON, `as_rule_filters`, the rule's and its
+only backendRef's alike, so `parse_filters` checks them, framing headers included), its dropped
+rules (`DroppedRule`: a filter takes the rule out, a match Sōzu cannot hold is dropped, a header or
+method match type this build does not know rejects the route) and frontend emission, and its
+frontends go through the same arbitration and `lift_header_matches`: a method match is a path rule on `/service/method` (an `Exact` service and
+method an `Exact` path **named `POST`**, a service alone its prefix, a method alone or a
+`RegularExpression` a `REGEX_PATH` regex), each frontend carrying its `MethodShape`
+(`SourcedFrontend::grpc`), and `FrontendSource::Route`/`OwnerIdent` carry the kind, since an
+HTTPRoute and a GRPCRoute may share a name. **The two kinds are never merged on one Gateway
+listener**: routes attach oldest first (`claim_order`, both kinds in one pass), and a route sharing
+a name there that Sōzu would serve for both (one-label wildcards) with an attached route of the
+other kind is not attached to that parent (`kind_conflict`, `RouteKindConflict`, the GRPCRoute API's
+MAY-reject). A route holds a listener's hostnames as soon as one of its rules is programmed there,
+`Accepted: False` (a value this build does not know in another rule) or not, and `KindHolds` indexes exact names, wildcards and the
+parent each wildcard covers, so
+every lookup is a few map searches, never a scan of the other kind's names; they still meet on one
+Sōzu hostname through Gateways sharing an address, where the HTTPRoute order stays. **Plain GRPCRoute matches** keep the GRPCRoute order (service, then
+method characters; a `RegularExpression` below every `Exact` match it meets) only where Sōzu settles
+it in every order it holds them (`unsettled`): `POST` makes an exact method win over every
+method-less regex, a path regex longer than `/` wins over the root; a service alone over a method
+alone or a regex, two regexes, and any two on a hostname-less route (first-held list) are not, so
+`settle_plain_order` skips the lower (`GrpcMatchUnordered`), past 64 regex-shaped matches per
+hostname newest first (`GrpcRegexMatchLimit`) to keep the pairing linear. Header matches: a
+method alone and a `RegularExpression` compile to regexes, which Sōzu ranks below every header
+match deterministically, so a header match on them is refused (`GrpcMethodMatchRefused`); both
+passes weigh one GRPCRoute order (`MethodShape::rank`: exact service and method, service, method
+alone, regex, none), so a header match naming an `Exact` service is kept above them, as Sōzu serves
+it, and one naming no method, which they outrank, is skipped (`grpc_outranked`,
+`HeaderMatchOutranksRoute`). A
+`RegularExpression` side loses one leading `^` and one trailing `$` (the whole-segment match sets
+them) and is refused with any other anchor, found with the `regex-syntax` its `regex` builds on:
+one between the path's slashes never holds. **A rule nothing can serve keeps its matches**: an
+unresolvable backendRef (missing, another kind, no grant, a split or drain, none at all) or an
+`ExtensionRef` on the rule or any backendRef sends them to `sozu-gateway.unavailable`
+(`UNAVAILABLE_CLUSTER`, no backends: Sōzu's own `503`, gRPC `UNAVAILABLE`), reported
+`AnsweredUnavailable` beside the cause, `ResolvedRefs: False`, even beside a filter that takes the
+rule out (it is still a dropped rule, its matches answered `UNAVAILABLE`) — never left to another
+rule: a match of it that cannot be programmed at all (a header match on a method alone or a regex,
+a header or method match Sōzu refuses) leaves nothing of the route programmed on that parent
+(`grpc::attach_rule`/`settle_parent`, `UnavailableMatchRefused`), every rule of it then a dropped
+rule, so the parent reads `Accepted: False` / `UnsupportedValue` and counts toward no
+`attachedRoutes`; where a pass would skip such a match, its route is refused on that hostname
+instead, every rule of it there (`UnavailableMatchUnordered`, same status), whichever route's
+higher match caused the skip, and the hostname is settled again without it, from collision
+resolution on (`arbitrate_frontends`, which skips all of that when nothing answers `UNAVAILABLE`);
+a refusal can bring back a match it had skipped, which can skip another, so past
+`EXACT_REFUSAL_ROUNDS` (3) a hostname still refusing has every route answering `UNAVAILABLE` there
+refused. Holds are settled at attachment, before arbitration, so a route refused on a hostname
+there keeps its hostnames held (as a `RouteCollision` loser does); `attachedRoutes` is counted at
+attachment too, then uncounted for every parent arbitration takes `Accepted` away from
+(`GatewayBuildResults::attachments`), collision losers included, as the Gateway API counts only
+`Accepted` routes, and a parent drops each `AnsweredUnavailable` whose cause no match of it is
+still answered for (`SourcedFrontend::unavailable`). A rule a filter takes out tells whether a
+backend could serve it from the backendRef and the Service port alone
+(`gateway::rule_backend_servable`, a port without a ready pod counting), never by resolving its
+pods: it programs nothing, so it costs no more than its reference (a served rule still reads its
+Service's pods once per rule, as an HTTPRoute rule does). HTTPS listeners admit it; HTTP ones only with `--sozu-h2c-prior-knowledge`
+(`BuildConfig::h2c_prior_knowledge`), which the chart renders from the same
+`sozu.h2cPriorKnowledge` as Sōzu's listener option — never sent over the socket; off, a
+GRPCRoute is told `GrpcNeedsCleartextHttp2` only when no listener of its parent carries it, never
+when it is served over TLS (a permanent Warning on every route otherwise), and an HTTP listener
+whose `allowedRoutes.kinds` names GRPCRoute reads `Accepted: False` / `UnsupportedProtocol` and
+carries nothing, HTTPRoutes included, as the GRPCRoute API requires. The backend is
+spoken to in HTTP/2 whatever the port declares: a port without `kubernetes.io/h2c` gets a
+second cluster `namespace.service.port.h2c` (`add_service_route_as`), never `http2` flipped on
+the port's own cluster, which Ingresses and HTTPRoutes share; a `BackendTLSPolicy` on the port
+closes that variant, and the port's own cluster only when an Ingress or HTTPRoute reaches it
+(`backend_tls`, `grpc::port_cluster`).
 
 **Phase 3 — HTTPRoute filters.** `RequestHeaderModifier`/`ResponseHeaderModifier`,
 `RequestRedirect` (scheme, status, and hostname/path/port targets since 52cf36e) and
@@ -431,14 +505,14 @@ in (#80). The root `/` must stay Sōzu's native `Prefix "/"`: a root regex compe
 other regex and the last added wins (measured).
 
 The CRDs are **optional**, in two tiers: GatewayClass/Gateway/HTTPRoute/ReferenceGrant are
-*required* (any one missing ⇒ Ingress-only), TCPRoute/UDPRoute/ListenerSet/BackendTLSPolicy are
-*optional* (missing ⇒ no layer-4 routing, no ListenerSet to answer, or no policy to honour;
-everything else unaffected). BackendTLSPolicy is probed and watched **whatever the required tier
+*required* (any one missing ⇒ Ingress-only), TCPRoute/UDPRoute/GRPCRoute/ListenerSet/BackendTLSPolicy
+are *optional* (missing ⇒ no layer-4 or gRPC routing, no ListenerSet to answer, or no policy to
+honour; everything else unaffected). BackendTLSPolicy is probed and watched **whatever the required tier
 says**, since it closes the ports an Ingress proxies to as well; its ConfigMaps only with the
 required tier, by an instance that serves Gateways, since only status towards a Gateway reads them.
 `crd_served` reads **only a 404** as absent, so the RBAC grant must cover every probed kind: the
-v1.6.1 standard channel ships tcproutes/udproutes/listenersets/backendtlspolicies, and an
-ungranted probe answers **403**, which is fatal by design. **ListenerSets are never attached**:
+v1.6.1 standard channel ships tcproutes/udproutes/grpcroutes/listenersets/backendtlspolicies, and
+an ungranted probe answers **403**, which is fatal by design. **ListenerSets are never attached**:
 each one naming our Gateway is only refused in status ([`builder/src/listenerset.rs`](crates/builder/src/listenerset.rs)) — `NotAllowed` when
 the Gateway's `allowedListeners` does not admit it, `ListenersNotValid` (listeners
 `TooManyListeners`) when it does — and never reaches the IR. ListenerSet status is written by the
@@ -455,10 +529,13 @@ deployments never undo each other. Like a Gateway's, a ListenerSet's status is m
 other controllers wrote (`LISTENER_SET_CONDITIONS`, and `LISTENER_SET_LISTENER_CONDITIONS` for its
 listener entries) and is written only by a result built from its live generation. **A
 `BackendTLSPolicy` fails closed** ([`builder/src/backend_tls.rs`](crates/builder/src/backend_tls.rs)):
-Sōzu has no TLS to backends, so a targeted TCP Service port an Ingress or HTTPRoute proxies to
-keeps its frontends and loses its backends (Sōzu answers `503`, never cleartext). Closing goes by
-cluster: a single-backendRef TCPRoute sharing that port's cluster loses its backends too and is
-told, while a port only layer-4 routes reach, and a weighted TCPRoute/UDPRoute rule's own cluster
+Sōzu has no TLS to backends, so a targeted TCP Service port an Ingress, HTTPRoute or GRPCRoute
+proxies to keeps its frontends and loses its backends (Sōzu answers `503`, never cleartext).
+Closing goes by cluster: each cluster such a frontend names is emptied, a GRPCRoute's `.h2c`
+variant of the port (`grpc::port_cluster`) on its own and the port's own cluster when an Ingress
+or HTTPRoute (or a GRPCRoute to a `kubernetes.io/h2c` port) names it; a single-backendRef TCPRoute
+sharing a closed cluster loses its backends too and is told (beside only GRPCRoutes through the
+variant it keeps forwarding), while a port only layer-4 routes reach, and a weighted TCPRoute/UDPRoute rule's own cluster
 (which pools the port's endpoints but is no port's cluster), are left alone — the client's TLS
 crosses them intact; a UDP port is never closed. The policy's `status.ancestors` (per Gateway,
 `Accepted: False` always; a target covering no TCP port, or naming no port, closes nothing and is
@@ -485,8 +562,9 @@ match; a regex Sōzu cannot compile) is a builder `DroppedRule`, written as
 `PartiallyInvalid: True` / `UnsupportedValue` (message starting
 "Dropped Rule", bounded per rule shown) beside `Accepted: True`, and the route counts toward
 `attachedRoutes`; only a route whose every rule is dropped reads `Accepted: False` /
-`UnsupportedValue`. Matches are checked before the backend resolves, so a drop never depends on a
-Service existing. **A value the generated types read as an open enum's `Unknown` variant (or a
+`UnsupportedValue`. Matches are checked before the backend resolves, so an HTTPRoute drop never
+depends on a Service existing (a GRPCRoute's can, through its `UNAVAILABLE` answer: GRPCRoute
+paragraph). **A value the generated types read as an open enum's `Unknown` variant (or a
 redirect `statusCode` outside the CRD enum) rejects the whole route** (`DroppedRule::unknown_value`,
 `Accepted: False` / `UnsupportedValue`, no `PartiallyInvalid`), valid siblings or not, because
 every such field in v1.7.0 says so (`httproute_types.go`, e.g. the header match type, filter type,
@@ -502,8 +580,8 @@ conformance checks, so it stays a `ResolvedRefs` matter even though Sōzu, with 
 (#78), programs nothing for it; a weighted split or a `weight: 0` is no invalid reference (the
 API wants `ResolvedRefs: True` and the split or the `500`), and its `ResolvedRefs: False` /
 `BackendNotFound` is this controller's own deviation, kept as it was. Cross-object outcomes are
-not dropped rules either: a lost route key keeps its `RouteCollision` (`Accepted: False`, yet still counted in
-`attachedRoutes`, which is settled before collisions: a known deviation), and a header match
+not dropped rules either: a lost route key keeps its `RouteCollision` (`Accepted: False`, and uncounted from
+`attachedRoutes` once arbitration settles it, as the GRPCRoute paragraph says), and a header match
 `lift_header_matches` skips on a hostname is an Event only.
 The route writer is **generic over the route kind** (kopium emits one status triple per kind with no
 trait in common, so `RouteParents` is declared controller-side and implemented per kind) and keys a
@@ -513,7 +591,8 @@ into one whose `lastTransitionTime` then moves on every pass.
 `Problem`s also surface to users: as the detail in `False` condition messages, and as Warning
 **Events** on the owning Ingress/Gateway/route/ListenerSet ([`controller/src/events.rs`](crates/controller/src/events.rs),
 diffed against the previous pass so resyncs never flood etcd, each note clipped to the apiserver's
-1 KiB).
+1 KiB). Every `Problem` message is held to 900 bytes in `Display` already (`EVENT_NOTE_BUDGET`, on
+a character boundary), and the messages carrying long tenant pieces clip each piece first.
 
 **Conformance is documented, not claimed.** Every profile result the run log records is
 `failure` — not "partial", which upstream reserves for skipped tests or unexpected setup steps with
@@ -524,7 +603,7 @@ Sōzu 2.3.7 scores GATEWAY-HTTP **23/37 core, 2/3 extended**, TCP 17/19 and UDP 
 (2026-11-27); the v1.7.0 suite, run on 2026-12-01 with the 43 non-mesh extended features that have
 a test declared (an exploratory map whose extended column counts what works, not what is claimed),
 scores core HTTP **23/40**, TCP 18/20 and UDP 18/21, and TLS 12/21 and GRPC 11/17 on Gateway-level
-tests only (TLSRoute and GRPCRoute are not implemented, and one TLS pass is vacuous) — full run
+tests only (TLSRoute is not implemented, nor was GRPCRoute then, and one TLS pass is vacuous) — full run
 log, per-test attribution and reproduction in
 [docs/E2E-RESULTS.md](docs/E2E-RESULTS.md) §6, reports in [docs/conformance/](docs/conformance/)
 (immutable, one file per run). Rows 2–4 of that log predate the `Selector` implementation, when
@@ -532,8 +611,8 @@ the suite **aborted in setup** because `NamespacesMustBeReady` demands every bas
 `Programmed: True` and one of them uses `from: Selector`; those rows are conditioned and must
 never be quoted bare. The HTTP profile **cannot fully pass** on Sōzu (no per-request weighted
 splits; no HTTP 500, which eight v1.7.0 core tests need; header matches Sōzu can only order by
-insertion are refused — HTTPRouteHeaderMatching loses three of its matches; query matching is only
-an extended test), so don't chase the "Conformant" badge — and don't read the recorded failures as
+insertion are refused — HTTPRouteHeaderMatching loses three of its matches, and its GATEWAY-GRPC
+twin GRPCRouteHeaderMatching the same three; query matching is only an extended test), so don't chase the "Conformant" badge — and don't read the recorded failures as
 regressions.
 `GatewayClass.status.supportedFeatures` (`status.rs`, `CLAIMS`) lists only features whose
 **every** test passed in a recorded run (the v1.7.0 run of 2026-12-01), each only on a deployment
@@ -579,8 +658,8 @@ changes.
   `targetPort` a slice carrying that port alone, which a name-blind fallback would feed to every
   port of the Service.
 - **A backend port's `appProtocol` is read on HTTP routes only** (GEP-1911), at the Ingress and
-  HTTPRoute call sites — never inside the shared `add_service_route`, which TCPRoute/UDPRoute use
-  (a layer-4 route to a TLS port is passthrough). An HTTP route's port *number* resolves to the
+  HTTPRoute/GRPCRoute call sites (`resolve_rule_backend`) — never inside the shared
+  `add_service_route`, which TCPRoute/UDPRoute use (a layer-4 route to a TLS port is passthrough). An HTTP route's port *number* resolves to the
   Service's TCP entry wherever it is listed, else to the first entry carrying the number
   (`PortRef::HttpNumber`); a layer-4 route's port resolves only to the entry of its own protocol,
   TCP for a TCPRoute, UDP for a UDPRoute (`PortRef::L4Number`): a number exposed only over another
@@ -599,7 +678,8 @@ changes.
   Ingress get a Warning Event, but the rule is **still programmed as before** (cleartext
   HTTP/1.1) — dropping its match would let
   another rule answer it (`/ws` falling to `/`). No empty-cluster `503` either: every other invalid
-  backendRef drops its match today, and #78 tracks a native error answer — except a port a
+  HTTPRoute or Ingress backendRef drops its match today (a GRPCRoute's is answered from the
+  backend-less `sozu-gateway.unavailable`, Gateway API section), and #78 tracks a native error answer — except a port a
   `BackendTLSPolicy` targets, which keeps its match and is programmed with no backends, so Sōzu
   answers `503` (the policy forbids cleartext; Gateway API section). Every other value keeps
   HTTP/1.1.

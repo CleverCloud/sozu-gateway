@@ -20,6 +20,9 @@
 //! serves (`v1alpha3` is declared there, not served); the v1.6.1 bundle
 //! generates the very same type.
 //!
+//! `GRPCRoute` declares `v1` alone, served and stored since Gateway API v1.1;
+//! the v1.6.1 bundle generates the very same type.
+//!
 //! The modules are generated code; lints are relaxed on them so the rest of the
 //! workspace can keep `clippy -D warnings`.
 #![forbid(unsafe_code)]
@@ -30,6 +33,8 @@ pub mod backendtlspolicy;
 pub mod gateway;
 #[allow(clippy::all, non_snake_case)]
 pub mod gatewayclass;
+#[allow(clippy::all, non_snake_case)]
+pub mod grpcroute;
 #[allow(clippy::all, non_snake_case)]
 pub mod httproute;
 #[allow(clippy::all, non_snake_case)]
@@ -44,6 +49,7 @@ pub mod udproute;
 pub use backendtlspolicy::{BackendTlsPolicy, BackendTlsPolicySpec, BackendTlsPolicyStatus};
 pub use gateway::{Gateway, GatewaySpec, GatewayStatus};
 pub use gatewayclass::{GatewayClass, GatewayClassSpec, GatewayClassStatus};
+pub use grpcroute::{GrpcRoute, GrpcRouteSpec, GrpcRouteStatus};
 pub use httproute::{HttpRoute, HttpRouteSpec, HttpRouteStatus};
 pub use listenerset::{ListenerSet, ListenerSetSpec, ListenerSetStatus};
 pub use referencegrant::{ReferenceGrant, ReferenceGrantSpec};

@@ -37,7 +37,7 @@ still contribute to convergence time.
 
 ## Features
 
-**Ingress** and **Gateway API** (`GatewayClass` / `Gateway` / `HTTPRoute` / `TCPRoute` / `UDPRoute` /
+**Ingress** and **Gateway API** (`GatewayClass` / `Gateway` / `HTTPRoute` / `GRPCRoute` / `TCPRoute` / `UDPRoute` /
 `ReferenceGrant`, with `Accepted` / `Programmed` / `ResolvedRefs` / `PartiallyInvalid` status) routing through one shared
 IR; exact + wildcard hosts; `Prefix` / `Exact` / regex paths; TLS termination from Secrets with SNI
 and zero-gap rotation; pod-IP backends from `EndpointSlice`s; HTTPRoute filters (header edits,
@@ -100,7 +100,7 @@ The controller is configured entirely through the Helm chart
 | `sozu.maxBuffers` | `20000` | Buffers per Sōzu worker: two per open HTTP/1 connection or TCP session, idle keep-alives included, so those reach each worker's 10,000-connection limit. An HTTP/2 connection holds one plus two per stream slot it has allocated, finished slots kept for reuse. Buffer-pool memory up to `maxBuffers × 16 KiB` per worker, with TLS and runtime headroom on top, plus Sōzu 2.3's replay captures (up to ~16.8 MB allocated per worker) and HTTP/2 receive windows (~6.25 MiB per stalled upload at 100 streams) |
 | `sozu.maxConnectionsPerIp` | `0` | Default cap on simultaneous connections from one client IP to one Service port, per worker (`0` = unlimited); a Service overrides it with `sozu.io/max-connections-per-ip`. Never applied to a UDPRoute |
 | `sozu.healthCheck.mode` | `"off"` | `"tcp"` turns an active TCP-connect health check on for every Service port entry not routed over UDP, which then leaves a backend that stops accepting out of rotation; a Service opts out or retunes it with the `sozu.io/health-check*` annotations. Each worker of each replica probes every backend. [Details](docs/features.md#annotations) |
-| `sozu.h2cPriorKnowledge` | `false` | Serve cleartext HTTP/2 to clients that open with the HTTP/2 preface (prior knowledge, how gRPC speaks without TLS) on every HTTP listener; other clients stay on HTTP/1.x. A client that sends nothing is then closed at the request timeout without a `408`. Also decides whether GatewayClass status claims `HTTPRouteBackendProtocolH2C`. Needs Sōzu ≥ 2.3.4, as the whole chart does (`image.sozu.tag`). [Details](docs/UPGRADING.md#cleartext-http2-by-prior-knowledge-opt-in) |
+| `sozu.h2cPriorKnowledge` | `false` | Serve cleartext HTTP/2 to clients that open with the HTTP/2 preface (prior knowledge, how gRPC speaks without TLS) on every HTTP listener, which then admits GRPCRoutes (off, they are served on HTTPS listeners only); other clients stay on HTTP/1.x. A client that sends nothing is then closed at the request timeout without a `408`. Also decides whether GatewayClass status claims `HTTPRouteBackendProtocolH2C`. Needs Sōzu ≥ 2.3.4, as the whole chart does (`image.sozu.tag`). [Details](docs/UPGRADING.md#cleartext-http2-by-prior-knowledge-opt-in) |
 | `sozu.timeouts.connect` | `2` | Seconds Sōzu waits for a backend to accept, on the HTTP/HTTPS listeners, before backing it off and failing the request over to another backend (`503` once every attempt fails). Below Sōzu's own 3 so a silent backend costs each request less; TCPRoute is not affected |
 
 A few behaviours worth knowing:

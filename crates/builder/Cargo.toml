@@ -28,6 +28,10 @@ sozu-command-lib = { workspace = true }
 # the accepted grammar is the same;
 # tests/sozu_lock_pins.rs fails if a lock refresh moves it (or regex-syntax).
 regex = "1"
+# The parser `regex` builds on, to find an anchor in a GRPCRoute
+# `RegularExpression` that would never hold inside the path rule it is placed
+# in. The lock holds it at the version `regex` itself uses (checked there too).
+regex-syntax = "0.8"
 # A `tls.key` is parsed by Sōzu with `rustls_pki_types::PrivateKeyDer`,
 # loaded with the ring provider (the image is built `crypto-ring`), and paired
 # with `tls.crt` by `CertifiedKey::keys_match` (webpki parses the leaf). The

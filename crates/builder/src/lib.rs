@@ -18,8 +18,8 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::PrivateKeyDer;
 use serde::Serialize;
 use sozu_gw_gateway_api::{
-    BackendTlsPolicy, Gateway, GatewayClass, HttpRoute, ListenerSet, ReferenceGrant, TcpRoute,
-    UdpRoute,
+    BackendTlsPolicy, Gateway, GatewayClass, GrpcRoute, HttpRoute, ListenerSet, ReferenceGrant,
+    TcpRoute, UdpRoute,
 };
 use sozu_gw_ir as ir;
 
@@ -30,6 +30,7 @@ mod selector;
 pub use backend_tls::{
     policy_names_config_map, BackendTlsPolicyResult, PolicyAncestorResult, CA_CERTIFICATE_KEY,
 };
+pub use gateway::grpc::MAX_GRPC_REGEX_MATCHES_PER_HOSTNAME;
 pub use gateway::{
     AddressType, DroppedRule, GatewayClassResult, GatewayResult, ListenerStatus, RequestedAddress,
     RouteKind, RouteParentResult, RouteResult,
@@ -135,6 +136,13 @@ pub struct BuildConfig {
     /// What Sōzu does to request headers before it routes, which a header
     /// match must not test.
     pub sozu_request_headers: SozuRequestHeaders,
+    /// Whether Sōzu's HTTP listeners serve cleartext HTTP/2 to a client that
+    /// opens with the HTTP/2 preface (`h2c_prior_knowledge`, Sōzu ≥ 2.3.4):
+    /// the chart renders this flag and that listener option from the same
+    /// value, `sozu.h2cPriorKnowledge`, and the option is never sent over the
+    /// command socket. A gRPC client without TLS speaks nothing else, so an
+    /// HTTP listener admits GRPCRoutes only when it is on.
+    pub h2c_prior_knowledge: bool,
 }
 
 /// The controller-wide health-check default: the `--default-health-check` and
@@ -371,6 +379,8 @@ impl Default for BuildConfig {
             ],
             health_check: HealthCheckDefault::default(),
             sozu_request_headers: SozuRequestHeaders::default(),
+            // Off, as the chart's `sozu.h2cPriorKnowledge` defaults.
+            h2c_prior_knowledge: false,
         }
     }
 }
@@ -414,6 +424,9 @@ pub struct Inputs {
     /// `caCertificateRefs` names, which decides its `ResolvedRefs` status; the
     /// controller keeps that key alone.
     pub config_maps: Vec<Arc<ConfigMap>>,
+    /// Optional like the layer-4 kinds: empty when the GRPCRoute CRD is not
+    /// served.
+    pub grpc_routes: Vec<Arc<GrpcRoute>>,
 }
 
 /// A problem found while building one Ingress. Surfaced for status + logging;
@@ -635,6 +648,32 @@ pub enum Problem {
         port: i32,
         layer4: bool,
     },
+    /// A GRPCRoute's backend Service port declares an `appProtocol` Sōzu
+    /// cannot speak gRPC to: `kubernetes.io/wss`, which needs TLS to the
+    /// backend, which Sōzu has none of. Reported only, as
+    /// [`Problem::UnsupportedAppProtocol`] is for an HTTP route and for the
+    /// same reason: the rule stays programmed, cleartext HTTP/2 to that port.
+    /// The parent reads `ResolvedRefs: False` / `UnsupportedProtocol`.
+    UnsupportedGrpcAppProtocol {
+        service: String,
+        port: i32,
+        app_protocol: String,
+    },
+    /// An HTTP listener of this gateway would admit GRPCRoutes, but its Sōzu
+    /// listener does not serve cleartext HTTP/2 by prior knowledge (the
+    /// chart's `sozu.h2cPriorKnowledge`, off by default), and a gRPC client
+    /// without TLS speaks nothing else: Sōzu answers its HTTP/2 preface with
+    /// a `400`. The listener does not list GRPCRoute among its kinds, so a
+    /// GRPCRoute is not attached there (`NotAllowedByListeners`), and is told
+    /// so when no other listener of its parent carries it and the route
+    /// shares a hostname with this one. A listener whose
+    /// `allowedRoutes.kinds` asks for GRPCRoute reads `Accepted: False` /
+    /// `UnsupportedProtocol`, as the Gateway API asks of a listener that
+    /// cannot serve gRPC without TLS, and `ResolvedRefs: False` /
+    /// `InvalidRouteKinds`; it carries no route, whatever else it asks for.
+    GrpcNeedsCleartextHttp2 {
+        listener: String,
+    },
     /// A listener declares a `(port, protocol)` pair this gateway does not
     /// expose. The port is the client-visible one — the Service's port, not the
     /// pod bind — and only the exposed set can carry traffic, because the
@@ -759,6 +798,105 @@ pub enum Problem {
     HeaderMatchRefused {
         header: String,
         reason: String,
+    },
+    /// A GRPCRoute method match this gateway cannot honour as written: an
+    /// `Exact` service or method holding a `/` (which would no longer name one
+    /// segment of the `/service/method` path gRPC requests carry), a
+    /// `RegularExpression` Sōzu cannot compile, or a match type this build
+    /// does not know. The match is dropped — widening it would serve requests
+    /// it does not select — and the route's other matches still program, the
+    /// match listed in `PartiallyInvalid` ([`DroppedRule`]), but for a type
+    /// this build does not know, which rejects the route; on a rule answered
+    /// `UNAVAILABLE`, the route is refused instead
+    /// ([`Problem::UnavailableMatchRefused`]).
+    GrpcMethodMatchRefused {
+        /// The match as written: `service/method`, either side possibly empty.
+        method: String,
+        reason: String,
+    },
+    /// A GRPCRoute rule nothing can serve as asked: none of its backendRefs
+    /// can be served (a missing Service or port, a kind other than Service, a
+    /// cross-namespace reference no ReferenceGrant allows, a weighted split
+    /// or a drain Sōzu cannot express, none at all), or it carries an
+    /// `ExtensionRef` filter, which this controller does not resolve and the
+    /// Gateway API forbids skipping. Its matches are kept and sent to a
+    /// cluster without backends, which Sōzu answers itself with `503`, read
+    /// by a gRPC client as `UNAVAILABLE` — what the GRPCRoute API asks for a
+    /// call to an invalid backend — rather than dropped, which would hand
+    /// those calls to another rule. The cause is reported beside it. Where
+    /// Sōzu could not keep such a match in the GRPCRoute order, the route is
+    /// refused on that hostname instead
+    /// ([`Problem::UnavailableMatchUnordered`]), and where such a match
+    /// cannot be programmed at all, everywhere
+    /// ([`Problem::UnavailableMatchRefused`]). Reported once per cause: a
+    /// parent left with no match answered `UNAVAILABLE` for this cause (each
+    /// refused, or beaten to its key by another route's match) is not told
+    /// this.
+    AnsweredUnavailable {
+        cause: &'static str,
+    },
+    /// This route and an older one of the other HTTP-family kind (an
+    /// HTTPRoute and a GRPCRoute) attach to one Gateway listener, and their
+    /// hostnames there intersect at `hostname`. The Gateway API forbids
+    /// merging the two kinds' rules, and Sōzu would hold them in one route
+    /// table, so it lets an implementation accept one of the two: the older,
+    /// by `creationTimestamp`, then `namespace/name`. This route is not
+    /// attached to that parent (`Accepted: False`), and `winner` keeps it.
+    RouteKindConflict {
+        listener: String,
+        hostname: String,
+        /// `Kind namespace/name`.
+        winner: String,
+    },
+    /// A plain GRPCRoute match on `hostname` that `route`, a match the
+    /// GRPCRoute order ranks higher, can meet on one call, to another backend
+    /// or with other filters, and Sōzu would not serve those calls to `route`
+    /// in every order it may hold the two (see `grpc::settle_plain_order`).
+    /// The match is skipped on that hostname rather than allowed to take
+    /// `route`'s calls whenever the order goes its way.
+    GrpcMatchUnordered {
+        hostname: String,
+        method_match: String,
+        route: String,
+        reason: &'static str,
+    },
+    /// A GRPCRoute match answered `UNAVAILABLE` ([`Problem::AnsweredUnavailable`])
+    /// that Sōzu would not keep in the GRPCRoute order on `hostname`: a match
+    /// to a backend would be skipped there (`cause`, what that skip reads).
+    /// Skipping this one would hand the calls it answers to a broader match,
+    /// which the GRPCRoute API forbids for an invalid backend or an
+    /// unresolved filter, so the route is not served on that hostname at all
+    /// (`Accepted: False`, `UnsupportedValue`), its other rules there
+    /// included.
+    UnavailableMatchUnordered {
+        hostname: String,
+        cause: String,
+    },
+    /// A match of a GRPCRoute rule answered `UNAVAILABLE`
+    /// ([`Problem::AnsweredUnavailable`], `cause`) that cannot be programmed
+    /// at all (`refusal`): a header match on a method named alone or a
+    /// `RegularExpression`, which Sōzu would serve above the higher matches
+    /// of its hostname, or a header or method match Sōzu cannot hold. On a
+    /// rule to a backend such a match is skipped and the rule's other matches
+    /// program; this one would then hand the calls it answers to a broader
+    /// match, of this route or another, which the GRPCRoute API forbids for an
+    /// invalid backend or an unresolved filter. So nothing of the route is
+    /// programmed on that parent, every rule of it listed as dropped
+    /// (`Accepted: False`, `UnsupportedValue`), and it holds no hostname
+    /// there.
+    UnavailableMatchRefused {
+        cause: &'static str,
+        /// The match and why it cannot be programmed.
+        refusal: String,
+    },
+    /// More than `limit` GRPCRoute matches compiled to regexes (a method
+    /// named alone, a `RegularExpression`) target `hostname` on one listener.
+    /// The first `limit` in the arbitration order — oldest route, then
+    /// `namespace/name`, then rule order — are weighed and programmed as
+    /// usual; this one is past them and skipped on that hostname.
+    GrpcRegexMatchLimit {
+        hostname: String,
+        limit: usize,
     },
     /// Keeping Gateway API precedence for this header match on `hostname`
     /// would take more than `limit` lifted frontends there (see
@@ -955,6 +1093,8 @@ impl Problem {
             Problem::UnsupportedProtocol { .. } => "UnsupportedProtocol",
             Problem::UnsupportedAppProtocol { .. } => "UnsupportedAppProtocol",
             Problem::BackendTlsPolicyUnsupported { .. } => "BackendTlsPolicyUnsupported",
+            Problem::UnsupportedGrpcAppProtocol { .. } => "UnsupportedAppProtocol",
+            Problem::GrpcNeedsCleartextHttp2 { .. } => "GrpcNeedsCleartextHttp2",
             Problem::PortNotExposed { .. } => "PortNotExposed",
             Problem::ListenerPortNotOwned { .. } => "ListenerPortNotOwned",
             Problem::L4RouteConflict { .. } => "L4RouteConflict",
@@ -967,6 +1107,13 @@ impl Problem {
             Problem::QueryMatchUnsupported => "QueryMatchUnsupported",
             Problem::UnknownMatchValue { .. } => "UnknownMatchValue",
             Problem::HeaderMatchRefused { .. } => "HeaderMatchRefused",
+            Problem::GrpcMethodMatchRefused { .. } => "GrpcMethodMatchRefused",
+            Problem::AnsweredUnavailable { .. } => "AnsweredUnavailable",
+            Problem::RouteKindConflict { .. } => "RouteKindConflict",
+            Problem::GrpcMatchUnordered { .. } => "GrpcMatchUnordered",
+            Problem::UnavailableMatchUnordered { .. } => "UnavailableMatchUnordered",
+            Problem::UnavailableMatchRefused { .. } => "UnavailableMatchRefused",
+            Problem::GrpcRegexMatchLimit { .. } => "GrpcRegexMatchLimit",
             Problem::HeaderMatchPrecedenceLimit { .. } => "HeaderMatchPrecedenceLimit",
             Problem::HeaderMatchLimit { .. } => "HeaderMatchLimit",
             Problem::HeaderMatchOutranksRoute { .. } => "HeaderMatchOutranksRoute",
@@ -1000,7 +1147,8 @@ impl Problem {
             | Problem::ClientCertificateValidationUnsupported { listener, .. }
             | Problem::CACertificateRefInvalid { listener, .. }
             | Problem::CACertificateRefNotResolved { listener, .. }
-            | Problem::NoValidCACertificate { listener } => Some(listener),
+            | Problem::NoValidCACertificate { listener }
+            | Problem::GrpcNeedsCleartextHttp2 { listener } => Some(listener),
             Problem::InvalidHostname { listener, .. }
             | Problem::CertificateNameClaimed { listener, .. } => listener.as_deref(),
             _ => None,
@@ -1158,12 +1306,35 @@ fn claimed_names_message(secret: &str, names: &[ClaimedName]) -> String {
     clip(&message, CLAIMED_NAMES_MESSAGE_BUDGET).into_owned()
 }
 
+/// The most any [`Problem`] message takes, in bytes. Every message is an
+/// Event note, refused past 1 kB and then never retried (see
+/// [`CLAIMED_NAMES_MESSAGE_BUDGET`], the same budget), and many carry
+/// tenant-chosen pieces — a GRPCRoute service or method takes up to 1024
+/// bytes, a regex as many — so the whole message is bounded, whatever its
+/// pieces. Messages built from long pieces clip each first
+/// ([`MESSAGE_PIECE`]), so that no one of them crowds out the rest.
+const EVENT_NOTE_BUDGET: usize = CLAIMED_NAMES_MESSAGE_BUDGET;
+
+/// The most one tenant-chosen piece of a [`Problem`] message takes, in bytes
+/// (a match, a hostname, a route's `Kind namespace/name`).
+const MESSAGE_PIECE: usize = 200;
+
 /// Human one-liner carrying the *detail* (which Secret, which Service, which
 /// port) — what status condition messages and Events show to users, so they
-/// can self-diagnose without controller log access.
+/// can self-diagnose without controller log access — within
+/// [`EVENT_NOTE_BUDGET`].
 impl std::fmt::Display for Problem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
+        f.write_str(&clip(&Unbounded(self).to_string(), EVENT_NOTE_BUDGET))
+    }
+}
+
+/// A [`Problem`]'s message before [`EVENT_NOTE_BUDGET`] bounds it.
+struct Unbounded<'a>(&'a Problem);
+
+impl std::fmt::Display for Unbounded<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
             Problem::SecretNotFound { secret } => write!(f, "TLS Secret {secret:?} not found"),
             Problem::TlsEntryWithoutSecret => {
                 write!(f, "Ingress TLS entry has no secretName; its hosts stay plain HTTP")
@@ -1318,6 +1489,22 @@ impl std::fmt::Display for Problem {
                  programmed with no backends rather than sent cleartext HTTP, and this route \
                  shares it, so its connections are closed"
             ),
+            Problem::UnsupportedGrpcAppProtocol {
+                service,
+                port,
+                app_protocol,
+            } => write!(
+                f,
+                "Service {service:?} port {port} declares appProtocol {app_protocol:?}, which \
+                 needs TLS to the backend, and Sōzu cannot open TLS to a backend; the GRPCRoute \
+                 still sends it cleartext HTTP/2"
+            ),
+            Problem::GrpcNeedsCleartextHttp2 { listener } => write!(
+                f,
+                "listener {listener} is an HTTP listener, and this gateway does not serve \
+                 cleartext HTTP/2 by prior knowledge on it (chart value sozu.h2cPriorKnowledge), \
+                 which gRPC without TLS needs; GRPCRoutes are not admitted there"
+            ),
             Problem::PortNotExposed {
                 listener,
                 declared,
@@ -1367,9 +1554,10 @@ impl std::fmt::Display for Problem {
             Problem::ZeroWeightBackendUnsupported { service } => write!(
                 f,
                 "backendRef {service:?} with weight 0 is its rule's only backendRef, so the rule \
-                 must forward nothing, which it cannot be programmed to do (an HTTPRoute would \
-                 need a 500 Sōzu cannot answer; a TCPRoute or UDPRoute drains only with several \
-                 backendRefs); the rule was skipped"
+                 must forward nothing, which Sōzu cannot do as asked (an HTTPRoute would need a \
+                 500 Sōzu cannot answer, a GRPCRoute's calls are answered UNAVAILABLE instead; a \
+                 TCPRoute or UDPRoute drains only with several backendRefs); the rule does not \
+                 route to it"
             ),
             Problem::TimeoutsUnsupported => {
                 write!(f, "rule.timeouts has no Sōzu equivalent; the rule routes without it")
@@ -1412,6 +1600,65 @@ impl std::fmt::Display for Problem {
             Problem::HeaderMatchRefused { header, reason } => write!(
                 f,
                 "header match on {header:?} cannot be honoured ({reason}); the match was skipped"
+            ),
+            Problem::GrpcMethodMatchRefused { method, reason } => write!(
+                f,
+                "gRPC method match {:?} cannot be honoured ({}); the match was skipped",
+                clip(method, MESSAGE_PIECE),
+                clip(reason, 2 * MESSAGE_PIECE)
+            ),
+            Problem::AnsweredUnavailable { cause } => write!(
+                f,
+                "the rule cannot be served as asked: {cause}; its matches are answered \
+                 UNAVAILABLE (an HTTP 503 from Sōzu) rather than left to another rule"
+            ),
+            Problem::RouteKindConflict {
+                listener,
+                hostname,
+                winner,
+            } => write!(
+                f,
+                "{}, older, is attached to listener {} for hostnames this route's intersect \
+                 ({}); HTTPRoute and GRPCRoute rules are never merged on one listener, so this \
+                 route is not attached to it",
+                clip(winner, 2 * MESSAGE_PIECE),
+                clip(listener, MESSAGE_PIECE),
+                clip(hostname, MESSAGE_PIECE)
+            ),
+            Problem::GrpcMatchUnordered {
+                hostname,
+                method_match,
+                route,
+                reason,
+            } => write!(
+                f,
+                "gRPC match {} on {} was skipped: {} ranks higher for calls both match, and \
+                 {reason}",
+                clip(method_match, MESSAGE_PIECE),
+                clip(hostname, MESSAGE_PIECE),
+                clip(route, 2 * MESSAGE_PIECE)
+            ),
+            Problem::UnavailableMatchUnordered { hostname, cause } => write!(
+                f,
+                "this route is not served on {}: a match it answers UNAVAILABLE cannot be kept \
+                 in the GRPCRoute order there, and skipping it would hand its calls to a \
+                 broader match ({})",
+                clip(hostname, MESSAGE_PIECE),
+                clip(cause, 3 * MESSAGE_PIECE)
+            ),
+            Problem::UnavailableMatchRefused { cause, refusal } => write!(
+                f,
+                "this route serves nothing here: a rule of it cannot be served as asked ({cause}), \
+                 so its matches would be answered UNAVAILABLE, but one of them cannot be \
+                 programmed ({}), and skipping it would hand the calls it answers to a broader \
+                 match",
+                // With the fixed text and the longest cause, within budget.
+                clip(refusal, 5 * MESSAGE_PIECE / 2)
+            ),
+            Problem::GrpcRegexMatchLimit { hostname, limit } => write!(
+                f,
+                "more than {limit} gRPC method-alone or RegularExpression matches target \
+                 {hostname}; this one, past the first {limit} by route age, was skipped there"
             ),
             Problem::HeaderMatchPrecedenceLimit { hostname, limit } => write!(
                 f,
@@ -2353,6 +2600,19 @@ impl HttpBackendProtocol {
         }
     }
 
+    /// [`Self::problem`] for a GRPCRoute, which speaks HTTP/2 to the port
+    /// whatever it declares: the same refusal, told as what it sends.
+    pub(crate) fn grpc_problem(&self, service: &str) -> Option<Problem> {
+        match self {
+            Self::Unsupported { port, app_protocol } => Some(Problem::UnsupportedGrpcAppProtocol {
+                service: service.to_string(),
+                port: *port,
+                app_protocol: app_protocol.clone(),
+            }),
+            Self::Http1 | Self::H2c => None,
+        }
+    }
+
     /// Apply the protocol to the cluster an HTTP route resolved to.
     ///
     /// Only ever turns `http2` on; [`add_service_route`] creates the cluster
@@ -2623,11 +2883,39 @@ pub(crate) fn add_service_route(
     port_ref: &PortRef,
     problems: &mut Vec<Problem>,
 ) -> Result<(String, bool), Problem> {
+    add_service_route_as(
+        index, clusters, backends, referenced, namespace, service, port_ref, None, problems,
+    )
+}
+
+/// [`add_service_route`], with `variant` appended to the cluster id
+/// (`namespace.service.port.variant`) when given: a second cluster over the
+/// same Service port and pod addresses, for a route that has to reach them
+/// in another protocol than the port's own clusters do (a GRPCRoute's
+/// HTTP/2 to a port that does not declare `kubernetes.io/h2c`). Namespace and
+/// Service names are DNS labels, without a dot, so a variant id never spells
+/// another Service port's.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_service_route_as(
+    index: &Index,
+    clusters: &mut BTreeMap<String, ir::Cluster>,
+    backends: &mut BTreeMap<String, ir::Backend>,
+    referenced: &mut BTreeSet<String>,
+    namespace: &str,
+    service: &str,
+    port_ref: &PortRef,
+    variant: Option<&str>,
+    problems: &mut Vec<Problem>,
+) -> Result<(String, bool), Problem> {
     // Recorded before resolution, success or failure alike: an EndpointSlice
     // appearing later for a still-broken target must read as relevant.
     referenced.insert(format!("{namespace}/{service}"));
     let (cluster_id, _port, addrs) =
         resolve_backends(index, namespace, service, port_ref, problems)?;
+    let cluster_id = match variant {
+        Some(variant) => format!("{cluster_id}.{variant}"),
+        None => cluster_id,
+    };
     let svc = index
         .services
         .get(&(namespace.to_string(), service.to_string()))
@@ -2743,18 +3031,21 @@ fn unique_truncated_hmacs(key: &str, backend_ids: &[String], bytes: usize) -> Ve
 
 /// Where an HTTP(S) frontend came from, so a route-key collision can be
 /// reported on the losing object's own result.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum FrontendSource {
     Ingress {
         namespace: String,
         name: String,
     },
-    /// An HTTPRoute rule, attributed to one (route, parentRef) pair —
-    /// collision problems land on that parent's [`RouteParentResult`]. The
-    /// parentRef's `sectionName`/`port` are part of the identity: a route may
-    /// carry several parentRefs to the *same* Gateway, and the collision must
-    /// land on the one that produced the losing frontend.
-    HttpRoute {
+    /// An HTTPRoute or GRPCRoute rule, attributed to one (route, parentRef)
+    /// pair — collision problems land on that parent's
+    /// [`RouteParentResult`]. The parentRef's `sectionName`/`port` are part of
+    /// the identity: a route may carry several parentRefs to the *same*
+    /// Gateway, and the collision must land on the one that produced the
+    /// losing frontend. The kind is too: an HTTPRoute and a GRPCRoute may
+    /// share a namespace and a name.
+    Route {
+        kind: RouteKind,
         namespace: String,
         name: String,
         gateway_namespace: String,
@@ -2765,9 +3056,17 @@ pub(crate) enum FrontendSource {
 }
 
 /// An IR frontend paired with its source, carried until collision resolution.
+#[derive(Clone)]
 pub(crate) struct SourcedFrontend {
     pub(crate) frontend: ir::Frontend,
     pub(crate) source: FrontendSource,
+    /// The GRPCRoute method match it compiles, which the GRPCRoute order
+    /// weighs; `None` for every other kind.
+    pub(crate) grpc: Option<gateway::grpc::MethodShape>,
+    /// Why its GRPCRoute rule is answered `UNAVAILABLE`, the `cause` of the
+    /// [`Problem::AnsweredUnavailable`] its parent reports; `None` for a
+    /// frontend to a backend, and for every other kind.
+    pub(crate) unavailable: Option<&'static str>,
 }
 
 /// The route identity Sōzu keys on — the exact string its frontend map uses
@@ -2845,21 +3144,32 @@ pub(crate) fn owner_claim(
 }
 
 /// `(kind, namespace, name)` — a source object's identity, kind distinguishing
-/// an Ingress from an HTTPRoute or a Gateway so two of different kinds sharing
-/// a name are still separate owners. The kind is the last tie-break, after an
-/// identical claim.
+/// an Ingress from an HTTPRoute, a GRPCRoute or a Gateway so two of different
+/// kinds sharing a name are still separate owners. The kind is the last
+/// tie-break, after an identical claim.
 type OwnerIdent = (u8, String, String);
 
 const INGRESS_OWNER: u8 = 0;
 const HTTP_ROUTE_OWNER: u8 = 1;
 const GATEWAY_OWNER: u8 = 2;
+const GRPC_ROUTE_OWNER: u8 = 3;
 
 /// The Kubernetes kind an [`OwnerIdent`] stands for, as a report names it.
 fn owner_kind(ident: &OwnerIdent) -> &'static str {
     match ident.0 {
         INGRESS_OWNER => "Ingress",
         HTTP_ROUTE_OWNER => "HTTPRoute",
+        GRPC_ROUTE_OWNER => "GRPCRoute",
         _ => "Gateway",
+    }
+}
+
+/// The [`OwnerIdent`] tag of a route kind that emits HTTP(S) frontends.
+fn route_owner(kind: RouteKind) -> u8 {
+    match kind {
+        RouteKind::GrpcRoute => GRPC_ROUTE_OWNER,
+        // Layer-4 routes emit no HTTP(S) frontend and claim no SNI name.
+        RouteKind::HttpRoute | RouteKind::TcpRoute | RouteKind::UdpRoute => HTTP_ROUTE_OWNER,
     }
 }
 
@@ -2868,9 +3178,12 @@ fn owner_ident(source: &FrontendSource) -> OwnerIdent {
         FrontendSource::Ingress { namespace, name } => {
             (INGRESS_OWNER, namespace.clone(), name.clone())
         }
-        FrontendSource::HttpRoute {
-            namespace, name, ..
-        } => (HTTP_ROUTE_OWNER, namespace.clone(), name.clone()),
+        FrontendSource::Route {
+            kind,
+            namespace,
+            name,
+            ..
+        } => (route_owner(*kind), namespace.clone(), name.clone()),
     }
 }
 
@@ -2941,6 +3254,8 @@ fn resolve_frontend_collisions(
             kept.push(SourcedFrontend {
                 frontend: sf.frontend.clone(),
                 source: sf.source.clone(),
+                grpc: sf.grpc.clone(),
+                unavailable: sf.unavailable,
             });
         }
     }
@@ -2991,6 +3306,241 @@ fn resolve_frontend_collisions(
         ));
     }
     (kept, folded, collisions)
+}
+
+/// The HTTP(S) frontends once [`arbitrate_frontends`] has settled them.
+struct Arbitrated {
+    /// The frontends kept, in claim order, with their sources.
+    frontends: Vec<SourcedFrontend>,
+    /// Identical frontends of other sources folded into a kept one.
+    folded: Vec<SourcedFrontend>,
+    /// The copies [`lift_header_matches`] adds, to program after them.
+    copies: Vec<ir::Frontend>,
+    /// What to report on each source, with the `Accepted` reason its parent
+    /// reads from then on, when the report takes `Accepted` away.
+    reports: Vec<(FrontendSource, Problem, Option<&'static str>)>,
+}
+
+/// Rounds of [`arbitrate_frontends`] that refuse exactly the routes whose
+/// `UNAVAILABLE` match the round skipped; past them, a hostname where the
+/// last round still skipped one has every route answering `UNAVAILABLE` there
+/// refused.
+const EXACT_REFUSAL_ROUNDS: usize = 3;
+
+/// Whether a frontend is answered by Sōzu itself with `503`, `UNAVAILABLE` to
+/// a gRPC client: a GRPCRoute rule nothing can serve as asked
+/// ([`gateway::grpc::UNAVAILABLE_CLUSTER`]).
+fn answers_unavailable(f: &ir::Frontend) -> bool {
+    f.cluster_id.as_deref() == Some(gateway::grpc::UNAVAILABLE_CLUSTER)
+}
+
+/// The route parent `source` names, `route_at` indexing `routes` by kind,
+/// namespace and name. The parentRef identity includes sectionName/port: a
+/// route may hold several parentRefs to one Gateway, and a report must land
+/// on the parent that produced the frontend, not the first to that Gateway.
+fn route_parent<'a>(
+    routes: &'a mut [RouteResult],
+    route_at: &BTreeMap<(RouteKind, String, String), usize>,
+    source: &FrontendSource,
+) -> Option<&'a mut RouteParentResult> {
+    let FrontendSource::Route {
+        kind,
+        namespace,
+        name,
+        gateway_namespace,
+        gateway_name,
+        section_name,
+        port,
+    } = source
+    else {
+        return None;
+    };
+    let &i = route_at.get(&(*kind, namespace.clone(), name.clone()))?;
+    routes[i].parents.iter_mut().find(|p| {
+        p.gateway_namespace == *gateway_namespace
+            && p.gateway_name == *gateway_name
+            && p.section_name == *section_name
+            && p.port == *port
+    })
+}
+
+/// Settle the HTTP(S) frontends: one owner per Sōzu route key
+/// ([`resolve_frontend_collisions`]), then the GRPCRoute order between plain
+/// GRPCRoute matches as far as Sōzu keeps it in every order it holds them
+/// ([`gateway::grpc::settle_plain_order`]), then Gateway API precedence
+/// between header-matched and plain routes, which Sōzu does not apply on its
+/// own ([`lift_header_matches`]). A match the last two skip leaves its route
+/// Accepted, like every other skipped match: its calls go to whatever else
+/// matches them, and it is reported. Only a collision takes `Accepted` away.
+///
+/// Except for a GRPCRoute match answered `UNAVAILABLE` ([`answers_unavailable`]):
+/// the GRPCRoute API forbids handing the calls of an invalid backend or of an
+/// unresolved filter to another rule, which skipping it would do. Its route
+/// (the parent that produced it) is refused on that hostname instead, every
+/// rule of it there (`Accepted: False`, `UnsupportedValue`,
+/// [`Problem::UnavailableMatchUnordered`]), and the hostname is settled again
+/// without it — from the start, since a refused route's matches may have
+/// held a key, skipped a match or stood in for a copy — until no such match
+/// is skipped. Each round refuses at least one route more, the routes it
+/// skipped for one that is then refused come back, and so a refusal can
+/// bring about another: past [`EXACT_REFUSAL_ROUNDS`], a hostname where one
+/// still does has every route answering `UNAVAILABLE` there refused, which
+/// leaves it none, so one more round settles. Hostnames never affect each
+/// other (a Sōzu route key names its listener and hostname), so the others
+/// come out of every round as they went in.
+fn arbitrate_frontends(
+    frontends: Vec<SourcedFrontend>,
+    claims: &BTreeMap<OwnerIdent, OwnerClaim>,
+) -> Arbitrated {
+    if !frontends.iter().any(|sf| answers_unavailable(&sf.frontend)) {
+        return arbitration_round(frontends, claims).settled(BTreeMap::new());
+    }
+    let mut refused: BTreeMap<Group, BTreeMap<FrontendSource, Problem>> = BTreeMap::new();
+    let is_refused = |refused: &BTreeMap<Group, BTreeMap<FrontendSource, Problem>>,
+                      sf: &SourcedFrontend| {
+        refused
+            .get(&group_of(&sf.frontend))
+            .is_some_and(|sources| sources.contains_key(&sf.source))
+    };
+    // Each round refuses at least one route more, and they are finitely many.
+    let mut round = 0;
+    loop {
+        round += 1;
+        let input = frontends
+            .iter()
+            .filter(|sf| !is_refused(&refused, sf))
+            .cloned()
+            .collect();
+        let mut outcome = arbitration_round(input, claims);
+        let unavailable = std::mem::take(&mut outcome.unavailable);
+        if unavailable.is_empty() {
+            return outcome.settled(refused);
+        }
+        let unsettled_groups: BTreeSet<Group> =
+            unavailable.iter().map(|(g, _, _)| g.clone()).collect();
+        for (group, source, cause) in unavailable {
+            let hostname = group.2.clone();
+            refused.entry(group).or_default().entry(source).or_insert(
+                Problem::UnavailableMatchUnordered {
+                    hostname,
+                    cause: cause.to_string(),
+                },
+            );
+        }
+        if round >= EXACT_REFUSAL_ROUNDS {
+            let mut also: Vec<(Group, FrontendSource)> = Vec::new();
+            for sf in &frontends {
+                let group = group_of(&sf.frontend);
+                if answers_unavailable(&sf.frontend)
+                    && unsettled_groups.contains(&group)
+                    && !is_refused(&refused, sf)
+                {
+                    also.push((group, sf.source.clone()));
+                }
+            }
+            for (group, source) in also {
+                let hostname = group.2.clone();
+                refused.entry(group).or_default().entry(source).or_insert(
+                    Problem::UnavailableMatchUnordered {
+                        hostname,
+                        cause: format!(
+                            "the routes answering UNAVAILABLE on this hostname kept unsettling \
+                             one another's order as they were refused, {EXACT_REFUSAL_ROUNDS} \
+                             rounds over; every one of them is refused there"
+                        ),
+                    },
+                );
+            }
+        }
+    }
+}
+
+/// What one round of [`arbitrate_frontends`] leaves.
+struct ArbitrationRound {
+    kept: Vec<SourcedFrontend>,
+    folded: Vec<SourcedFrontend>,
+    copies: Vec<ir::Frontend>,
+    collisions: Vec<(FrontendSource, Problem)>,
+    /// The reports of the matches skipped, on their sources and on the
+    /// sources of the identical matches folded into them.
+    skips: Vec<(FrontendSource, Problem)>,
+    /// Of those, the ones answered `UNAVAILABLE`, on the hostname skipping
+    /// them, by source.
+    unavailable: Vec<(Group, FrontendSource, Problem)>,
+}
+
+fn arbitration_round(
+    frontends: Vec<SourcedFrontend>,
+    claims: &BTreeMap<OwnerIdent, OwnerClaim>,
+) -> ArbitrationRound {
+    let (kept, folded, collisions) = resolve_frontend_collisions(frontends, claims);
+    let (kept, order_skipped) = gateway::grpc::settle_plain_order(kept);
+    let (kept, copies, lift_skipped) = lift_header_matches(kept);
+    // An identical match from another source was folded into the one skipped
+    // (see `resolve_frontend_collisions`): the skip is theirs too.
+    let mut folded_by_key: BTreeMap<RouteKey, Vec<&FrontendSource>> = BTreeMap::new();
+    for sf in &folded {
+        folded_by_key
+            .entry(route_key(&sf.frontend))
+            .or_default()
+            .push(&sf.source);
+    }
+    let mut skips = Vec::new();
+    let mut unavailable = Vec::new();
+    for (sf, problem) in order_skipped.into_iter().chain(lift_skipped) {
+        let sources: Vec<&FrontendSource> = folded_by_key
+            .get(&route_key(&sf.frontend))
+            .into_iter()
+            .flatten()
+            .copied()
+            .chain(std::iter::once(&sf.source))
+            .collect();
+        if answers_unavailable(&sf.frontend) {
+            let group = group_of(&sf.frontend);
+            for source in &sources {
+                unavailable.push((group.clone(), (*source).clone(), problem.clone()));
+            }
+        }
+        for source in sources {
+            skips.push((source.clone(), problem.clone()));
+        }
+    }
+    ArbitrationRound {
+        kept,
+        folded,
+        copies,
+        collisions,
+        skips,
+        unavailable,
+    }
+}
+
+impl ArbitrationRound {
+    /// The last round, with the routes refused on a hostname on the way.
+    fn settled(self, refused: BTreeMap<Group, BTreeMap<FrontendSource, Problem>>) -> Arbitrated {
+        let reports = self
+            .collisions
+            .into_iter()
+            .map(|(source, problem)| (source, problem, Some("RouteCollision")))
+            .chain(
+                self.skips
+                    .into_iter()
+                    .map(|(source, problem)| (source, problem, None)),
+            )
+            .chain(
+                refused
+                    .into_values()
+                    .flatten()
+                    .map(|(source, problem)| (source, problem, Some("UnsupportedValue"))),
+            )
+            .collect();
+        Arbitrated {
+            frontends: self.kept,
+            folded: self.folded,
+            copies: self.copies,
+            reports,
+        }
+    }
 }
 
 /// Leave a health check only on a cluster Sōzu would run it for: one that a
@@ -3139,7 +3689,8 @@ fn settle_health_checks(
                     push_once(&mut result.problems, problem);
                 }
             }
-            FrontendSource::HttpRoute {
+            FrontendSource::Route {
+                kind,
                 namespace,
                 name,
                 gateway_namespace,
@@ -3149,7 +3700,7 @@ fn settle_health_checks(
             } => {
                 if let Some(parent) = routes
                     .iter_mut()
-                    .filter(|r| r.kind == RouteKind::HttpRoute)
+                    .filter(|r| r.kind == *kind)
                     .find(|r| &r.namespace == namespace && &r.name == name)
                     .and_then(|r| {
                         r.parents.iter_mut().find(|p| {
@@ -3273,6 +3824,9 @@ pub const MAX_HEADER_MATCHES_PER_HOSTNAME: usize = 64;
 ///   compute between a regex and a prefix. A header-matched regex route
 ///   outranks every plain route on its hostname, as Sōzu ranks it, and ranks
 ///   with the other header matches by method, then header matches, then age.
+///   A GRPCRoute's regexes (a method named alone, a `RegularExpression`) do
+///   have a GRPCRoute rank: a header match one of them outranks, or may, is
+///   skipped ([`grpc_outranked`]).
 /// - Hostnames are not crossed: Sōzu tries the exact hostname before a
 ///   wildcard or the hostname-less list, which is the Gateway API's order too.
 ///
@@ -3298,24 +3852,14 @@ pub const MAX_HEADER_MATCHES_PER_HOSTNAME: usize = 64;
 ///
 /// Returns the frontends it keeps, in order and with their sources (what
 /// [`settle_health_checks`] weighs), then the copies it adds, to program after
-/// them, then the reports of the header matches it skipped.
+/// them, then the header matches it skipped, with why.
 fn lift_header_matches(
     frontends: Vec<SourcedFrontend>,
-    folded: &[SourcedFrontend],
 ) -> (
     Vec<SourcedFrontend>,
     Vec<ir::Frontend>,
-    Vec<(FrontendSource, Problem)>,
+    Vec<(SourcedFrontend, Problem)>,
 ) {
-    // An identical header match from another source was folded into the one
-    // weighed here (see `resolve_frontend_collisions`): a skip is theirs too.
-    let mut folded_by_key: BTreeMap<RouteKey, Vec<&FrontendSource>> = BTreeMap::new();
-    for sf in folded {
-        folded_by_key
-            .entry(route_key(&sf.frontend))
-            .or_default()
-            .push(&sf.source);
-    }
     let mut groups: BTreeMap<Group, Vec<usize>> = BTreeMap::new();
     for (index, sf) in frontends.iter().enumerate() {
         groups
@@ -3324,34 +3868,35 @@ fn lift_header_matches(
             .push(index);
     }
     let mut regexes = HeaderRegexes::default();
-    let mut skipped: BTreeSet<usize> = BTreeSet::new();
-    let mut problems = Vec::new();
+    let mut skips: Vec<Skip> = Vec::new();
     let mut copies: Vec<Brought> = Vec::new();
     for members in groups.values() {
-        let (lifted, skips) = plan_group(&frontends, members, &mut regexes);
+        let (lifted, skipped) = plan_group(&frontends, members, &mut regexes);
         copies.extend(lifted);
-        for (index, problem) in skips {
-            skipped.insert(index);
-            for source in folded_by_key
-                .get(&route_key(&frontends[index].frontend))
-                .into_iter()
-                .flatten()
-            {
-                problems.push(((*source).clone(), problem.clone()));
-            }
-            problems.push((frontends[index].source.clone(), problem));
-        }
+        skips.extend(skipped);
     }
     // Each copy after the header match that brought it, in frontend order.
     copies.sort_by_key(|(owner, _)| *owner);
-    let kept: Vec<SourcedFrontend> = frontends
-        .into_iter()
-        .enumerate()
-        .filter(|(index, _)| !skipped.contains(index))
-        .map(|(_, sf)| sf)
-        .collect();
     let copies = copies.into_iter().map(|(_, copy)| copy).collect();
-    (kept, copies, problems)
+    let (kept, skipped) = take_skipped(frontends, skips);
+    (kept, copies, skipped)
+}
+
+/// `frontends` without the ones `skips` names (by index, each once), in
+/// order, and those, in the order of `skips`, each with its problem.
+pub(crate) fn take_skipped(
+    frontends: Vec<SourcedFrontend>,
+    skips: Vec<(usize, Problem)>,
+) -> (Vec<SourcedFrontend>, Vec<(SourcedFrontend, Problem)>) {
+    if skips.is_empty() {
+        return (frontends, Vec::new());
+    }
+    let mut slots: Vec<Option<SourcedFrontend>> = frontends.into_iter().map(Some).collect();
+    let skipped = skips
+        .into_iter()
+        .filter_map(|(index, problem)| Some((slots[index].take()?, problem)))
+        .collect();
+    (slots.into_iter().flatten().collect(), skipped)
 }
 
 /// A Sōzu hostname leaf (or the hostname-less list) on one listener.
@@ -3397,6 +3942,18 @@ fn plan_group(
     if originals.is_empty() {
         return (Vec::new(), skips);
     }
+    let grpc_regexes: Vec<usize> = members
+        .iter()
+        .copied()
+        .filter(|&index| is_grpc_regex(&frontends[index]))
+        .collect();
+    if !grpc_regexes.is_empty() {
+        for &index in &originals {
+            if let Some(problem) = grpc_outranked(frontends, &grpc_regexes, index) {
+                skips.push((index, problem));
+            }
+        }
+    }
     let mut skipped: BTreeSet<usize> = skips.iter().map(|(index, _)| *index).collect();
     let mut plan = GroupPlan::new(frontends, members, originals);
     loop {
@@ -3409,6 +3966,65 @@ fn plan_group(
             }
         }
     }
+}
+
+/// A plain frontend of a GRPCRoute method match compiled to a regex: a
+/// method named alone, or a `RegularExpression`.
+fn is_grpc_regex(sf: &SourcedFrontend) -> bool {
+    sf.frontend.header_matches.is_empty()
+        && sf
+            .grpc
+            .as_ref()
+            .is_some_and(gateway::grpc::MethodShape::is_regex)
+}
+
+/// Why a plain GRPCRoute method match among `grpc_regexes` ([`is_grpc_regex`])
+/// outranks header match `index` of a GRPCRoute under the GRPCRoute order —
+/// the one [`gateway::grpc::settle_plain_order`] keeps between plain matches
+/// too ([`gateway::grpc::MethodShape::rank`]): an `Exact` service and method,
+/// then a service alone, then a method named alone, then a
+/// `RegularExpression`, then no method match, before header matches count.
+///
+/// [`lift_header_matches`] keeps that order between an `Exact` service and
+/// method, a service alone and no method match, the shapes it can copy and
+/// whose HTTPRoute order is the GRPCRoute one. A method named alone and a
+/// `RegularExpression` compile to regexes, which it never copies, and Sōzu
+/// serves a header match above them whatever the order it holds them in. That
+/// is the GRPCRoute order for a header match naming an `Exact` service, alone
+/// or with its method, which outranks them both: it is kept. A header match
+/// naming no method ranks below them, and is skipped where one can meet it. A
+/// header match on a method alone or a `RegularExpression` never reaches
+/// this: the GRPCRoute mapping refuses it.
+///
+/// Between kinds the HTTPRoute order stays, in which a regex ranks below every
+/// header match: an HTTPRoute is never skipped for a GRPCRoute's regex, nor a
+/// GRPCRoute for an HTTPRoute's. The two kinds meet on one Sōzu hostname only
+/// through Gateways sharing an address: on one Gateway listener, the newer of
+/// two routes of different kinds whose hostnames intersect is not attached.
+fn grpc_outranked(
+    frontends: &[SourcedFrontend],
+    grpc_regexes: &[usize],
+    index: usize,
+) -> Option<Problem> {
+    let p = &frontends[index];
+    let held = p.grpc.as_ref()?;
+    grpc_regexes.iter().find_map(|&u| {
+        let (u_shape, u) = (frontends[u].grpc.as_ref()?, &frontends[u].frontend);
+        if held.rank() >= u_shape.rank() {
+            return None;
+        }
+        let same_effect = u.cluster_id == p.frontend.cluster_id && u.filters == p.frontend.filters;
+        (!same_effect && methods_meet(u, &p.frontend) && paths_meet(&u.path, &p.frontend.path))
+            .then(|| Problem::HeaderMatchOutranksRoute {
+                hostname: p.frontend.hostname.clone(),
+                header_match: clip(&describe_match(&p.frontend), MESSAGE_PIECE).into_owned(),
+                route: clip(&describe_route(u), MESSAGE_PIECE).into_owned(),
+                copy_of: None,
+                reason: "the GRPCRoute order ranks a method named alone or a RegularExpression \
+                         above a match naming no method before it counts header matches, and \
+                         Sōzu serves a header match above every route without one",
+            })
+    })
 }
 
 /// What [`plan_group`] works out once for a group and reuses in every round.
@@ -4086,9 +4702,12 @@ fn describe_match(f: &ir::Frontend) -> String {
 fn describe_source(sf: &SourcedFrontend) -> String {
     let (kind, namespace, name) = match &sf.source {
         FrontendSource::Ingress { namespace, name } => ("Ingress", namespace, name),
-        FrontendSource::HttpRoute {
-            namespace, name, ..
-        } => ("HTTPRoute", namespace, name),
+        FrontendSource::Route {
+            kind,
+            namespace,
+            name,
+            ..
+        } => (kind.as_str(), namespace, name),
     };
     format!(
         "{kind} {namespace}/{name} ({})",
@@ -4586,6 +5205,8 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
                                 path_only,
                             },
                             source: source.clone(),
+                            grpc: None,
+                            unavailable: None,
                         });
                         if host_has_tls {
                             frontends.push(SourcedFrontend {
@@ -4603,6 +5224,8 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
                                     path_only,
                                 },
                                 source: source.clone(),
+                                grpc: None,
+                                unavailable: None,
                             });
                         }
                     }
@@ -4653,27 +5276,35 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
         let claim = owner_claim(&ns, &name, &route.metadata);
         owner_claims.insert((HTTP_ROUTE_OWNER, ns, name), claim);
     }
+    for route in &inputs.grpc_routes {
+        let (ns, name) = meta_nn(&route.metadata.namespace, &route.metadata.name);
+        let claim = owner_claim(&ns, &name, &route.metadata);
+        owner_claims.insert((GRPC_ROUTE_OWNER, ns, name), claim);
+    }
     for gateway in &inputs.gateways {
         let (ns, name) = meta_nn(&gateway.metadata.namespace, &gateway.metadata.name);
         let claim = owner_claim(&ns, &name, &gateway.metadata);
         owner_claims.insert((GATEWAY_OWNER, ns, name), claim);
     }
-    let (frontends, folded, collisions) = resolve_frontend_collisions(frontends, &owner_claims);
-    // Then Gateway API precedence between header-matched and plain routes,
-    // which Sōzu does not apply on its own (see `lift_header_matches`). A
-    // header match it has to skip is reported and leaves the route's
+    // What each GRPCRoute parent answers `UNAVAILABLE`, by cause, before
+    // arbitration may take every match of one away.
+    let answering: BTreeSet<(FrontendSource, &'static str)> = frontends
+        .iter()
+        .filter_map(|sf| Some((sf.source.clone(), sf.unavailable?)))
+        .collect();
+    // Then the GRPCRoute order and Gateway API precedence, as far as Sōzu
+    // keeps them in every order it holds frontends in (`arbitrate_frontends`).
+    // A match either has to skip is reported and leaves the route's
     // conditions as they are: it is skipped on one hostname because of the
     // routes around it, not refused for what it says, so it is no dropped
-    // rule (`PartiallyInvalid`). Only a collision downgrades `Accepted`.
-    let (frontends, copies, lift_problems) = lift_header_matches(frontends, &folded);
-    let reports = collisions
-        .into_iter()
-        .map(|(source, problem)| (source, problem, true))
-        .chain(
-            lift_problems
-                .into_iter()
-                .map(|(source, problem)| (source, problem, false)),
-        );
+    // rule (`PartiallyInvalid`). Only a collision, or a GRPCRoute refused on
+    // a hostname, downgrades `Accepted`.
+    let Arbitrated {
+        frontends,
+        folded,
+        copies,
+        reports,
+    } = arbitrate_frontends(frontends, &owner_claims);
     // Indexed once: a skipped header match is reported per route rule, and
     // past the per-hostname cap one tenant can produce thousands of reports,
     // each of which a scan of every result would make cost the route count.
@@ -4684,13 +5315,16 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
             .entry((r.namespace.clone(), r.name.clone()))
             .or_insert(i);
     }
-    let mut route_at: BTreeMap<(String, String), usize> = BTreeMap::new();
+    // Keyed by kind too: an HTTPRoute and a GRPCRoute may share a name.
+    let mut route_at: BTreeMap<(RouteKind, String, String), usize> = BTreeMap::new();
     for (i, r) in gw.routes.iter().enumerate() {
         route_at
-            .entry((r.namespace.clone(), r.name.clone()))
+            .entry((r.kind, r.namespace.clone(), r.name.clone()))
             .or_insert(i);
     }
-    for (source, problem, collision) in reports {
+    // The parents arbitration takes `Accepted` away from.
+    let mut withdrawn: Vec<FrontendSource> = Vec::new();
+    for (source, problem, downgrade) in reports {
         // Dedup: the HTTP and HTTPS frontends of one host+path lose as a pair
         // to the same winner — one problem carries the same information.
         match source {
@@ -4703,45 +5337,86 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
                     }
                 }
             }
-            FrontendSource::HttpRoute {
-                namespace,
-                name,
-                gateway_namespace,
-                gateway_name,
-                section_name,
-                port,
-            } => {
-                if let Some(p) = route_at
-                    .get(&(namespace, name))
-                    .map(|&i| &mut gw.routes[i])
-                    .and_then(|r| {
-                        // The parentRef identity includes sectionName/port: a
-                        // route may hold several parentRefs to one Gateway,
-                        // and the loser must be the parent that produced the
-                        // colliding frontend, not the first match.
-                        r.parents.iter_mut().find(|p| {
-                            p.gateway_namespace == gateway_namespace
-                                && p.gateway_name == gateway_name
-                                && p.section_name == section_name
-                                && p.port == port
-                        })
-                    })
-                {
+            FrontendSource::Route { .. } => {
+                if let Some(p) = route_parent(&mut gw.routes, &route_at, &source) {
                     // A losing route must not read fully healthy: downgrade
                     // Accepted with an implementation-specific reason so the
-                    // condition (not just the log) carries the collision. A
-                    // parent another rule already refused keeps that reason:
-                    // the Gateway API names it (`UnsupportedValue` for
-                    // `retry.backoff`), and the message lists both problems.
-                    if collision {
+                    // condition (not just the log) carries the collision, or
+                    // the refusal on a hostname. A parent another rule
+                    // already refused keeps that reason: the Gateway API
+                    // names it (`UnsupportedValue` for `retry.backoff`), and
+                    // the message lists both problems. Only a parent this
+                    // takes `Accepted` from stops counting toward its
+                    // listeners' `attachedRoutes` (`withdrawn`).
+                    if let Some(reason) = downgrade {
                         if p.accepted {
-                            p.accepted_reason = "RouteCollision";
+                            withdrawn.push(source);
+                            p.accepted_reason = reason;
                         }
                         p.accepted = false;
                     }
                     if !p.problems.contains(&problem) {
                         p.problems.push(problem);
                     }
+                }
+            }
+        }
+    }
+    // A parent arbitration left no match answered `UNAVAILABLE` for a cause
+    // (each refused on its hostname, or beaten to its key) answers nothing
+    // with Sōzu's 503 for it any more, and must not say it does: as when the
+    // parent's refusal is settled at attachment (`grpc::settle_parent`). Per
+    // cause, as it is reported: a rule beaten to its key leaves its calls to
+    // the winner, while another rule of the parent may still be answered
+    // `UNAVAILABLE` for its own cause.
+    if !answering.is_empty() {
+        let still: BTreeSet<(&FrontendSource, &str)> = frontends
+            .iter()
+            .chain(&folded)
+            .filter_map(|sf| Some((&sf.source, sf.unavailable?)))
+            .collect();
+        for (source, cause) in &answering {
+            if still.contains(&(source, *cause)) {
+                continue;
+            }
+            if let Some(p) = route_parent(&mut gw.routes, &route_at, source) {
+                p.problems.retain(
+                    |p| !matches!(p, Problem::AnsweredUnavailable { cause: c } if c == cause),
+                );
+            }
+        }
+    }
+    // `attachedRoutes` counts the routes Accepted on a listener (Gateway API
+    // v1.7.0, `ListenerStatus.AttachedRoutes`): not a parent arbitration took
+    // `Accepted` away from. Its hostnames stay held against the other kind
+    // (`gateway::attach_http_family_route`).
+    if !withdrawn.is_empty() {
+        // What each listener stops counting, summed first: one pass over the
+        // listeners afterwards, however many parents are withdrawn.
+        let mut uncounted: BTreeMap<(&str, &str, &str), i32> = BTreeMap::new();
+        for source in &withdrawn {
+            let FrontendSource::Route {
+                gateway_namespace,
+                gateway_name,
+                ..
+            } = source
+            else {
+                continue;
+            };
+            for listener in gw.attachments.get(source).into_iter().flatten() {
+                *uncounted
+                    .entry((gateway_namespace, gateway_name, listener))
+                    .or_insert(0) += 1;
+            }
+        }
+        for g in gw.gateways.iter_mut() {
+            for listener in g.listeners.iter_mut() {
+                if let Some(n) = uncounted.get(&(
+                    g.namespace.as_str(),
+                    g.name.as_str(),
+                    listener.name.as_str(),
+                )) {
+                    listener.attached_routes -= n;
                 }
             }
         }
@@ -5386,7 +6061,8 @@ mod http_route_collisions {
                 header_matches: vec![],
                 path_only: false,
             },
-            source: FrontendSource::HttpRoute {
+            source: FrontendSource::Route {
+                kind: RouteKind::HttpRoute,
                 namespace: "demo".into(),
                 name: name.into(),
                 gateway_namespace: "demo".into(),
@@ -5394,6 +6070,8 @@ mod http_route_collisions {
                 section_name: Some("http".into()),
                 port: Some(80),
             },
+            grpc: None,
+            unavailable: None,
         }
     }
 
@@ -5461,7 +6139,7 @@ mod http_route_collisions {
         assert_eq!(kept[0].frontend.cluster_id.as_deref(), Some("middle"));
         assert_eq!(collisions.len(), 2);
         assert!(collisions.iter().all(|(source, problem)| {
-            matches!(source, FrontendSource::HttpRoute { .. })
+            matches!(source, FrontendSource::Route { .. })
                 && matches!(problem, Problem::RouteCollision { winner, .. } if winner == "middle")
         }));
     }

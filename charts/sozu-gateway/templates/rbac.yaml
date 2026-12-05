@@ -44,16 +44,16 @@ rules:
   # in Ingress-only mode, wherever its CRD is served: a policy closes the Service
   # ports an Ingress proxies to as well.
   #
-  # tcproutes/udproutes/listenersets and backendtlspolicies are listed even
-  # though the controller treats them as optional, and that is not
+  # tcproutes/udproutes/grpcroutes/listenersets and backendtlspolicies are
+  # listed even though the controller treats them as optional, and that is not
   # belt-and-braces: its CRD probe reads only a 404 as "not installed". The
-  # standard channel ships these kinds (backendtlspolicies since v1.4,
-  # listenersets since v1.5, tcproutes/udproutes since v1.6), so on a current
-  # cluster an ungranted probe answers 403 — which is fatal by design, because
-  # reading "forbidden" as "absent" would silently drop layer-4 routing wherever
-  # someone tightened this role, and send in cleartext the backends a
-  # BackendTLSPolicy closes. ListenerSets are only read and answered with their
-  # refusal: none is attached to a Gateway.
+  # standard channel ships these kinds (grpcroutes since v1.1,
+  # backendtlspolicies since v1.4, listenersets since v1.5, tcproutes/udproutes
+  # since v1.6), so on a current cluster an ungranted probe answers 403 — which
+  # is fatal by design, because reading "forbidden" as "absent" would silently
+  # drop layer-4 or gRPC routing wherever someone tightened this role, and send
+  # in cleartext the backends a BackendTLSPolicy closes. ListenerSets are only
+  # read and answered with their refusal: none is attached to a Gateway.
   - apiGroups: ["gateway.networking.k8s.io"]
     resources:
       - gatewayclasses
@@ -62,6 +62,7 @@ rules:
       - referencegrants
       - tcproutes
       - udproutes
+      - grpcroutes
       - listenersets
       - backendtlspolicies
     verbs: ["get", "list", "watch"]
@@ -75,11 +76,12 @@ rules:
       - httproutes/status
       - tcproutes/status
       - udproutes/status
+      - grpcroutes/status
       - listenersets/status
       - backendtlspolicies/status
     verbs: ["update", "patch"]
 {{- end }}
-  # Problem reporting as Events on the owning Ingress/Gateway/HTTPRoute
+  # Problem reporting as Events on the owning Ingress/Gateway/route
   # (kubectl describe). patch updates the series count of a repeated event.
   - apiGroups: ["events.k8s.io"]
     resources: ["events"]
