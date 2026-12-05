@@ -28,7 +28,7 @@
 //! nothing in common — they are foreign types, so the trait tying them together
 //! ([`RouteParents`]) is declared here and implemented once per kind.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::scope::GatewayScope;
@@ -43,8 +43,8 @@ use serde_json::{json, Value};
 use tracing::{debug, warn};
 
 use sozu_gw_builder::{
-    ExposedPort, ExposedProtocol, GatewayClassResult, GatewayResult, IngressResult, Inputs,
-    Problem, RouteKind, RouteResult,
+    AddressType, ExposedPort, ExposedProtocol, GatewayClassResult, GatewayResult, IngressResult,
+    Inputs, Problem, RequestedAddress, RouteKind, RouteResult,
 };
 use sozu_gw_gateway_api::gateway::{GatewayStatusAddresses, GatewayStatusListenersSupportedKinds};
 use sozu_gw_gateway_api::gatewayclass::GatewayClassStatusSupportedFeatures;
@@ -338,7 +338,9 @@ fn crowded_out(level: &[&str], conditions: &[RawCondition], at: &str) -> Result<
 /// `gateway-http-tls-grpc-tcp-udp_crd-v1.7.0_2026-12-01.md`). Left
 /// out although their tests passed there: `HTTPRouteDestinationPortMatching`,
 /// experimental; `GatewayAddressEmpty`, which passed only because
-/// `spec.addresses` is ignored; `HTTPRouteRetryConnectionError`, which passed
+/// `spec.addresses` was ignored then, and which, now that it is checked, needs
+/// the Service in front of the proxy to publish an IP address, with no
+/// recorded run since; `HTTPRouteRetryConnectionError`, which passed
 /// on Sōzu's own connect failover while `retry` is reported, not applied. Core
 /// features (`Gateway`, `HTTPRoute`, …) are not listed either: a conformance
 /// profile adds its own, and no profile passes in full here.
@@ -608,15 +610,52 @@ fn build_listeners_status(gw: &GatewayResult, current: &DynamicObject) -> Vec<Li
         .collect()
 }
 
-/// `awaiting_address` is what the Gateway waits for before it has an address
-/// (`Publication::Pending`), which becomes the `AddressNotAssigned` message.
+/// `published` is what the Service in front of the proxy publishes: the
+/// Gateway's requested addresses are checked against it
+/// ([`address_shortfall`]), and while it is pending its reason, which names
+/// the Service waited for, is the `AddressNotAssigned` message.
 fn build_gateway_conditions(
     gw: &GatewayResult,
     current: &DynamicObject,
-    awaiting_address: Option<&str>,
+    published: &Publication,
 ) -> Vec<RawCondition> {
     let cur = raw_list(current.data.get("status"), "conditions");
     let all_problems: Vec<&Problem> = gw.problems.iter().collect();
+    let (programmed, reason, mut message) = if !gw.programmed {
+        let mut message = problems_message(&all_problems, "No listeners could be programmed");
+        // `Invalid` stays the reason, but a requested address that cannot be
+        // met is still told: the API wants it in the conditions whatever
+        // else is wrong, and it would otherwise surface only once the
+        // listeners are fixed. Only a request is told here; a Gateway that
+        // requests nothing keeps its listener message alone. Nothing of it is
+        // served, so nothing says it is.
+        if !gw.requested_addresses.is_empty() {
+            if let Some((_, shortfall)) = address_shortfall(&gw.requested_addresses, published) {
+                message.push_str("; ");
+                message.push_str(&shortfall);
+            }
+        }
+        (false, "Invalid", message)
+    } else if let Some((reason, mut message)) =
+        address_shortfall(&gw.requested_addresses, published)
+    {
+        // Programmed listeners are served on the published addresses whatever
+        // the request; only when there are some does the message say so.
+        if matches!(published, Publication::Ready(_)) {
+            message.push_str("; meanwhile its programmed listeners are served on those addresses");
+        }
+        (false, reason, message)
+    } else {
+        (
+            true,
+            "Programmed",
+            "Listeners programmed into Sōzu".to_string(),
+        )
+    };
+    if let Some(cut) = addresses_cut(published) {
+        message.push_str("; ");
+        message.push_str(&cut);
+    }
     let mut desired = vec![
         Desired {
             type_: "Accepted",
@@ -630,21 +669,9 @@ fn build_gateway_conditions(
         },
         Desired {
             type_: "Programmed",
-            status: gw.programmed && awaiting_address.is_none(),
-            reason: if !gw.programmed {
-                "Invalid"
-            } else if awaiting_address.is_some() {
-                "AddressNotAssigned"
-            } else {
-                "Programmed"
-            },
-            message: if !gw.programmed {
-                problems_message(&all_problems, "No listeners could be programmed")
-            } else if let Some(waiting) = awaiting_address {
-                waiting.to_string()
-            } else {
-                "Listeners programmed into Sōzu".to_string()
-            },
+            status: programmed,
+            reason,
+            message,
         },
     ];
     // Present only while `spec.tls.frontend` selects `AllowInsecureFallback`:
@@ -666,13 +693,228 @@ fn build_gateway_conditions(
     build_conditions(GATEWAY_CONDITIONS, &desired, cur, gw.generation)
 }
 
+/// Why the Gateway does not have the addresses it should, as the `Programmed`
+/// reason and message, or `None` when it does.
+///
+/// A Gateway is served on the addresses of the Service in front of its Sōzu
+/// and nowhere else: the publish Service, shared by every Gateway of the
+/// instance, or a provisioned instance's own Service, which nothing projects
+/// a requested address onto yet. So a requested address is one the gateway
+/// can use exactly when that Service publishes it. The Gateway API requires
+/// a requested address that is unavailable to be told in the conditions
+/// (`spec.addresses`), with `AddressNotUsable` when a value was given and
+/// `AddressNotAssigned` when none could be assigned.
+///
+/// A Gateway whose listeners are programmed stays served on the published
+/// addresses meanwhile, and `status.addresses` keeps listing them: that list
+/// is where the Gateway is reachable, which the API lets differ from the
+/// request when "a specified address was unusable". Withdrawing its routes
+/// would not move it anywhere else. A controller with no publish Service
+/// knows of no address at all, so it cannot tell a requested one is in use
+/// and reports it, rather than read `Programmed: True` over a request nothing
+/// checked.
+///
+/// A request is met by what `status.addresses` lists ([`status_addresses`]),
+/// never by an address cut from that list, so the condition and the list
+/// always agree. The message says nothing of whether the Gateway is served:
+/// that depends on its listeners, which the caller knows.
+fn address_shortfall(
+    requested: &[RequestedAddress],
+    published: &Publication,
+) -> Option<(&'static str, String)> {
+    let addresses = match published {
+        // Whatever was requested, no address is known yet; why, naming the
+        // Service waited for and what would give it an address, is the
+        // whole message.
+        Publication::Pending(waiting) => return Some(("AddressNotAssigned", waiting.clone())),
+        _ if requested.is_empty() => return None,
+        Publication::NotPublished => None,
+        Publication::Ready(addresses) => Some(addresses.as_slice()),
+    };
+    let held = status_addresses(requested, addresses.unwrap_or_default());
+    let missing = |given: bool| -> Vec<&RequestedAddress> {
+        requested
+            .iter()
+            .filter(|want| want.value.is_some() == given)
+            .filter(|want| !held.iter().any(|have| address_matches(want, have)))
+            .collect()
+    };
+    let (unusable, unassigned) = (missing(true), missing(false));
+    // The types an empty value asks for and the gateway has none of.
+    let unassigned_types = || {
+        let types: BTreeSet<&str> = unassigned
+            .iter()
+            .map(|want| want.address_type.as_str())
+            .collect();
+        types.into_iter().collect::<Vec<_>>().join(" or ")
+    };
+    let (reason, subject, advice) = if !unusable.is_empty() {
+        let values = list_message(unusable.iter().map(|want| {
+            format!(
+                "{:?} ({})",
+                want.value.as_deref().unwrap_or_default(),
+                want.address_type.as_str()
+            )
+        }));
+        let mut subject = match unusable.as_slice() {
+            [_] => format!("Requested address {values} is not available"),
+            _ => format!("Requested addresses {values} are not available"),
+        };
+        // `AddressNotUsable` is the one reason; the message still names every
+        // shortfall, so the request is fixed in one round.
+        let advice = if unassigned.is_empty() {
+            "Request one of those, or leave the value empty"
+        } else {
+            subject.push_str(&format!(
+                ", and no {} address can be assigned",
+                unassigned_types()
+            ));
+            "Request one of those"
+        };
+        ("AddressNotUsable", subject, advice)
+    } else if !unassigned.is_empty() {
+        (
+            "AddressNotAssigned",
+            format!("No {} address can be assigned", unassigned_types()),
+            "Request a type of address it has",
+        )
+    } else {
+        return None;
+    };
+    let message = match addresses {
+        Some(addresses) => {
+            let published = list_message(addresses.iter().map(|have| {
+                format!(
+                    "{:?} ({})",
+                    have.value,
+                    have.r#type.as_deref().unwrap_or("IPAddress")
+                )
+            }));
+            format!(
+                "{subject}: a Gateway has only the addresses of the Service in front of its \
+                 proxy, which are {published}. {advice}"
+            )
+        }
+        None => format!(
+            "{subject}: this gateway publishes no address (no publish Service is configured, \
+             or its type, such as NodePort, carries none), so it can neither assign one nor \
+             tell that one is in use. Configure a LoadBalancer or ClusterIP publish Service \
+             (--publish-service; the Helm chart publishes its own Service, whose type is its \
+             service.type value, or gatewayProvisioning.service.type for a provisioned \
+             Gateway), or remove the request"
+        ),
+    };
+    Some((reason, message))
+}
+
+/// Does the published address `have` satisfy the request `want`? Types must
+/// agree; IPs compare as addresses, so `2001:DB8::1` is `2001:db8::1` and the
+/// IPv4-mapped `::ffff:198.51.100.4` (which the CRD admits as IPv6) is
+/// `198.51.100.4`, and hostnames compare without case. A request with no value
+/// takes any address of its type.
+///
+/// `have` is one of the addresses `status.addresses` lists, which is what the
+/// API wants every assigned address to appear in: a load-balancer ingress
+/// point carrying both an IP and a hostname contributes both
+/// ([`gateway_addresses`]), so either one meets a request.
+fn address_matches(want: &RequestedAddress, have: &GatewayStatusAddresses) -> bool {
+    if have.r#type.as_deref().unwrap_or("IPAddress") != want.address_type.as_str() {
+        return false;
+    }
+    let Some(value) = &want.value else {
+        return true;
+    };
+    match want.address_type {
+        AddressType::IpAddress => {
+            match (
+                value.parse::<std::net::IpAddr>(),
+                have.value.parse::<std::net::IpAddr>(),
+            ) {
+                (Ok(want), Ok(have)) => want.to_canonical() == have.to_canonical(),
+                _ => *value == have.value,
+            }
+        }
+        AddressType::Hostname => value.eq_ignore_ascii_case(&have.value),
+    }
+}
+
+/// The most addresses a Gateway's `status.addresses` holds, the CRD's
+/// `maxItems`: the apiserver refuses a longer list, and with it the whole
+/// status patch, conditions and listeners included.
+const MAX_STATUS_ADDRESSES: usize = 16;
+
+/// The addresses a Gateway's `status.addresses` lists, out of the `published`
+/// ones (in [`gateway_addresses`]' order), at most [`MAX_STATUS_ADDRESSES`].
+///
+/// One address meeting each request comes first, in the order requested (an
+/// address that already meets an earlier request meets a later one too, and
+/// a request with no value takes the first published address of its type),
+/// then the others in the published order, up to the limit. A Gateway
+/// requests at most sixteen addresses (the CRD's `maxItems` on
+/// `spec.addresses`), so a request the Service can meet is always met by the
+/// list, however many addresses are cut; a Gateway that requests nothing
+/// lists the first sixteen. Fixed for fixed inputs, so a resync rewrites
+/// nothing.
+fn status_addresses(
+    requested: &[RequestedAddress],
+    published: &[GatewayStatusAddresses],
+) -> Vec<GatewayStatusAddresses> {
+    let mut first: Vec<usize> = Vec::new();
+    for want in requested {
+        if first
+            .iter()
+            .any(|&index| address_matches(want, &published[index]))
+        {
+            continue;
+        }
+        if let Some(index) = published
+            .iter()
+            .position(|have| address_matches(want, have))
+        {
+            first.push(index);
+        }
+    }
+    let rest = (0..published.len()).filter(|index| !first.contains(index));
+    first
+        .iter()
+        .copied()
+        .chain(rest)
+        .take(MAX_STATUS_ADDRESSES)
+        .map(|index| published[index].clone())
+        .collect()
+}
+
+/// What the `Programmed` message says when the Service publishes more
+/// addresses than `status.addresses` holds, so a cut is never silent.
+fn addresses_cut(published: &Publication) -> Option<String> {
+    let total = published.addresses().len();
+    (total > MAX_STATUS_ADDRESSES).then(|| {
+        format!(
+            "status.addresses lists {MAX_STATUS_ADDRESSES} of the {total} addresses of the \
+             Service in front of the proxy, the most the Gateway API allows: one meeting each \
+             spec.addresses entry first, then the others in the Service's order"
+        )
+    })
+}
+
+/// A few items joined for a condition message, the rest counted: a Gateway
+/// requests at most 16 addresses, but a Service can carry many more.
+fn list_message(items: impl Iterator<Item = String>) -> String {
+    const SHOWN: usize = 5;
+    let items: Vec<String> = items.collect();
+    let mut message = items[..items.len().min(SHOWN)].join(", ");
+    if items.len() > SHOWN {
+        message.push_str(&format!(" (+{} more)", items.len() - SHOWN));
+    }
+    message
+}
+
 async fn write_gateway(
     client: &Client,
     gw: &GatewayResult,
     published: &Publication,
 ) -> Result<(), kube::Error> {
-    let awaiting_address = published.pending();
-    let addresses = published.addresses();
+    let addresses = status_addresses(&gw.requested_addresses, published.addresses());
     let api = raw_api::<Gateway>(client, Some(&gw.namespace));
     let current = api.get(&gw.name).await?;
     if current.metadata.uid != gw.uid {
@@ -700,14 +942,15 @@ async fn write_gateway(
     }
     let status = current.data.get("status");
     let cur = raw_list(status, "conditions");
-    let desired = build_gateway_conditions(gw, &current, awaiting_address);
+    let desired = build_gateway_conditions(gw, &current, published);
     let listeners = build_listeners_status(gw, &current);
     // Publish the LoadBalancer address into the Gateway's status (what
-    // external-dns's gateway-httproute source reads). Skipped when there is no
-    // address yet. Scope alone cannot attribute an old address to a previous
-    // instance; preserve it while Programmed=False signals the pending state.
+    // external-dns's gateway-httproute source reads), at most the sixteen the
+    // CRD admits (`status_addresses`). Skipped when there is no address yet.
+    // Scope alone cannot attribute an old address to a previous instance;
+    // preserve it while Programmed=False signals the pending state.
     let addresses_unchanged =
-        addresses.is_empty() || list_unchanged(raw_list(status, "addresses"), addresses);
+        addresses.is_empty() || list_unchanged(raw_list(status, "addresses"), &addresses);
     let listeners_unchanged = list_unchanged(raw_list(status, "listeners"), &listeners);
     // Both condition lists, the Gateway's and each listener's, are merged ones
     // that carry other controllers' conditions as read: only ours can differ,
@@ -771,20 +1014,14 @@ impl Publication {
             _ => &[],
         }
     }
-
-    fn pending(&self) -> Option<&str> {
-        match self {
-            Publication::Pending(waiting) => Some(waiting),
-            _ => None,
-        }
-    }
 }
 
 /// A configured publish Service (`namespace`, `name`) must reach the cache
 /// before the Gateway can claim its address is ready. Once observed, only
 /// address-bearing Service types make publication a readiness gate; NodePort
-/// keeps listener-only status until node address publication is supported —
-/// which is one arm here, and nothing anywhere else.
+/// keeps listener-only status, but for a Gateway that requests an address,
+/// until node address publication is supported — which is one arm here, and
+/// nothing anywhere else.
 pub(crate) fn publication(configured: Option<(&str, &str)>, svc: Option<&Service>) -> Publication {
     let Some((namespace, name)) = configured else {
         return Publication::NotPublished;
@@ -818,7 +1055,11 @@ pub(crate) fn publication(configured: Option<(&str, &str)>, svc: Option<&Service
 }
 
 /// Map the publish Service's load-balancer address(es) to Gateway status
-/// addresses (`IPAddress` for an IP, `Hostname` otherwise).
+/// addresses: an ingress point's IP as `IPAddress`, its hostname as
+/// `Hostname`, and both when it carries both, since the load balancer answers
+/// on each (the Ingress status lists both fields too). In the canonical
+/// [`lb_points`] order, IP first within a point, each address once: a
+/// hostname several points share is one address.
 pub(crate) fn gateway_addresses(svc: &Service) -> Vec<GatewayStatusAddresses> {
     let points = lb_points(svc);
     if points.is_empty() {
@@ -842,20 +1083,20 @@ pub(crate) fn gateway_addresses(svc: &Service) -> Vec<GatewayStatusAddresses> {
                 .collect();
         }
     }
+    let mut seen = std::collections::HashSet::new();
     points
         .into_iter()
-        .filter_map(|p| {
-            if let Some(ip) = p.ip {
-                Some(GatewayStatusAddresses {
-                    r#type: Some("IPAddress".to_string()),
-                    value: ip,
+        .flat_map(|p| {
+            [("IPAddress", p.ip), ("Hostname", p.hostname)]
+                .into_iter()
+                .filter_map(|(address_type, value)| {
+                    Some((address_type, value.filter(|v| !v.is_empty())?))
                 })
-            } else {
-                p.hostname.map(|h| GatewayStatusAddresses {
-                    r#type: Some("Hostname".to_string()),
-                    value: h,
-                })
-            }
+        })
+        .filter(|(address_type, value)| seen.insert((*address_type, value.clone())))
+        .map(|(address_type, value)| GatewayStatusAddresses {
+            r#type: Some(address_type.to_string()),
+            value,
         })
         .collect()
 }
@@ -1758,10 +1999,13 @@ mod tests {
             };
             let result = sozu_gw_builder::build(&sozu_gw_builder::BuildConfig::default(), &inputs);
             let gateway = &result.gateways[0];
-            let awaiting_address =
-                awaiting_address.then_some("Waiting for LoadBalancer Service demo/sozu");
+            let published = if awaiting_address {
+                Publication::Pending("Waiting for LoadBalancer Service demo/sozu".to_string())
+            } else {
+                Publication::NotPublished
+            };
             assert_eq!(gateway.generation, Some(3), "the build keeps what it saw");
-            let mut conditions = build_gateway_conditions(gateway, &current, awaiting_address);
+            let mut conditions = build_gateway_conditions(gateway, &current, &published);
             let (first, second) = (typed(&conditions[0]), typed(&conditions[1]));
             assert_eq!(first.status, accepted);
             assert_eq!(first.reason, reason);
@@ -1769,7 +2013,7 @@ mod tests {
             if reason == "ListenersNotValid" {
                 assert!(first.message.contains("example.com/unsupported"));
             }
-            if awaiting_address.is_some() && gateway.programmed {
+            if awaiting_address && gateway.programmed {
                 assert_eq!(second.status, "False");
                 assert_eq!(second.reason, "AddressNotAssigned");
                 assert_eq!(second.message, "Waiting for LoadBalancer Service demo/sozu");
@@ -1812,7 +2056,7 @@ mod tests {
                 "conditions": conditions,
                 "listeners": listeners
             });
-            let rebuilt = build_gateway_conditions(gateway, &current, awaiting_address);
+            let rebuilt = build_gateway_conditions(gateway, &current, &published);
             assert_eq!(conditions, rebuilt, "reconciliation must be a no-op");
             assert_eq!(
                 serde_json::to_value(&listeners).unwrap(),
@@ -1822,14 +2066,14 @@ mod tests {
             // A live object that moved on does not move the result built
             // before it: generation 4 is observed only once a build saw it.
             current.metadata.generation = Some(4);
-            let stale = build_gateway_conditions(gateway, &current, awaiting_address);
+            let stale = build_gateway_conditions(gateway, &current, &published);
             assert_eq!(conditions, stale);
             let moved_on: Gateway =
                 serde_json::from_value(serde_json::to_value(&current).unwrap()).unwrap();
             inputs.gateways = vec![std::sync::Arc::new(moved_on)];
             let result = sozu_gw_builder::build(&sozu_gw_builder::BuildConfig::default(), &inputs);
             let gateway = &result.gateways[0];
-            let updated = build_gateway_conditions(gateway, &current, awaiting_address);
+            let updated = build_gateway_conditions(gateway, &current, &published);
             assert_ne!(conditions, updated);
             let updated_listeners = build_listeners_status(gateway, &current);
             let listener_conditions = updated_listeners.iter().flat_map(|l| &l.conditions);
@@ -2631,6 +2875,17 @@ mod tests {
                             409,
                             json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Conflict","message":"identity or resourceVersion changed","code":409}),
                         )
+                    } else if gateway
+                        && patch["status"]["addresses"]
+                            .as_array()
+                            .is_some_and(|addresses| addresses.len() > 16)
+                    {
+                        // The Gateway CRD's `status.addresses` maxItems: the
+                        // apiserver refuses the whole status patch.
+                        (
+                            422,
+                            json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Invalid","message":"status.addresses: Too many: must have at most 16 items","code":422}),
+                        )
                     } else {
                         let version: u64 = state.object["metadata"]["resourceVersion"]
                             .as_str()
@@ -2768,10 +3023,14 @@ mod tests {
             insecure_frontend_validation: false,
             problems: vec![],
             listeners: vec![],
+            requested_addresses: vec![],
         }
     }
 
     const PENDING: &str = "Waiting for LoadBalancer Service sozu-system/sozu-gateway";
+
+    /// The publish Service the address tests configure.
+    const PUBLISH_SERVICE: Option<(&str, &str)> = Some(("sozu-system", "gw"));
 
     fn pending() -> Publication {
         Publication::Pending(PENDING.to_string())
@@ -3049,6 +3308,671 @@ mod tests {
         let after = conditions(&state.object);
         assert_eq!(after.len(), 3);
         assert_eq!(after[0], foreign);
+    }
+
+    fn requested(address_type: AddressType, value: Option<&str>) -> RequestedAddress {
+        RequestedAddress {
+            address_type,
+            value: value.map(str::to_string),
+        }
+    }
+
+    fn published(addresses: &[(&str, &str)]) -> Publication {
+        Publication::Ready(
+            addresses
+                .iter()
+                .map(|(address_type, value)| GatewayStatusAddresses {
+                    r#type: Some(address_type.to_string()),
+                    value: value.to_string(),
+                })
+                .collect(),
+        )
+    }
+
+    /// A requested address is one the gateway can use exactly when its Service
+    /// publishes it: `AddressNotUsable` for a value it does not publish,
+    /// `AddressNotAssigned` for an empty value of a type it has none of, and
+    /// both when no publish Service tells what it has. A pending Service keeps
+    /// its own reason whatever was requested.
+    #[test]
+    fn requested_addresses_are_checked_against_the_published_ones() {
+        use AddressType::{Hostname, IpAddress};
+        let lb = published(&[("IPAddress", "198.51.100.4"), ("IPAddress", "2001:db8::4")]);
+        let elb = published(&[("Hostname", "lb.example.com")]);
+        let not_published = Publication::NotPublished;
+        let pending = pending();
+        for (requests, publication, expected) in [
+            (vec![], &lb, None),
+            (vec![], &not_published, None),
+            (vec![], &pending, Some("AddressNotAssigned")),
+            (vec![requested(IpAddress, Some("198.51.100.4"))], &lb, None),
+            (vec![requested(IpAddress, Some("2001:DB8:0::4"))], &lb, None),
+            (
+                vec![requested(IpAddress, Some("::ffff:198.51.100.4"))],
+                &lb,
+                None,
+            ),
+            (vec![requested(IpAddress, None)], &lb, None),
+            (
+                vec![requested(Hostname, Some("LB.example.com"))],
+                &elb,
+                None,
+            ),
+            (vec![requested(Hostname, None)], &elb, None),
+            (
+                vec![
+                    requested(IpAddress, Some("198.51.100.4")),
+                    requested(IpAddress, Some("203.0.113.9")),
+                ],
+                &lb,
+                Some("AddressNotUsable"),
+            ),
+            (
+                vec![requested(Hostname, Some("198.51.100.4"))],
+                &lb,
+                Some("AddressNotUsable"),
+            ),
+            (
+                vec![requested(IpAddress, Some("lb.example.com"))],
+                &elb,
+                Some("AddressNotUsable"),
+            ),
+            (
+                vec![requested(Hostname, None)],
+                &lb,
+                Some("AddressNotAssigned"),
+            ),
+            (
+                vec![
+                    requested(Hostname, None),
+                    requested(IpAddress, Some("203.0.113.9")),
+                ],
+                &lb,
+                Some("AddressNotUsable"),
+            ),
+            (
+                vec![requested(IpAddress, Some("198.51.100.4"))],
+                &not_published,
+                Some("AddressNotUsable"),
+            ),
+            (
+                vec![requested(IpAddress, None)],
+                &not_published,
+                Some("AddressNotAssigned"),
+            ),
+            (
+                vec![requested(IpAddress, Some("198.51.100.4"))],
+                &pending,
+                Some("AddressNotAssigned"),
+            ),
+        ] {
+            let shortfall = address_shortfall(&requests, publication);
+            assert_eq!(
+                shortfall.as_ref().map(|(reason, _)| *reason),
+                expected,
+                "{requests:?} against {publication:?}"
+            );
+        }
+    }
+
+    /// The spec asks the message to say which address is the problem and how
+    /// to resolve it; it names only the missing ones, and what the gateway has.
+    /// While the publish Service has no address yet, the message is why, as
+    /// the publication tells it, whatever was requested.
+    #[test]
+    fn an_address_shortfall_names_the_request_and_what_the_gateway_has() {
+        use AddressType::{Hostname, IpAddress};
+        for requests in [vec![], vec![requested(IpAddress, Some("198.51.100.4"))]] {
+            assert_eq!(
+                address_shortfall(&requests, &pending()),
+                Some(("AddressNotAssigned", PENDING.to_string())),
+                "{requests:?}"
+            );
+        }
+        let lb = published(&[("IPAddress", "198.51.100.4")]);
+        let (_, message) = address_shortfall(
+            &[
+                requested(IpAddress, Some("198.51.100.4")),
+                requested(IpAddress, Some("203.0.113.9")),
+            ],
+            &lb,
+        )
+        .unwrap();
+        assert!(
+            message.starts_with("Requested address \"203.0.113.9\" (IPAddress) is not available:"),
+            "{message}"
+        );
+        assert!(
+            message.contains("\"198.51.100.4\" (IPAddress)."),
+            "{message}"
+        );
+        let (_, message) = address_shortfall(
+            &[
+                requested(IpAddress, Some("203.0.113.9")),
+                requested(IpAddress, Some("203.0.113.10")),
+            ],
+            &lb,
+        )
+        .unwrap();
+        assert!(message.starts_with("Requested addresses "), "{message}");
+        let (_, message) =
+            address_shortfall(&[requested(Hostname, None), requested(Hostname, None)], &lb)
+                .unwrap();
+        assert!(
+            message.starts_with("No Hostname address can be assigned:"),
+            "{message}"
+        );
+        // Both shortfalls at once: one reason, but the message names both.
+        let (reason, message) = address_shortfall(
+            &[
+                requested(Hostname, None),
+                requested(IpAddress, Some("203.0.113.9")),
+            ],
+            &lb,
+        )
+        .unwrap();
+        assert_eq!(reason, "AddressNotUsable");
+        assert!(
+            message.starts_with(
+                "Requested address \"203.0.113.9\" (IPAddress) is not available, and no \
+                 Hostname address can be assigned:"
+            ),
+            "{message}"
+        );
+        assert!(message.ends_with(". Request one of those"), "{message}");
+        let (_, message) = address_shortfall(
+            &[requested(IpAddress, Some("203.0.113.9"))],
+            &Publication::NotPublished,
+        )
+        .unwrap();
+        assert!(message.contains("publishes no address"), "{message}");
+        assert!(message.contains("--publish-service"), "{message}");
+        // The chart publishes its own Service whenever Gateway status is
+        // written, so there only its type can leave nothing to check against.
+        assert!(
+            message.contains("service.type"),
+            "the chart's way to give it an address: {message}"
+        );
+
+        let many: Vec<String> = (1..=8).map(|i| format!("198.51.100.{i}")).collect();
+        let many: Vec<(&str, &str)> = many.iter().map(|v| ("IPAddress", v.as_str())).collect();
+        let (_, message) = address_shortfall(
+            &[requested(IpAddress, Some("203.0.113.9"))],
+            &published(&many),
+        )
+        .unwrap();
+        assert!(message.contains("(+3 more)"), "{message}");
+        assert!(!message.contains("198.51.100.6"), "{message}");
+    }
+
+    /// A load-balancer ingress point that carries both an IP and a hostname
+    /// publishes both, from the Service through the publication to the
+    /// condition and `status.addresses`: requesting either is met, and the
+    /// requested one is listed first. The list is the same whatever order the
+    /// provider writes its points in, and a hostname several points share is
+    /// listed once.
+    #[tokio::test]
+    async fn an_ingress_point_with_an_ip_and_a_hostname_publishes_both() {
+        let service = |points: serde_json::Value| -> Service {
+            serde_json::from_value(json!({
+                "metadata": { "name": "gw", "namespace": "sozu-system" },
+                "spec": { "type": "LoadBalancer" },
+                "status": { "loadBalancer": { "ingress": points } }
+            }))
+            .unwrap()
+        };
+        let addresses = |publication: Publication| match publication {
+            Publication::Ready(addresses) => addresses,
+            other => panic!("expected published addresses, got {other:?}"),
+        };
+        let shared = [
+            json!({ "ip": "198.51.100.5", "hostname": "lb.example.com" }),
+            json!({ "ip": "198.51.100.4", "hostname": "lb.example.com" }),
+            json!({ "ip": "", "hostname": "other.example.com" }),
+        ];
+        let addresses = |points| {
+            serde_json::to_value(addresses(publication(
+                PUBLISH_SERVICE,
+                Some(&service(points)),
+            )))
+            .unwrap()
+        };
+        let forward = addresses(json!(shared));
+        let mut reversed = shared.to_vec();
+        reversed.reverse();
+        assert_eq!(forward, addresses(json!(reversed)));
+        assert_eq!(
+            forward,
+            json!([
+                { "type": "Hostname", "value": "other.example.com" },
+                { "type": "IPAddress", "value": "198.51.100.4" },
+                { "type": "Hostname", "value": "lb.example.com" },
+                { "type": "IPAddress", "value": "198.51.100.5" }
+            ]),
+            "IP first within a point, each address once, never an empty one"
+        );
+
+        let published = publication(
+            PUBLISH_SERVICE,
+            Some(&service(
+                json!([{ "ip": "198.51.100.4", "hostname": "lb.example.com" }]),
+            )),
+        );
+        use AddressType::{Hostname, IpAddress};
+        for requests in [
+            vec![requested(Hostname, Some("LB.example.com"))],
+            vec![requested(Hostname, None)],
+            vec![requested(IpAddress, Some("198.51.100.4"))],
+            vec![
+                requested(IpAddress, None),
+                requested(Hostname, Some("lb.example.com")),
+            ],
+        ] {
+            assert_eq!(
+                address_shortfall(&requests, &published),
+                None,
+                "{requests:?} against {published:?}"
+            );
+        }
+
+        let class: GatewayClass = serde_json::from_value(json!({
+            "metadata": { "name": "sozu" },
+            "spec": { "controllerName": "sozu.io/gateway-controller" }
+        }))
+        .unwrap();
+        let mut gateway = current_gateway();
+        gateway["spec"]["listeners"] = json!([{ "name": "http", "protocol": "HTTP", "port": 80 }]);
+        gateway["spec"]["addresses"] = json!([{ "type": "Hostname", "value": "lb.example.com" }]);
+        let inputs = Inputs {
+            gateway_classes: vec![Arc::new(class)],
+            gateways: vec![Arc::new(serde_json::from_value(gateway.clone()).unwrap())],
+            ..Default::default()
+        };
+        let built = sozu_gw_builder::build(&sozu_gw_builder::BuildConfig::default(), &inputs);
+        let (client, state) = mock_client(gateway, false, false);
+        write_gateway(&client, &built.gateways[0], &published)
+            .await
+            .unwrap();
+        let state = state.lock().unwrap();
+        let programmed = state.object["status"]["conditions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["type"] == "Programmed")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            (programmed["status"].as_str(), programmed["reason"].as_str()),
+            (Some("True"), Some("Programmed")),
+            "{programmed}"
+        );
+        assert_eq!(
+            state.object["status"]["addresses"],
+            json!([
+                { "type": "Hostname", "value": "lb.example.com" },
+                { "type": "IPAddress", "value": "198.51.100.4" }
+            ]),
+            "the requested address first"
+        );
+    }
+
+    /// Nine load-balancer ingress points, each carrying an IP and a hostname,
+    /// publish eighteen addresses, past the sixteen a Gateway status holds:
+    /// the apiserver would refuse the whole status, conditions and listeners
+    /// included, for every Gateway. The list is cut to sixteen, the addresses
+    /// meeting the Gateway's requests first in the order requested, then the
+    /// others in the Service's order, so a request the Service meets is met by
+    /// what is listed even past the cut; the `Programmed` message says the
+    /// list was cut. Each state is a fixed point.
+    #[tokio::test]
+    async fn nine_dual_field_ingress_points_are_cut_to_the_status_limit() {
+        let points: Vec<serde_json::Value> = (1..=9)
+            .map(|i| json!({ "ip": format!("198.51.100.{i}"), "hostname": format!("lb{i}.example.com") }))
+            .collect();
+        let service: Service = serde_json::from_value(json!({
+            "metadata": { "name": "gw", "namespace": "sozu-system" },
+            "spec": { "type": "LoadBalancer" },
+            "status": { "loadBalancer": { "ingress": points } }
+        }))
+        .unwrap();
+        let published = publication(PUBLISH_SERVICE, Some(&service));
+        let all: Vec<serde_json::Value> = (1..=9)
+            .flat_map(|i| {
+                [
+                    json!({ "type": "IPAddress", "value": format!("198.51.100.{i}") }),
+                    json!({ "type": "Hostname", "value": format!("lb{i}.example.com") }),
+                ]
+            })
+            .collect();
+        assert_eq!(
+            serde_json::to_value(published.addresses()).unwrap(),
+            json!(all),
+            "the Service publishes eighteen addresses"
+        );
+        let listed = |first: &[usize]| -> serde_json::Value {
+            let rest = (0..all.len()).filter(|i| !first.contains(i));
+            json!(first
+                .iter()
+                .copied()
+                .chain(rest)
+                .take(16)
+                .map(|i| all[i].clone())
+                .collect::<Vec<_>>())
+        };
+        let class: GatewayClass = serde_json::from_value(json!({
+            "metadata": { "name": "sozu" },
+            "spec": { "controllerName": "sozu.io/gateway-controller" }
+        }))
+        .unwrap();
+        for (requests, expected, programmed) in [
+            (None, listed(&[]), ("True", "Programmed")),
+            (
+                Some(json!([{ "type": "Hostname", "value": "lb9.example.com" }])),
+                listed(&[17]),
+                ("True", "Programmed"),
+            ),
+            (
+                Some(json!([
+                    { "type": "Hostname", "value": "lb9.example.com" },
+                    { "type": "IPAddress", "value": "198.51.100.9" },
+                    { "type": "IPAddress", "value": "198.51.100.9" }
+                ])),
+                listed(&[17, 16]),
+                ("True", "Programmed"),
+            ),
+            (
+                Some(json!([{ "type": "Hostname" }, { "type": "IPAddress" }])),
+                listed(&[1, 0]),
+                ("True", "Programmed"),
+            ),
+            (
+                Some(json!([{ "type": "IPAddress", "value": "203.0.113.9" }])),
+                listed(&[]),
+                ("False", "AddressNotUsable"),
+            ),
+        ] {
+            let mut gateway = current_gateway();
+            gateway["spec"]["listeners"] =
+                json!([{ "name": "http", "protocol": "HTTP", "port": 80 }]);
+            if let Some(requests) = &requests {
+                gateway["spec"]["addresses"] = requests.clone();
+            }
+            let inputs = Inputs {
+                gateway_classes: vec![Arc::new(class.clone())],
+                gateways: vec![Arc::new(serde_json::from_value(gateway.clone()).unwrap())],
+                ..Default::default()
+            };
+            let built = sozu_gw_builder::build(&sozu_gw_builder::BuildConfig::default(), &inputs);
+            let (client, state) = mock_client(gateway, false, false);
+            write_gateway(&client, &built.gateways[0], &published)
+                .await
+                .unwrap_or_else(|e| panic!("{requests:?}: {e}"));
+            let patches = state.lock().unwrap().patches;
+            write_gateway(&client, &built.gateways[0], &published)
+                .await
+                .unwrap();
+            let state = state.lock().unwrap();
+            assert_eq!(state.patches, patches, "{requests:?}: a fixed point");
+            assert_eq!(
+                state.object["status"]["addresses"], expected,
+                "{requests:?}"
+            );
+            let condition = state.object["status"]["conditions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["type"] == "Programmed")
+                .unwrap()
+                .clone();
+            assert_eq!(
+                (condition["status"].as_str(), condition["reason"].as_str()),
+                (Some(programmed.0), Some(programmed.1)),
+                "{requests:?}: {condition}"
+            );
+            let message = condition["message"].as_str().unwrap();
+            assert!(
+                message.contains("status.addresses lists 16 of the 18 addresses"),
+                "{requests:?}: {message}"
+            );
+        }
+    }
+
+    /// Listeners that cannot be programmed keep `Invalid` as the reason, but
+    /// a requested address that cannot be met is still told in the message,
+    /// so it is not discovered only once the listeners are fixed. A Gateway
+    /// that requests nothing keeps its listener message alone, whatever the
+    /// publish Service's state. Only a Gateway with programmed listeners is
+    /// told it is served on the published addresses meanwhile: one rejected
+    /// or with no listener programmed is served nowhere.
+    #[test]
+    fn a_listener_failure_still_tells_an_unavailable_address() {
+        use AddressType::IpAddress;
+        let current: DynamicObject = serde_json::from_value(current_gateway()).unwrap();
+        let mut gw = gateway_result();
+        gw.programmed = false;
+        gw.problems = vec![Problem::ServiceNotFound {
+            service: "demo/missing".into(),
+        }];
+        let lb = published(&[("IPAddress", "198.51.100.4")]);
+        let programmed = |gw: &GatewayResult, published: &Publication| {
+            typed(
+                build_gateway_conditions(gw, &current, published)
+                    .iter()
+                    .find(|c| c["type"] == "Programmed")
+                    .unwrap(),
+            )
+        };
+
+        let alone = programmed(&gw, &lb);
+        assert_eq!(
+            (alone.status.as_str(), alone.reason.as_str()),
+            ("False", "Invalid")
+        );
+        assert!(alone.message.contains("demo/missing"), "{}", alone.message);
+        for publication in [&lb, &pending(), &Publication::NotPublished] {
+            assert_eq!(
+                programmed(&gw, publication).message,
+                alone.message,
+                "no request, nothing added against {publication:?}"
+            );
+        }
+
+        gw.requested_addresses = vec![requested(IpAddress, Some("203.0.113.9"))];
+        let waiting = programmed(&gw, &pending());
+        assert_eq!(
+            (waiting.status.as_str(), waiting.reason.as_str()),
+            ("False", "Invalid")
+        );
+        assert_eq!(
+            waiting.message,
+            format!("{}; {PENDING}", alone.message),
+            "a request waits with the publish Service, which the message names"
+        );
+        let both = programmed(&gw, &lb);
+        assert_eq!(
+            (both.status.as_str(), both.reason.as_str()),
+            ("False", "Invalid")
+        );
+        assert!(both.message.starts_with(&alone.message), "{}", both.message);
+        assert!(
+            both.message
+                .contains("Requested address \"203.0.113.9\" (IPAddress) is not available"),
+            "{}",
+            both.message
+        );
+        assert!(
+            both.message.contains("\"198.51.100.4\""),
+            "{}",
+            both.message
+        );
+        assert!(
+            !both.message.contains("served"),
+            "nothing of it is served: {}",
+            both.message
+        );
+        let mut rejected = gw.clone();
+        rejected.accepted = false;
+        rejected.accepted_reason = "UnsupportedAddress";
+        rejected.problems = vec![Problem::GatewayAddressUnsupported {
+            address_type: "NamedAddress".into(),
+            value: Some("my-address".into()),
+        }];
+        let message = programmed(&rejected, &lb).message;
+        assert!(
+            message.contains("Requested address \"203.0.113.9\" (IPAddress) is not available")
+                && !message.contains("served"),
+            "a rejected Gateway is served nowhere: {message}"
+        );
+
+        let mut served = gw.clone();
+        served.programmed = true;
+        served.problems.clear();
+        let unusable = programmed(&served, &lb);
+        assert_eq!(
+            (unusable.status.as_str(), unusable.reason.as_str()),
+            ("False", "AddressNotUsable")
+        );
+        assert!(
+            unusable
+                .message
+                .ends_with(". Request one of those, or leave the value empty; meanwhile its programmed listeners are served on those addresses"),
+            "{}",
+            unusable.message
+        );
+        let unchecked = programmed(&served, &Publication::NotPublished);
+        assert!(
+            !unchecked.message.contains("served"),
+            "no address is published to be served on: {}",
+            unchecked.message
+        );
+
+        gw.requested_addresses = vec![requested(IpAddress, Some("198.51.100.4"))];
+        assert_eq!(
+            programmed(&gw, &lb).message,
+            alone.message,
+            "a request that is met adds nothing"
+        );
+    }
+
+    /// The `GatewayStaticAddresses` walk, through the builder and the status
+    /// writer: an unsupported type rejects the Gateway; with it removed, an
+    /// address the gateway does not publish leaves it accepted but not
+    /// programmed; with that removed too, it is programmed, with exactly the
+    /// published address. The published address is written all along: it is
+    /// where the Gateway's listeners are reachable. Each state is a fixed point,
+    /// a result built from the previous spec is never written over the next one,
+    /// and a condition another controller keeps on the Gateway stays in its
+    /// place, once and as read, all along.
+    #[tokio::test]
+    async fn static_addresses_walk_from_unsupported_to_unusable_to_programmed() {
+        let usable = json!({ "type": "IPAddress", "value": "198.51.100.4" });
+        let unusable = json!({ "type": "IPAddress", "value": "203.0.113.9" });
+        let invalid = json!({ "type": "test/fake-invalid-type", "value": "fake address teehee!" });
+        let published = published(&[("IPAddress", "198.51.100.4")]);
+        let foreign = foreign_condition("example.net/GatewayCheck", 1);
+        let mut gateway = current_gateway();
+        gateway["spec"]["listeners"] = json!([{ "name": "http", "protocol": "HTTP", "port": 80 }]);
+        gateway["status"] = json!({ "conditions": [foreign] });
+        let (client, state) = mock_client(gateway, false, false);
+        let mut previous: Option<GatewayResult> = None;
+        let class: GatewayClass = serde_json::from_value(json!({
+            "metadata": { "name": "sozu" },
+            "spec": { "controllerName": "sozu.io/gateway-controller" }
+        }))
+        .unwrap();
+        for (generation, addresses, accepted, programmed) in [
+            (
+                1,
+                json!([invalid, unusable, usable]),
+                ("False", "UnsupportedAddress"),
+                ("False", "Invalid"),
+            ),
+            (
+                2,
+                json!([unusable, usable]),
+                ("True", "Accepted"),
+                ("False", "AddressNotUsable"),
+            ),
+            (
+                3,
+                json!([usable]),
+                ("True", "Accepted"),
+                ("True", "Programmed"),
+            ),
+        ] {
+            let current = {
+                let mut state = state.lock().unwrap();
+                state.object["spec"]["addresses"] = addresses;
+                state.object["metadata"]["generation"] = json!(generation);
+                state.object.clone()
+            };
+            let inputs = Inputs {
+                gateway_classes: vec![Arc::new(class.clone())],
+                gateways: vec![Arc::new(serde_json::from_value(current).unwrap())],
+                ..Default::default()
+            };
+            let built = sozu_gw_builder::build(&sozu_gw_builder::BuildConfig::default(), &inputs);
+            if let Some(stale) = previous.take() {
+                let before = state.lock().unwrap().patches;
+                write_gateway(&client, &stale, &published).await.unwrap();
+                assert_eq!(
+                    state.lock().unwrap().patches,
+                    before,
+                    "generation {generation}: the previous spec's result is deferred"
+                );
+            }
+            write_gateway(&client, &built.gateways[0], &published)
+                .await
+                .unwrap();
+            let patches = state.lock().unwrap().patches;
+            write_gateway(&client, &built.gateways[0], &published)
+                .await
+                .unwrap();
+            previous = Some(built.gateways[0].clone());
+            let state = state.lock().unwrap();
+            assert_eq!(
+                state.patches, patches,
+                "generation {generation}: a fixed point"
+            );
+            let written = state.object["status"]["conditions"].as_array().unwrap();
+            assert_eq!(written[0], foreign, "generation {generation}");
+            assert_eq!(
+                written
+                    .iter()
+                    .filter(|c| c["type"] == "example.net/GatewayCheck")
+                    .count(),
+                1,
+                "generation {generation}"
+            );
+            let condition = |type_: &str| {
+                let condition = state.object["status"]["conditions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|c| c["type"] == type_)
+                    .unwrap()
+                    .clone();
+                assert_eq!(condition["observedGeneration"], json!(generation));
+                (
+                    condition["status"].as_str().unwrap().to_string(),
+                    condition["reason"].as_str().unwrap().to_string(),
+                )
+            };
+            assert_eq!(
+                condition("Accepted"),
+                (accepted.0.to_string(), accepted.1.to_string()),
+                "generation {generation}"
+            );
+            assert_eq!(
+                condition("Programmed"),
+                (programmed.0.to_string(), programmed.1.to_string()),
+                "generation {generation}"
+            );
+            assert_eq!(
+                state.object["status"]["addresses"],
+                json!([{ "type": "IPAddress", "value": "198.51.100.4" }])
+            );
+        }
     }
 
     #[tokio::test]

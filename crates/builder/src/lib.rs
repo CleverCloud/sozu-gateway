@@ -23,7 +23,8 @@ use sozu_gw_ir as ir;
 mod gateway;
 mod selector;
 pub use gateway::{
-    GatewayClassResult, GatewayResult, ListenerStatus, RouteKind, RouteParentResult, RouteResult,
+    AddressType, GatewayClassResult, GatewayResult, ListenerStatus, RequestedAddress, RouteKind,
+    RouteParentResult, RouteResult,
 };
 
 const SERVICE_NAME_LABEL: &str = "kubernetes.io/service-name";
@@ -850,6 +851,16 @@ pub enum Problem {
     GatewayParametersUnsupported {
         reference: String,
     },
+    /// A Gateway `spec.addresses` entry of a type this controller cannot
+    /// serve: anything but `IPAddress` and `Hostname`, the two kinds of
+    /// address a Service has. The Gateway API rejects such a Gateway
+    /// (`Accepted: False` / `UnsupportedAddress`), and like one with an
+    /// unsupported `parametersRef` it programs nothing.
+    GatewayAddressUnsupported {
+        address_type: String,
+        /// `None` when the entry has no value.
+        value: Option<String>,
+    },
 }
 
 impl Problem {
@@ -905,6 +916,7 @@ impl Problem {
             Problem::CACertificateRefNotResolved { .. } => "CACertificateRefNotResolved",
             Problem::NoValidCACertificate { .. } => "NoValidCACertificate",
             Problem::GatewayParametersUnsupported { .. } => "GatewayParametersUnsupported",
+            Problem::GatewayAddressUnsupported { .. } => "GatewayAddressUnsupported",
         }
     }
 
@@ -987,6 +999,10 @@ pub struct ClaimedName {
 /// `namespace/name` up to 317, a Secret name up to 253 — so the budget is
 /// enforced rather than assumed, with room to spare under the limit.
 const CLAIMED_NAMES_MESSAGE_BUDGET: usize = 900;
+
+/// The most a [`Problem::GatewayAddressUnsupported`] message takes, in bytes,
+/// for the same reason: it is an Event note too.
+const ADDRESS_MESSAGE_BUDGET: usize = 900;
 
 /// `s` cut to at most `max` bytes at a character boundary, `…` marking the
 /// cut, so a cut never splits a UTF-8 sequence and is never silent.
@@ -1449,6 +1465,28 @@ impl std::fmt::Display for Problem {
                 "Gateway infrastructure.parametersRef {reference} is not supported by this \
                  controller; the Gateway cannot be configured"
             ),
+            Problem::GatewayAddressUnsupported {
+                address_type,
+                value,
+            } => {
+                // Both pieces are the tenant's, and the value has no grammar
+                // for a type the CRD does not know: each is clipped as it is
+                // rendered, escapes included, so the note keeps its budget.
+                const PIECE: usize = 200;
+                let piece = |s: &str| clip(&format!("{s:?}"), PIECE).into_owned();
+                let entry = match value {
+                    Some(value) => piece(value),
+                    None => "with no value".to_string(),
+                };
+                let message = format!(
+                    "Gateway spec.addresses requests an address of type {}, which this \
+                     controller cannot assign: a Gateway only has the IPAddress or Hostname \
+                     addresses of the Service in front of its proxy, so the Gateway cannot be \
+                     accepted (entry {entry})",
+                    piece(address_type)
+                );
+                f.write_str(&clip(&message, ADDRESS_MESSAGE_BUDGET))
+            }
         }
     }
 }

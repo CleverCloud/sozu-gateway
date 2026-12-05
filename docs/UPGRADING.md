@@ -4,6 +4,77 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## Gateway `spec.addresses` is checked
+
+A Gateway's `spec.addresses` used to be ignored without a word: the Gateway
+read `Programmed: True` whatever it requested. The controller still assigns
+no address — a Gateway has the addresses of the Service in front of its proxy
+(the publish Service, shared by every Gateway of the instance, or a
+provisioned instance's own Service) and no other — but it now checks each
+request against them and says when one cannot be met, as the Gateway API
+requires. On the first reconcile after the upgrade:
+
+- **A type other than `IPAddress` or `Hostname` rejects the Gateway**
+  (`Accepted: False` / `UnsupportedAddress`, a `GatewayAddressUnsupported`
+  Warning Event). `NamedAddress` and domain-prefixed types name nothing this
+  controller can look up. Like a Gateway with an unsupported `parametersRef`,
+  it programs no routes or certificates any more, so its traffic stops: remove
+  the entry first.
+- **A value the Service does not publish reads `Programmed: False` /
+  `AddressNotUsable`**, the message naming it and the addresses the gateway
+  has. An entry with no value is met by any published address of its type,
+  and reads `Programmed: False` / `AddressNotAssigned` when there is none
+  (asking for a `Hostname` from a Service with only IPs). These Gateways stay
+  served on the published addresses when their listeners are programmed, and
+  `status.addresses` keeps listing them: only the condition changes. Request a
+  published address, or leave the value empty.
+- **`status.addresses` lists a load-balancer hostname next to its IP.** A
+  load-balancer ingress point that carries both an IP and a hostname used to
+  be published as its IP only; it now publishes both, as the Ingress status
+  already did, so a Gateway may request either. Tools reading
+  `status.addresses`, such as external-dns, see the hostname from then on.
+- **`status.addresses` holds at most 16 addresses, the requested ones
+  first.** That is the Gateway CRD's limit, and the apiserver refuses a longer
+  list together with the rest of the status, conditions included, so a
+  Service publishing more than 16 addresses left every Gateway's status
+  unwritten; now that an ingress point with both an IP and a hostname counts
+  twice, nine such points reach it. The list starts with an address meeting
+  each `spec.addresses` entry, in the order requested, then the others in the
+  Service's order, up to 16, and the `Programmed` message says when it was
+  cut. On a Gateway that requests addresses, they move to the front of its
+  list (one status write).
+- **Without a published address, any request reads `Programmed: False`**,
+  with the reasons above: the controller then knows of no address to check it
+  against. That is the case without a publish Service (`--publish-service`)
+  and with one whose type carries no address. The chart publishes its own
+  Service whenever Gateway status writes are on (see
+  [Gateway addresses no longer need `rbac.allowStatusWrites`](#gateway-addresses-no-longer-need-rbacallowstatuswrites)),
+  so on a chart install only a `NodePort` Service type (`service.type`, or
+  `gatewayProvisioning.service.type` for a provisioned Gateway) leaves nothing
+  to check against: a Gateway with `spec.addresses` there reads `Programmed: False`
+  until its request is removed. While a `LoadBalancer` Service waits for its
+  address, every Gateway reads `Programmed: False` / `AddressNotAssigned`
+  whatever it requests, as it already did, the message naming the Service
+  waited for.
+
+To list the Gateways that request addresses, with what they request (set
+`controller` to the chart's `ingressClass.controllerValue` if you changed it;
+Gateways of other controllers' classes are left out):
+
+```sh
+controller=sozu.io/gateway-controller
+classes=$(kubectl get gatewayclass -o json | jq -c --arg c "$controller" \
+  '[.items[] | select(.spec.controllerName == $c) | .metadata.name]')
+kubectl get gateway -A -o json | jq -r --argjson classes "$classes" '.items[]
+  | select(.spec.gatewayClassName | IN($classes[]))
+  | select((.spec.addresses // []) != [])
+  | "\(.metadata.namespace)/\(.metadata.name) \(.spec.addresses | map("\(.type // "IPAddress")=\(.value // "")") | join(","))"'
+```
+
+The IR and the shadow format are unchanged.
+
+---
+
 ## A Gateway HTTPS listener that asks for client certificates is no longer served
 
 A Gateway's `spec.tls.frontend` asks its HTTPS listeners to validate client

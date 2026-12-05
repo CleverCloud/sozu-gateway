@@ -502,9 +502,10 @@ passes, and so does response header modification since the 2026-11-23 rows, whil
 fails one case. The 2026-12-01 v1.7.0 row declared every non-mesh feature that has a test, to map
 what works.
 Left out although their tests passed on 2026-12-01: `HTTPRouteDestinationPortMatching`, an
-experimental-channel feature; `GatewayAddressEmpty`, which passed only because `spec.addresses` is
-ignored; `HTTPRouteRetryConnectionError`, which passed on Sōzu's own failover after a refused
-connect while the rule's `retry` is reported but not applied. Core features (`Gateway`, `HTTPRoute`, …) are not
+experimental-channel feature; `GatewayAddressEmpty`, which passed only because `spec.addresses` was
+ignored then (now that it is checked, the test needs the gateway's Service to publish an IP address,
+and no recorded run has passed it since); `HTTPRouteRetryConnectionError`, which passed on Sōzu's
+own failover after a refused connect while the rule's `retry` is reported but not applied. Core features (`Gateway`, `HTTPRoute`, …) are not
 listed: a conformance profile adds its own, and none passes in full.
 
 The list lives in [`controller/src/status.rs`](../crates/controller/src/status.rs) whose rule is
