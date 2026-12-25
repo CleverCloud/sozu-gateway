@@ -143,6 +143,16 @@ pub struct BuildConfig {
     /// command socket. A gRPC client without TLS speaks nothing else, so an
     /// HTTP listener admits GRPCRoutes only when it is on.
     pub h2c_prior_knowledge: bool,
+    /// `(namespace, name)` of the Service this gateway is published behind.
+    /// Its addresses and its endpoints, read from [`Inputs`] on every build,
+    /// are the gateway's own and never programmed as backends on a port of
+    /// `exposure` ([`Problem::GatewayAsBackend`]). `None` when unknown: only
+    /// `pod_ips` are then refused.
+    pub publish_service: Option<(String, String)>,
+    /// The IPs of the Pod this controller runs in, Sōzu's own: refused like
+    /// the Service's endpoints, which do not hold them until the Pod is in the
+    /// Service.
+    pub pod_ips: Vec<IpAddr>,
 }
 
 /// The controller-wide health-check default: the `--default-health-check` and
@@ -381,6 +391,8 @@ impl Default for BuildConfig {
             sozu_request_headers: SozuRequestHeaders::default(),
             // Off, as the chart's `sozu.h2cPriorKnowledge` defaults.
             h2c_prior_knowledge: false,
+            publish_service: None,
+            pod_ips: vec![],
         }
     }
 }
@@ -509,6 +521,25 @@ pub enum Problem {
     /// the same Service keep resolving.
     FqdnEndpointsUnsupported {
         service: String,
+    },
+    /// Ready endpoints of this Service are the gateway itself: its own Pod,
+    /// another replica, or an address of the Service it is published behind,
+    /// on a port the gateway serves there ([`OwnAddresses`]). Forwarding to
+    /// one would bring the request back to the listener it came from, matched
+    /// by the same route and forwarded again, each hop holding connections
+    /// every tenant shares, and Sōzu does not detect the loop. They are left
+    /// out, and the Service's other endpoints keep serving; with none left it
+    /// is a Service without ready endpoints ([`Problem::NoReadyEndpoints`],
+    /// reported beside it).
+    ///
+    /// One report per Service, whatever the number of addresses: a gateway has
+    /// as many as it has replicas.
+    GatewayAsBackend {
+        /// `namespace/name`.
+        service: String,
+        /// Sorted, without duplicates; the rendered message shows the first
+        /// few.
+        addresses: Vec<IpAddr>,
     },
     /// The Service's `sozu.io/health-check*` annotations do not describe a
     /// check Sōzu accepts: a mode other than `tcp`/`off`, a value that is not
@@ -1083,6 +1114,7 @@ impl Problem {
             Problem::ServicePortProtocolMismatch { .. } => "ServicePortProtocolMismatch",
             Problem::NoReadyEndpoints { .. } => "NoReadyEndpoints",
             Problem::FqdnEndpointsUnsupported { .. } => "FqdnEndpointsUnsupported",
+            Problem::GatewayAsBackend { .. } => "GatewayAsBackend",
             Problem::InvalidHealthCheck { .. } => "InvalidHealthCheck",
             Problem::HealthCheckNotApplied { .. } => "HealthCheckNotApplied",
             Problem::RouteCollision { .. } => "RouteCollision",
@@ -1376,6 +1408,21 @@ impl std::fmt::Display for Unbounded<'_> {
                 f,
                 "Service {service:?} has an EndpointSlice of addressType \"FQDN\", which is not supported (backends must be pod IPs); the slice was ignored"
             ),
+            Problem::GatewayAsBackend { service, addresses } => {
+                /// Addresses listed at most, the others counted.
+                const SHOWN: usize = 3;
+                let shown: Vec<String> =
+                    addresses.iter().take(SHOWN).map(IpAddr::to_string).collect();
+                write!(f, "Service {service:?} has this gateway itself among its endpoints (")?;
+                f.write_str(&shown.join(", "))?;
+                if addresses.len() > SHOWN {
+                    write!(f, " and {} more", addresses.len() - SHOWN)?;
+                }
+                f.write_str(
+                    "): the gateway does not forward to a port it serves itself, so they are not \
+                     programmed as backends",
+                )
+            }
             Problem::InvalidHealthCheck { service, reason } => write!(
                 f,
                 "Service {service:?} asks for a health check Sōzu cannot run ({reason}); its \
@@ -1903,7 +1950,9 @@ pub struct BuildOutput {
     /// (`ServiceNotFound`, `NoReadyEndpoints`, …) are included on purpose: an
     /// EndpointSlice appearing later for a still-broken backend must count as
     /// relevant. The controller uses this set to ignore EndpointSlice churn
-    /// from workloads no route cares about.
+    /// from workloads no route cares about. The Service the gateway is
+    /// published behind ([`BuildConfig::publish_service`]) is always among
+    /// them: its endpoints are the gateway's replicas, refused as backends.
     pub referenced_services: BTreeSet<String>,
 }
 
@@ -2380,10 +2429,103 @@ pub(crate) struct Index<'a> {
     /// The controller-wide health-check default, read wherever a Service's
     /// cluster settings are ([`add_service_route`]).
     pub(crate) health_check: &'a HealthCheckDefault,
+    /// Where the gateway itself is reached, never a backend.
+    own_addresses: OwnAddresses,
+}
+
+/// Every address known to be the gateway itself, in canonical form (an
+/// IPv4-mapped IPv6 address is dialled as the IPv4 one), and the ports it
+/// serves there. Only the two together are the gateway: the metrics endpoint
+/// of its Pods is not, nor is an application in the host network of a node
+/// whose IP a load balancer publishes as the Service's.
+///
+/// Read from the caches on every build: replicas come and go, and a load
+/// balancer gets its address late.
+#[derive(Default)]
+struct OwnAddresses {
+    /// The IPs of the Pod the controller runs in, and of every endpoint of the
+    /// Service it is published behind, whatever its conditions: a replica that
+    /// is not ready yet, or drains, still has its listeners open.
+    pods: BTreeSet<IpAddr>,
+    /// That Service's cluster, external and load-balancer ingress IPs. A load
+    /// balancer's hostname is not resolved: the builder does no I/O.
+    service: BTreeSet<IpAddr>,
+    /// The ports Sōzu binds, served at `pods`.
+    bound: BTreeSet<(ir::L4Protocol, u16)>,
+    /// The ports the Service advertises for them, served at `service`.
+    advertised: BTreeSet<(ir::L4Protocol, u16)>,
+}
+
+impl OwnAddresses {
+    fn new(
+        cfg: &BuildConfig,
+        services: &BTreeMap<(String, String), &Service>,
+        slices: &BTreeMap<(String, String), Vec<&EndpointSlice>>,
+    ) -> Self {
+        let mut own = Self {
+            pods: cfg.pod_ips.iter().map(IpAddr::to_canonical).collect(),
+            ..Self::default()
+        };
+        for entry in &cfg.exposure {
+            let transport = match entry.protocol {
+                ExposedProtocol::Udp => ir::L4Protocol::Udp,
+                ExposedProtocol::Http
+                | ExposedProtocol::Https
+                | ExposedProtocol::Tcp
+                | ExposedProtocol::Tls => ir::L4Protocol::Tcp,
+            };
+            own.bound.insert((transport, entry.bind));
+            own.advertised.insert((transport, entry.port));
+        }
+        let Some(published) = &cfg.publish_service else {
+            return own;
+        };
+        // A headless Service's cluster IP is the word "None", and an FQDN
+        // slice's addresses are hostnames.
+        let canonical = |address: &String| Some(address.parse::<IpAddr>().ok()?.to_canonical());
+        own.pods.extend(
+            slices
+                .get(published)
+                .into_iter()
+                .flatten()
+                .flat_map(|slice| slice.endpoints.iter().flatten())
+                .flat_map(|endpoint| &endpoint.addresses)
+                .filter_map(canonical),
+        );
+        let service = services.get(published);
+        if let Some(spec) = service.and_then(|s| s.spec.as_ref()) {
+            own.service.extend(
+                spec.cluster_ip
+                    .iter()
+                    .chain(spec.cluster_ips.iter().flatten())
+                    .chain(spec.external_ips.iter().flatten())
+                    .filter_map(canonical),
+            );
+        }
+        own.service.extend(
+            service
+                .and_then(|s| s.status.as_ref())
+                .and_then(|s| s.load_balancer.as_ref())
+                .and_then(|lb| lb.ingress.as_ref())
+                .into_iter()
+                .flatten()
+                .filter_map(|ingress| ingress.ip.as_ref())
+                .filter_map(canonical),
+        );
+        own
+    }
+
+    /// Whether dialling `address` over `transport` reaches the gateway itself.
+    fn serves(&self, address: SocketAddr, transport: ir::L4Protocol) -> bool {
+        let ip = address.ip().to_canonical();
+        let port = (transport, address.port());
+        (self.pods.contains(&ip) && self.bound.contains(&port))
+            || (self.service.contains(&ip) && self.advertised.contains(&port))
+    }
 }
 
 impl<'a> Index<'a> {
-    pub(crate) fn build(inputs: &'a Inputs, health_check: &'a HealthCheckDefault) -> Self {
+    pub(crate) fn build(inputs: &'a Inputs, cfg: &'a BuildConfig) -> Self {
         let mut services = BTreeMap::new();
         for svc in &inputs.services {
             services.insert(
@@ -2410,12 +2552,14 @@ impl<'a> Index<'a> {
                 slices.entry(key).or_default().push(slice.as_ref());
             }
         }
+        let own_addresses = OwnAddresses::new(cfg, &services, &slices);
         Self {
             services,
             namespace_labels,
             secrets,
             slices,
-            health_check,
+            health_check: &cfg.health_check,
+            own_addresses,
         }
     }
 }
@@ -2667,8 +2811,9 @@ fn slice_port<'s>(ports: &'s [EndpointPort], svc_port: &ServicePort) -> Option<&
 }
 
 /// Resolve an Ingress backend (service + port) to (cluster_id, pod addresses).
-/// Non-fatal findings (an ignored FQDN slice) are appended to `problems`;
-/// the `Err` variant is reserved for failures that leave nothing to program.
+/// Non-fatal findings (an ignored FQDN slice, an endpoint that is the gateway
+/// itself) are appended to `problems`; the `Err` variant is reserved for
+/// failures that leave nothing to program.
 /// The addresses are sorted and free of duplicates.
 pub(crate) fn resolve_backends(
     index: &Index,
@@ -2680,6 +2825,20 @@ pub(crate) fn resolve_backends(
     let (svc_port, cluster_id) = service_port(index, namespace, service, port_ref)?;
 
     let mut addrs = Vec::new();
+    let mut own = BTreeSet::new();
+    let is_own = |address: SocketAddr| {
+        let over = |transport| index.own_addresses.serves(address, transport);
+        match port_ref {
+            PortRef::L4Number(_, protocol) => over(*protocol),
+            // Sōzu dials an HTTP route's backend over TCP, and over UDP too
+            // when the route names a port that is not a TCP one: a UDPRoute to
+            // it shares the cluster (`settle_own_addresses`).
+            PortRef::HttpNumber(_) | PortRef::Name(_) => {
+                over(ir::L4Protocol::Tcp)
+                    || (port_protocol(svc_port) != "TCP" && over(ir::L4Protocol::Udp))
+            }
+        }
+    };
     if let Some(slices) = index
         .slices
         .get(&(namespace.to_string(), service.to_string()))
@@ -2722,10 +2881,25 @@ pub(crate) fn resolve_backends(
                 }
                 for addr in &endpoint.addresses {
                     if let Ok(ip) = addr.parse::<IpAddr>() {
-                        addrs.push(SocketAddr::new(ip, pod_port));
+                        let address = SocketAddr::new(ip, pod_port);
+                        if is_own(address) {
+                            own.insert(ip.to_canonical());
+                            continue;
+                        }
+                        addrs.push(address);
                     }
                 }
             }
+        }
+    }
+
+    if !own.is_empty() {
+        let problem = Problem::GatewayAsBackend {
+            service: format!("{namespace}/{service}"),
+            addresses: own.into_iter().collect(),
+        };
+        if !problems.contains(&problem) {
+            problems.push(problem);
         }
     }
 
@@ -2869,7 +3043,7 @@ fn service_health_check<'v>(
 /// Resolve a Service+port and upsert its cluster + pod-IP backends into the
 /// shared accumulators. Shared by the Ingress and Gateway API mappers so both
 /// feed the *same* IR. Returns `(cluster_id, has_ready_endpoints)`; non-fatal
-/// findings (an ignored FQDN slice) are appended to `problems`.
+/// findings ([`resolve_backends`]) are appended to `problems`.
 // The two accumulator sets (`referenced`, `problems`) pushed it past the
 // lint's limit; bundling them would just move the noise to every call site.
 #[allow(clippy::too_many_arguments)]
@@ -3721,6 +3895,76 @@ fn settle_health_checks(
         let carries_tcp = http.contains(id.as_str()) || tcp.contains(id.as_str());
         if !carries_tcp || udp.contains_key(id.as_str()) {
             cluster.health_check = None;
+        }
+    }
+}
+
+/// Take out of a cluster that carries both a UDPRoute and HTTP traffic the
+/// endpoints that are the gateway itself over TCP, and tell the UDPRoute.
+///
+/// One Service port entry is one cluster whatever the route kind, so an
+/// Ingress or an HTTPRoute naming an entry a UDPRoute forwards to has Sōzu dial
+/// that cluster's backends over TCP too. The UDPRoute resolved them for UDP
+/// alone, on which a port the gateway serves over TCP is somebody else's; the
+/// HTTP route left them out and was told ([`resolve_backends`]).
+fn settle_own_addresses(
+    own: &OwnAddresses,
+    backends: &mut BTreeMap<String, ir::Backend>,
+    frontends: &[SourcedFrontend],
+    l4: &[gateway::L4Carrier],
+    routes: &mut [RouteResult],
+) {
+    let http: BTreeSet<&str> = frontends
+        .iter()
+        .filter_map(|sf| sf.frontend.cluster_id.as_deref())
+        .collect();
+    let shared: BTreeSet<&str> = l4
+        .iter()
+        .filter(|carrier| carrier.protocol == ir::L4Protocol::Udp)
+        .map(|carrier| carrier.cluster_id.as_str())
+        .filter(|cluster_id| http.contains(cluster_id))
+        .collect();
+    if shared.is_empty() {
+        return;
+    }
+    let mut removed: BTreeMap<String, BTreeSet<IpAddr>> = BTreeMap::new();
+    backends.retain(|_, backend| {
+        let looping = shared.contains(backend.cluster_id.as_str())
+            && own.serves(backend.address, ir::L4Protocol::Tcp);
+        if looping {
+            removed
+                .entry(backend.cluster_id.clone())
+                .or_default()
+                .insert(backend.address.ip().to_canonical());
+        }
+        !looping
+    });
+    for carrier in l4 {
+        let Some(addresses) = removed.get(&carrier.cluster_id) else {
+            continue;
+        };
+        let problem = Problem::GatewayAsBackend {
+            service: carrier.service.clone(),
+            addresses: addresses.iter().copied().collect(),
+        };
+        let problems = &mut routes[carrier.route].parents[carrier.parent].problems;
+        if !problems.contains(&problem) {
+            problems.push(problem);
+        }
+        // Left without a backend by that, it is a Service without ready
+        // endpoints for this route too, told beside the refusal as every
+        // other route kind is (a report names the Service alone).
+        if !backends
+            .values()
+            .any(|backend| backend.cluster_id == carrier.cluster_id)
+        {
+            let service = carrier.service.rsplit('/').next().unwrap_or_default();
+            let empty = Problem::NoReadyEndpoints {
+                service: service.to_string(),
+            };
+            if !problems.contains(&empty) {
+                problems.push(empty);
+            }
         }
     }
 }
@@ -4987,7 +5231,7 @@ fn served_first(candidate: &ir::Certificate, current: &ir::Certificate) -> bool 
 
 /// Compile all our-class Ingresses (+ resolved deps) into the IR.
 pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
-    let index = Index::build(inputs, &cfg.health_check);
+    let index = Index::build(inputs, cfg);
 
     let mut clusters: BTreeMap<String, ir::Cluster> = BTreeMap::new();
     let mut backends: BTreeMap<String, ir::Backend> = BTreeMap::new();
@@ -4995,6 +5239,11 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
     let mut certificates: Vec<ClaimedCert> = Vec::new();
     let mut results: Vec<IngressResult> = Vec::new();
     let mut referenced: BTreeSet<String> = BTreeSet::new();
+    // No route's, but the build reads its EndpointSlices all the same
+    // (`OwnAddresses`): a change of them must wake the controller.
+    if let Some((namespace, name)) = &cfg.publish_service {
+        referenced.insert(format!("{namespace}/{name}"));
+    }
 
     for ingress in &inputs.ingresses {
         if !is_ours(ingress, cfg) {
@@ -5488,6 +5737,13 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
         &folded,
         &gw.l4_carriers,
         &mut results,
+        &mut gw.routes,
+    );
+    settle_own_addresses(
+        &index.own_addresses,
+        &mut backends,
+        &frontends,
+        &gw.l4_carriers,
         &mut gw.routes,
     );
     // Same moment, same reason: which Service ports a programmed HTTP(S)

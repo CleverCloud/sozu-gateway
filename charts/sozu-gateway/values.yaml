@@ -166,8 +166,9 @@ rbac:
   # Grant ingresses/status so the controller can publish the gateway's
   # LoadBalancer address into each Ingress's .status (the ADDRESS column, read by
   # external-dns &co). Off by default for least-privilege; the chart then tells
-  # the controller not to write Ingress status. Gateway addresses do not depend
-  # on it: they follow allowGatewayStatusWrites below.
+  # the controller not to write Ingress status (it is told of that Service all
+  # the same, to never program the gateway as its own backend). Gateway addresses do
+  # not depend on it: they follow allowGatewayStatusWrites below.
   allowStatusWrites: false
   # Grant the Gateway API status writes: GatewayClasses, Gateways, every route
   # kind, the refusal each ListenerSet naming our Gateways reads, and the

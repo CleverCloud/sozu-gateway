@@ -287,7 +287,7 @@ class StatusPublication(RenderedChart):
         # no rbac values = the chart's own defaults.
         cases = [(None, "test/sozu", "false", None),
                  ({"allowStatusWrites": True}, "test/sozu", None, None),
-                 ({"allowGatewayStatusWrites": False}, None, None, "false"),
+                 ({"allowGatewayStatusWrites": False}, "test/sozu", "false", "false"),
                  ({"allowStatusWrites": True, "allowGatewayStatusWrites": False}, "test/sozu", None, "false")]
         for rbac, publish, ingress, gateway in cases:
             with self.subTest(rbac=rbac):
@@ -297,24 +297,38 @@ class StatusPublication(RenderedChart):
                 self.assertEqual(variables.get("SOZU_GW_INGRESS_STATUS_WRITES"), ingress)
                 self.assertEqual(variables.get("SOZU_GW_GATEWAY_STATUS_WRITES"), gateway)
                 # The binary writes each status by default once it has a Service
-                # to publish: a write the role does not grant would 403 on every pass.
-                writes_ingress = publish is not None and ingress != "false"
+                # to publish, which it always has (it must know its own addresses):
+                # a write the role does not grant would 403 on every pass.
+                writes_ingress = ingress != "false"
                 writes_gateways = gateway != "false"
                 self.assertEqual(self.granted(resources, "ingresses/status"), writes_ingress)
                 self.assertEqual(self.granted(resources, "gateways/status"), writes_gateways)
-                # Whoever writes Gateway status has the address to put in it.
-                if writes_gateways:
-                    self.assertIsNotNone(publish)
+
+    def test_every_instance_knows_its_own_addresses(self):
+        # Whatever the status switches say, or the gateway would program itself
+        # as a backend. The provisioner names each instance's Service itself.
+        pod_ips = {"fieldRef": {"apiVersion": "v1", "fieldPath": "status.podIPs"}}
+        for rbac in [{}, {"allowStatusWrites": False, "allowGatewayStatusWrites": False}]:
+            for provisioning in (False, True):
+                with self.subTest(rbac=rbac, provisioning=provisioning):
+                    resources = self.render(gatewayProvisioning={"enabled": provisioning}, rbac=rbac)
+                    default = select(resources, "Deployment", "sozu")
+                    self.assertEqual(env(default)["SOZU_GW_PUBLISH_SERVICE"], "test/sozu")
+                    for deployment in [default] + ([config(resources)["deployment"]] if provisioning else []):
+                        controller = next(c for c in deployment["spec"]["template"]["spec"]["containers"]
+                                          if c["name"] == "controller")
+                        self.assertEqual([e["valueFrom"] for e in controller["env"]
+                                          if e["name"] == "SOZU_GW_POD_IPS"], [pod_ips])
 
     def test_ingress_only_instance_publishes_no_gateway_address(self):
         # With provisioning, each Gateway gets its own instance and Service from
         # the provisioner; the release's instance programs Ingress only.
-        for rbac, publish in [(None, None), ({"allowStatusWrites": True}, "test/sozu")]:
+        for rbac, ingress in [(None, "false"), ({"allowStatusWrites": True}, None)]:
             with self.subTest(rbac=rbac):
                 resources = self.render(gatewayProvisioning={"enabled": True}, **({"rbac": rbac} if rbac else {}))
                 variables = env(select(resources, "Deployment", "sozu"))
-                self.assertEqual(variables.get("SOZU_GW_PUBLISH_SERVICE"), publish)
-                self.assertNotIn("SOZU_GW_INGRESS_STATUS_WRITES", variables)
+                self.assertEqual(variables["SOZU_GW_INGRESS_ONLY"], "true")
+                self.assertEqual(variables.get("SOZU_GW_INGRESS_STATUS_WRITES"), ingress)
 
 
 if __name__ == "__main__":
