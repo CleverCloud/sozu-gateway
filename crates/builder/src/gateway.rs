@@ -1632,9 +1632,13 @@ fn load_listener_certs(
             // loaded (`arbitrate_certificate_names`), and the listener stays
             // programmed: its routes are served under that object's
             // certificate.
-            Some(secret) => match extract_cert(secret, bind, names.clone()) {
-                Ok(cert) => {
-                    certificates.push(ClaimedCert {
+            Some(secret) => match extract_cert(secret, bind, names.clone())
+                .map_err(|reason| Problem::InvalidCertificate {
+                    secret: cref.name.clone(),
+                    reason,
+                })
+                .and_then(|cert| {
+                    ClaimedCert {
                         cert,
                         secret: cref.name.clone(),
                         source: CertificateSource::Gateway {
@@ -1642,13 +1646,14 @@ fn load_listener_certs(
                             name: gateway_name.to_string(),
                             listener: listener.name.clone(),
                         },
-                    });
+                    }
+                    .admit(index)
+                }) {
+                Ok(cert) => {
+                    certificates.push(cert);
                     loaded = true;
                 }
-                Err(reason) => problems.push(Problem::InvalidCertificate {
-                    secret: cref.name.clone(),
-                    reason,
-                }),
+                Err(problem) => problems.push(problem),
             },
         }
     }

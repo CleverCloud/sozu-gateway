@@ -1110,3 +1110,336 @@ mod sni_name_ownership {
         );
     }
 }
+
+/// A certificate whose request Sōzu's command channel cannot carry is refused
+/// on the object asking for it: sent, it would keep every other object's
+/// changes from being applied.
+mod command_size {
+    use std::sync::Arc;
+
+    use k8s_openapi::api::core::v1::Secret;
+    use k8s_openapi::api::networking::v1::Ingress;
+    use k8s_openapi::ByteString;
+    use prost::Message;
+    use serde_json::json;
+    use sozu_command_lib::channel::delimiter_size;
+    use sozu_command_lib::proto::command::request::RequestType;
+    use sozu_command_lib::proto::command::{Request, WorkerRequest};
+    use sozu_gw_builder::{
+        build, BuildConfig, BuildOutput, Inputs, Problem, DEFAULT_MAX_COMMAND_BUFFER_SIZE,
+    };
+    use sozu_gw_ir as ir;
+    use sozu_gw_translator::reconcile;
+
+    use super::object;
+
+    const CERT: &str = include_str!("fixtures/cert_a.pem");
+    const KEY: &str = include_str!("fixtures/key_a.pem");
+    const OTHER_CERT: &str = include_str!("fixtures/cert_b.pem");
+    const OTHER_KEY: &str = include_str!("fixtures/key_b.pem");
+    const OLD: &str = "2020-01-01T00:00:00Z";
+    const NEW: &str = "2024-01-01T00:00:00Z";
+    const NEWEST: &str = "2025-01-01T00:00:00Z";
+    /// What a request may take, from the shipped `max_command_buffer_size`.
+    const LIMIT: usize = 1_638_400 - 4096;
+
+    /// `key` followed by `padding` bytes of text, which PEM readers skip.
+    fn secret(ns: &str, crt: &str, key: &str, padding: usize) -> Arc<Secret> {
+        let key = format!("{key}{}", "#".repeat(padding));
+        Arc::new(object(json!({
+            "metadata": { "name": "tls", "namespace": ns },
+            "type": "kubernetes.io/tls",
+            "data": {
+                "tls.crt": ByteString(crt.as_bytes().to_vec()),
+                "tls.key": ByteString(key.into_bytes())
+            }
+        })))
+    }
+
+    /// An Ingress `ns/web` routing the first of `hosts`, all under one TLS
+    /// entry for the Secret `ns/tls`.
+    fn ingress(ns: &str, created: &str, hosts: &[String]) -> Arc<Ingress> {
+        Arc::new(object(json!({
+            "metadata": { "name": "web", "namespace": ns, "creationTimestamp": created },
+            "spec": {
+                "ingressClassName": "sozu",
+                "tls": [{ "hosts": hosts, "secretName": "tls" }],
+                "rules": [{ "host": hosts[0], "http": { "paths": [{
+                    "path": "/", "pathType": "Prefix",
+                    "backend": { "service": { "name": "web", "port": { "number": 80 } } }
+                }] } }]
+            }
+        })))
+    }
+
+    fn add_tenant(inputs: &mut Inputs, created: &str, hosts: &[String], secret: Arc<Secret>) {
+        let ns = secret.metadata.namespace.clone().unwrap();
+        inputs.ingresses.push(ingress(&ns, created, hosts));
+        inputs.secrets.push(secret);
+        inputs.services.push(Arc::new(object(json!({
+            "metadata": { "name": "web", "namespace": ns },
+            "spec": { "ports": [{ "port": 80 }] }
+        }))));
+    }
+
+    fn hosts(prefix: &str, count: usize) -> Vec<String> {
+        (0..count)
+            .map(|i| format!("{prefix}{i}.example.com"))
+            .collect()
+    }
+
+    fn build_default(inputs: &Inputs) -> BuildOutput {
+        build(&BuildConfig::default(), inputs)
+    }
+
+    fn problems<'a>(out: &'a BuildOutput, ns: &str) -> Vec<&'a Problem> {
+        out.results
+            .iter()
+            .find(|r| r.namespace == ns)
+            .expect("an Ingress result")
+            .problems
+            .iter()
+            .filter(|p| !matches!(p, Problem::NoReadyEndpoints { .. }))
+            .collect()
+    }
+
+    /// `(tls, redirects)` of every frontend of `host`.
+    fn frontends(out: &BuildOutput, host: &str) -> Vec<(bool, bool)> {
+        out.ir
+            .frontends
+            .iter()
+            .filter(|f| f.hostname == host)
+            .map(|f| (f.tls, f.filters.redirect.is_some()))
+            .collect()
+    }
+
+    /// The frame `request` makes once Sōzu's main process forwards it to a
+    /// worker, under the longest id it can give it.
+    fn forwarded_frame(request: Request) -> usize {
+        let id = format!("{}-{}-{}", u32::MAX, u64::MAX, u64::MAX);
+        let content = request;
+        delimiter_size() + WorkerRequest { id, content }.encoded_len()
+    }
+
+    /// One tenant whose key carries `padding` bytes of trailing text.
+    fn padded(padding: usize) -> Inputs {
+        let mut inputs = Inputs::default();
+        let secret = secret("app", CERT, KEY, padding);
+        add_tenant(&mut inputs, OLD, &hosts("h", 1), secret);
+        inputs
+    }
+
+    /// The padding that takes the request to the limit exactly.
+    fn padding_at_the_limit() -> usize {
+        let out = build_default(&padded(DEFAULT_MAX_COMMAND_BUFFER_SIZE));
+        match problems(&out, "app")[..] {
+            [Problem::CertificateTooLarge { size, limit, .. }] => {
+                assert_eq!(*limit, LIMIT);
+                DEFAULT_MAX_COMMAND_BUFFER_SIZE - (size - limit)
+            }
+            ref other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_largest_certificate_admitted_fits_whether_added_or_rotated_to() {
+        let out = build_default(&padded(padding_at_the_limit()));
+        assert!(problems(&out, "app").is_empty());
+        assert_eq!(
+            frontends(&out, "h0.example.com"),
+            [(false, true), (true, false)]
+        );
+        let [cert] = &out.ir.certificates[..] else {
+            panic!("one certificate, got {}", out.ir.certificates.len());
+        };
+
+        let certificate_request = |previous: &ir::Ir| {
+            let mut requests = reconcile(previous, &out.ir).unwrap();
+            requests.retain(|r| {
+                matches!(
+                    r.request_type,
+                    Some(RequestType::AddCertificate(_) | RequestType::ReplaceCertificate(_))
+                )
+            });
+            assert_eq!(requests.len(), 1);
+            requests.remove(0)
+        };
+        let add = certificate_request(&ir::Ir::default());
+        assert!(matches!(
+            add.request_type,
+            Some(RequestType::AddCertificate(_))
+        ));
+        let replace = certificate_request(&ir::Ir {
+            certificates: vec![ir::Certificate {
+                certificate: OTHER_CERT.to_string(),
+                key: OTHER_KEY.to_string(),
+                ..cert.clone()
+            }],
+            ..Default::default()
+        });
+        assert!(matches!(
+            replace.request_type,
+            Some(RequestType::ReplaceCertificate(_))
+        ));
+
+        let (add, replace) = (forwarded_frame(add), forwarded_frame(replace));
+        assert!(add < replace, "a rotation also names the old certificate");
+        // Measured on what the translator sends: never under, and over by no
+        // more than the length prefixes' worst case.
+        assert!(replace <= LIMIT, "{replace} bytes");
+        assert!(LIMIT - replace <= 12, "{replace} bytes");
+    }
+
+    #[test]
+    fn one_byte_more_is_refused_like_any_unusable_certificate() {
+        let out = build_default(&padded(padding_at_the_limit() + 1));
+        assert!(out.ir.certificates.is_empty());
+        assert_eq!(
+            frontends(&out, "h0.example.com"),
+            [(false, false)],
+            "plain HTTP keeps routing, without a redirect"
+        );
+        let problems = problems(&out, "app");
+        assert_eq!(
+            problems,
+            [&Problem::CertificateTooLarge {
+                secret: "tls".to_string(),
+                listener: None,
+                size: LIMIT + 1,
+                limit: LIMIT,
+            }]
+        );
+        assert_eq!(problems[0].reason(), "CertificateTooLarge");
+        assert_eq!(
+            problems[0].to_string(),
+            "the certificate from Secret \"tls\" was not loaded: with its chain, the text of its \
+             key and every SNI name declared for it at this HTTPS listener, the command loading \
+             it takes 1634305 bytes, more than the 1634304 the gateway may send Sōzu; declare \
+             fewer names, or trim tls.crt and tls.key"
+        );
+        let longest = Problem::CertificateTooLarge {
+            secret: "s".repeat(253),
+            listener: None,
+            size: usize::MAX,
+            limit: usize::MAX,
+        };
+        assert!(longest.to_string().len() <= 900);
+        assert!(longest.to_string().ends_with("trim tls.crt and tls.key"));
+    }
+
+    #[test]
+    fn the_limit_follows_the_configured_command_buffer() {
+        let cfg = BuildConfig {
+            max_command_buffer_size: 2 * DEFAULT_MAX_COMMAND_BUFFER_SIZE,
+            ..Default::default()
+        };
+        let out = build(&cfg, &padded(DEFAULT_MAX_COMMAND_BUFFER_SIZE));
+        assert_eq!(out.ir.certificates.len(), 1);
+        assert!(problems(&out, "app").is_empty());
+    }
+
+    #[test]
+    fn tens_of_thousands_of_names_are_refused_quickly_and_cost_no_one_else() {
+        let many = hosts("a-rather-long-label-", 70_000);
+        let mut inputs = Inputs::default();
+        add_tenant(&mut inputs, OLD, &many, secret("many", CERT, KEY, 0));
+        // Names of a certificate that is not loaded are claimed by no one: a
+        // newer object asking for one of them gets it.
+        let contested = secret("other", OTHER_CERT, OTHER_KEY, 0);
+        add_tenant(&mut inputs, NEW, &many[1..2], contested);
+
+        let started = std::time::Instant::now();
+        let out = build_default(&inputs);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "70,000 names took {elapsed:?}"
+        );
+
+        assert!(matches!(
+            problems(&out, "many")[..],
+            [Problem::CertificateTooLarge { size, .. }] if *size > LIMIT
+        ));
+        assert!(problems(&out, "other").is_empty());
+        assert_eq!(out.ir.certificates.len(), 1);
+        assert_eq!(out.ir.certificates[0].names, many[1..2]);
+    }
+
+    #[test]
+    fn a_newer_object_never_costs_an_older_one_the_certificate_they_share() {
+        // Each fits alone. Sōzu holds one certificate for the leaf, though,
+        // so together the names of the first two would not.
+        let (old, new) = (hosts("old", 50_000), hosts("new", 50_000));
+        let small = hosts("small", 1);
+        let mut inputs = Inputs::default();
+        add_tenant(&mut inputs, OLD, &old, secret("old", CERT, KEY, 0));
+        add_tenant(&mut inputs, NEW, &new, secret("new", CERT, KEY, 0));
+        // Its longer chain makes its material the one served, key text and
+        // all, which must not take the older holder's certificate either.
+        let chained = format!("{CERT}{OTHER_CERT}");
+        let padded = secret("padded", &chained, KEY, 1_000_000);
+        add_tenant(&mut inputs, NEW, &hosts("padded", 1), padded);
+        add_tenant(&mut inputs, NEWEST, &small, secret("small", CERT, KEY, 0));
+
+        for _ in 0..2 {
+            let out = build_default(&inputs);
+            for refused in ["new", "padded"] {
+                assert!(
+                    matches!(
+                        problems(&out, refused)[..],
+                        [Problem::CertificateTooLarge { .. }]
+                    ),
+                    "{refused}"
+                );
+                let host = format!("{refused}0.example.com");
+                assert_eq!(frontends(&out, &host), [(false, false)]);
+            }
+            for served in ["old", "small"] {
+                assert!(problems(&out, served).is_empty(), "{served}");
+                let host = format!("{served}0.example.com");
+                assert_eq!(frontends(&out, &host), [(false, true), (true, false)]);
+            }
+            let [cert] = &out.ir.certificates[..] else {
+                panic!("one certificate, got {}", out.ir.certificates.len());
+            };
+            assert_eq!(cert.names.len(), old.len() + small.len());
+            assert!(cert.chain.is_empty());
+            // Whatever order the objects are read in.
+            inputs.ingresses.reverse();
+        }
+    }
+
+    #[test]
+    fn a_gateway_listener_reports_it_as_an_invalid_certificate_ref() {
+        let mut inputs = Inputs {
+            gateway_classes: vec![Arc::new(object(json!({
+                "metadata": { "name": "sozu" },
+                "spec": { "controllerName": "sozu.io/gateway-controller" }
+            })))],
+            gateways: vec![Arc::new(object(json!({
+                "metadata": { "name": "gw", "namespace": "app", "creationTimestamp": OLD },
+                "spec": { "gatewayClassName": "sozu", "listeners": [
+                    { "name": "https", "port": 443, "protocol": "HTTPS",
+                      "hostname": "app.example.com",
+                      "tls": { "certificateRefs": [{ "name": "tls" }] } },
+                    { "name": "http", "port": 80, "protocol": "HTTP" }
+                ] }
+            })))],
+            ..Default::default()
+        };
+        let too_large = secret("app", CERT, KEY, DEFAULT_MAX_COMMAND_BUFFER_SIZE);
+        inputs.secrets.push(too_large);
+
+        let out = build_default(&inputs);
+        assert!(out.ir.certificates.is_empty());
+        let gateway = &out.gateways[0];
+        let (https, http) = (&gateway.listeners[0], &gateway.listeners[1]);
+        assert!(!https.programmed && !https.resolved_refs);
+        assert_eq!(https.resolved_refs_reason, "InvalidCertificateRef");
+        assert!(http.programmed);
+        assert!(matches!(
+            &gateway.problems[..],
+            [problem @ Problem::CertificateTooLarge { .. }] if problem.listener() == Some("https")
+        ));
+    }
+}

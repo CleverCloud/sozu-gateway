@@ -153,6 +153,10 @@ chart-lint:
     ! helm template {{HELM_RELEASE}} {{CHART}} | grep -q SOZU_GW_SOZU_H2C_PRIOR_KNOWLEDGE
     ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.h2cPriorKnowledge=null | grep -q SOZU_GW_SOZU_H2C_PRIOR_KNOWLEDGE
     helm template {{HELM_RELEASE}} {{CHART}} --set sozu.h2cPriorKnowledge=true | grep -A1 SOZU_GW_SOZU_H2C_PRIOR_KNOWLEDGE | grep -q '"true"'
+    # The controller refuses a certificate that would not fit Sōzu's command
+    # channel, so it must hear the very size Sōzu's config sets.
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml | grep -qE '^ +max_command_buffer_size = 1638400$'
+    helm template {{HELM_RELEASE}} {{CHART}} | grep -A1 SOZU_GW_SOZU_MAX_COMMAND_BUFFER_SIZE | grep -q '"1638400"'
     # Both sides of the metrics switch, asserted rather than merely rendered.
     helm template {{HELM_RELEASE}} {{CHART}} | grep -q SOZU_GW_METRICS_LISTEN
     ! helm template {{HELM_RELEASE}} {{CHART}} --set metrics.enabled=false | grep -q SOZU_GW_METRICS_LISTEN

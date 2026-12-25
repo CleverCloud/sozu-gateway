@@ -9,6 +9,9 @@
 
 command_socket = "/run/sozu/sozu.sock"
 command_buffer_size = 163_840
+# The largest request this socket carries. The controller refuses a certificate
+# whose request would not fit, and must be told of any other value
+# (`--sozu-max-command-buffer-size`).
 max_command_buffer_size = 1_638_400
 
 log_level = "info"

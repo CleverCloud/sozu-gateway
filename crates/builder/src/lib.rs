@@ -24,18 +24,22 @@ use sozu_gw_gateway_api::{
 use sozu_gw_ir as ir;
 
 mod backend_tls;
+mod certificate_size;
 mod gateway;
 mod listenerset;
 mod selector;
 pub use backend_tls::{
     policy_names_config_map, BackendTlsPolicyResult, PolicyAncestorResult, CA_CERTIFICATE_KEY,
 };
+pub use certificate_size::DEFAULT_MAX_COMMAND_BUFFER_SIZE;
 pub use gateway::grpc::MAX_GRPC_REGEX_MATCHES_PER_HOSTNAME;
 pub use gateway::{
     AddressType, DroppedRule, GatewayClassResult, GatewayResult, ListenerStatus, RequestedAddress,
     RouteKind, RouteParentResult, RouteResult,
 };
 pub use listenerset::{build_listener_sets, ListenerSetRefusal, ListenerSetResult};
+
+use certificate_size::{oversized_certificates, CertificateKey, RefusedCertificates};
 
 const SERVICE_NAME_LABEL: &str = "kubernetes.io/service-name";
 const LEGACY_CLASS_ANNOTATION: &str = "kubernetes.io/ingress.class";
@@ -143,6 +147,11 @@ pub struct BuildConfig {
     /// command socket. A gRPC client without TLS speaks nothing else, so an
     /// HTTP listener admits GRPCRoutes only when it is on.
     pub h2c_prior_knowledge: bool,
+    /// Sōzu's `max_command_buffer_size`, the largest frame its command
+    /// channel carries: the chart renders this and Sōzu's config from the same
+    /// value. A certificate whose request would not fit is refused
+    /// ([`Problem::CertificateTooLarge`]).
+    pub max_command_buffer_size: usize,
 }
 
 /// The controller-wide health-check default: the `--default-health-check` and
@@ -381,6 +390,7 @@ impl Default for BuildConfig {
             sozu_request_headers: SozuRequestHeaders::default(),
             // Off, as the chart's `sozu.h2cPriorKnowledge` defaults.
             h2c_prior_knowledge: false,
+            max_command_buffer_size: DEFAULT_MAX_COMMAND_BUFFER_SIZE,
         }
     }
 }
@@ -447,6 +457,21 @@ pub enum Problem {
     InvalidCertificate {
         secret: String,
         reason: String,
+    },
+    /// The request loading this certificate would not fit Sōzu's command
+    /// channel (`max_command_buffer_size`), where it would keep every later
+    /// change from being applied, so the certificate is not loaded. It carries
+    /// the leaf, the chain, the text of the key and the SNI names of every
+    /// object asking for that leaf at the listener; past the limit the newest
+    /// objects are the ones refused.
+    CertificateTooLarge {
+        secret: String,
+        /// The Gateway listener asking for it; `None` on an Ingress.
+        listener: Option<String>,
+        /// Bytes the request would take on the channel, as Sōzu forwards it.
+        size: usize,
+        /// The most it may take.
+        limit: usize,
     },
     /// Objects created earlier already claim these SNI names at the same
     /// HTTPS listener with other certificates. Sōzu serves a name from
@@ -1075,6 +1100,7 @@ impl Problem {
             Problem::TlsEntryWithoutSecret => "TlsEntryWithoutSecret",
             Problem::TlsEntryWithoutHosts { .. } => "TlsEntryWithoutHosts",
             Problem::InvalidCertificate { .. } => "InvalidCertificate",
+            Problem::CertificateTooLarge { .. } => "CertificateTooLarge",
             Problem::CertificateNameClaimed { .. } => "CertificateNameClaimed",
             Problem::NonServiceBackend => "NonServiceBackend",
             Problem::DefaultBackendUnsupported => "DefaultBackendUnsupported",
@@ -1150,6 +1176,7 @@ impl Problem {
             | Problem::NoValidCACertificate { listener }
             | Problem::GrpcNeedsCleartextHttp2 { listener } => Some(listener),
             Problem::InvalidHostname { listener, .. }
+            | Problem::CertificateTooLarge { listener, .. }
             | Problem::CertificateNameClaimed { listener, .. } => listener.as_deref(),
             _ => None,
         }
@@ -1345,6 +1372,19 @@ impl std::fmt::Display for Unbounded<'_> {
             Problem::InvalidCertificate { secret, reason } => {
                 write!(f, "TLS Secret {secret:?} holds unusable material: {reason}")
             }
+            Problem::CertificateTooLarge {
+                secret,
+                size,
+                limit,
+                ..
+            } => write!(
+                f,
+                "the certificate from Secret {:?} was not loaded: with its chain, the text of its \
+                 key and every SNI name declared for it at this HTTPS listener, the command \
+                 loading it takes {size} bytes, more than the {limit} the gateway may send Sōzu; \
+                 declare fewer names, or trim tls.crt and tls.key",
+                clip(secret, MESSAGE_PIECE)
+            ),
             Problem::CertificateNameClaimed { secret, names, .. } => {
                 f.write_str(&claimed_names_message(secret, names))
             }
@@ -2380,10 +2420,17 @@ pub(crate) struct Index<'a> {
     /// The controller-wide health-check default, read wherever a Service's
     /// cluster settings are ([`add_service_route`]).
     pub(crate) health_check: &'a HealthCheckDefault,
+    /// The certificates Sōzu's command channel cannot carry, read wherever
+    /// one is loaded ([`ClaimedCert::admit`]).
+    pub(crate) refused_certificates: &'a RefusedCertificates,
 }
 
 impl<'a> Index<'a> {
-    pub(crate) fn build(inputs: &'a Inputs, health_check: &'a HealthCheckDefault) -> Self {
+    pub(crate) fn build(
+        inputs: &'a Inputs,
+        health_check: &'a HealthCheckDefault,
+        refused_certificates: &'a RefusedCertificates,
+    ) -> Self {
         let mut services = BTreeMap::new();
         for svc in &inputs.services {
             services.insert(
@@ -2416,6 +2463,7 @@ impl<'a> Index<'a> {
             secrets,
             slices,
             health_check,
+            refused_certificates,
         }
     }
 }
@@ -4785,6 +4833,26 @@ pub(crate) struct ClaimedCert {
     pub(crate) source: CertificateSource,
 }
 
+impl ClaimedCert {
+    fn key(&self) -> CertificateKey {
+        (
+            self.source.clone(),
+            self.secret.clone(),
+            self.cert.fingerprint.clone(),
+        )
+    }
+
+    /// The certificate, unless Sōzu's command channel cannot carry it: then
+    /// the report for the object asking, which treats it as any certificate
+    /// it could not load.
+    pub(crate) fn admit(self, index: &Index) -> Result<Self, Problem> {
+        match index.refused_certificates.get(&self.key()) {
+            Some(problem) => Err(problem.clone()),
+            None => Ok(self),
+        }
+    }
+}
+
 /// Give every SNI name at an HTTPS listener to one claimant and drop it from
 /// every other claimant's certificate.
 ///
@@ -4974,20 +5042,46 @@ fn merge_certificates(certs: Vec<FingerprintedCert>) -> Vec<ir::Certificate> {
 /// when both carry the same leaf: more chain links first, then the smallest
 /// chain, key and PEM, a total order independent of input order.
 fn served_first(candidate: &ir::Certificate, current: &ir::Certificate) -> bool {
-    let rank = |c: &ir::Certificate| {
-        (
-            std::cmp::Reverse(c.chain.len()),
-            c.chain.clone(),
-            c.key.clone(),
-            c.certificate.clone(),
-        )
-    };
-    rank(candidate) < rank(current)
+    (
+        std::cmp::Reverse(candidate.chain.len()),
+        &candidate.chain,
+        &candidate.key,
+        &candidate.certificate,
+    ) < (
+        std::cmp::Reverse(current.chain.len()),
+        &current.chain,
+        &current.key,
+        &current.certificate,
+    )
 }
 
 /// Compile all our-class Ingresses (+ resolved deps) into the IR.
+///
+/// Which certificates fit Sōzu's command channel is known only once every
+/// object has loaded its own ([`oversized_certificates`]: objects sharing a
+/// leaf share one request), after the frontends that count on them are built.
+/// When some do not fit, which is rare, the build starts over without them, so
+/// their hosts and listeners are treated as those of any certificate that did
+/// not load. A build refuses only certificates it loaded, so this ends; the
+/// ones left fit together, so the second build is the last.
 pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
-    let index = Index::build(inputs, &cfg.health_check);
+    let mut refused = RefusedCertificates::new();
+    loop {
+        match build_without(cfg, inputs, &refused) {
+            Ok(output) => return output,
+            Err(oversized) => refused.extend(oversized),
+        }
+    }
+}
+
+/// [`build`], leaving out the `refused` certificates. `Err` with further ones
+/// to leave out when the certificates it loads do not all fit.
+fn build_without(
+    cfg: &BuildConfig,
+    inputs: &Inputs,
+    refused: &RefusedCertificates,
+) -> Result<BuildOutput, RefusedCertificates> {
+    let index = Index::build(inputs, &cfg.health_check, refused);
 
     let mut clusters: BTreeMap<String, ir::Cluster> = BTreeMap::new();
     let mut backends: BTreeMap<String, ir::Backend> = BTreeMap::new();
@@ -5063,7 +5157,22 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
                     cfg.bind_for(ExposedProtocol::Https)
                         .expect("HTTPS is always exposed"),
                     hosts.clone(),
-                ) {
+                )
+                .map_err(|reason| Problem::InvalidCertificate {
+                    secret: secret_name.clone(),
+                    reason,
+                })
+                .and_then(|cert| {
+                    ClaimedCert {
+                        cert,
+                        secret: secret_name.clone(),
+                        source: CertificateSource::Ingress {
+                            namespace: namespace.clone(),
+                            name: name.clone(),
+                        },
+                    }
+                    .admit(&index)
+                }) {
                     Ok(cert) => {
                         // A host whose name goes to an older claimant's
                         // certificate stays HTTPS: the name is served, by
@@ -5071,19 +5180,9 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
                         for h in &hosts {
                             tls_ready_hosts.insert(h.clone());
                         }
-                        certificates.push(ClaimedCert {
-                            cert,
-                            secret: secret_name.clone(),
-                            source: CertificateSource::Ingress {
-                                namespace: namespace.clone(),
-                                name: name.clone(),
-                            },
-                        });
+                        certificates.push(cert);
                     }
-                    Err(reason) => problems.push(Problem::InvalidCertificate {
-                        secret: secret_name.clone(),
-                        reason,
-                    }),
+                    Err(problem) => problems.push(problem),
                 },
             }
         }
@@ -5285,6 +5384,11 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
         let (ns, name) = meta_nn(&gateway.metadata.namespace, &gateway.metadata.name);
         let claim = owner_claim(&ns, &name, &gateway.metadata);
         owner_claims.insert((GATEWAY_OWNER, ns, name), claim);
+    }
+    // Every certificate is loaded now, and nothing is settled yet.
+    let oversized = oversized_certificates(cfg, &certificates, &owner_claims);
+    if !oversized.is_empty() {
+        return Err(oversized);
     }
     // What each GRPCRoute parent answers `UNAVAILABLE`, by cause, before
     // arbitration may take every match of one away.
@@ -5516,7 +5620,7 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
         (&a.listener, &a.names, &a.certificate).cmp(&(&b.listener, &b.names, &b.certificate))
     });
 
-    BuildOutput {
+    Ok(BuildOutput {
         ir: ir::Ir {
             clusters: clusters.into_values().collect(),
             backends: backends.into_values().collect(),
@@ -5532,7 +5636,7 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
         routes: gw.routes,
         backend_tls_policies,
         referenced_services: referenced,
-    }
+    })
 }
 
 #[cfg(test)]

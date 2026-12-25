@@ -43,6 +43,11 @@ the framing — **we never reimplement it**.
 - Buffer sizing: `command_buffer_size` / `max_command_buffer_size` in `config.toml`
   bound the *server* side; the client picks its own `from_path` sizes. We use 1 MiB /
   16 MiB (cert PEMs are small, but headroom is cheap).
+- A frame (prefix included) above the server's `max_command_buffer_size` is not answered:
+  Sōzu closes the connection. The same bound applies again when the main process forwards the
+  request to a worker as a `WorkerRequest`, whose id and nesting make the frame a few dozen
+  bytes larger, so a client request must stay under it by at least that much. The builder
+  refuses a certificate whose request would not (`CertificateTooLarge`).
 
 ### ✅ Transport type — RESOLVED by probe
 

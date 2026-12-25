@@ -327,6 +327,14 @@ turn "20k" into 0 and 1.5 into 1 and hide the mistake.
 {{- end -}}
 
 {{/*
+Sōzu's `max_command_buffer_size`, the largest request its command socket
+carries. Rendered into Sōzu's config and handed to the controller, which
+refuses a certificate whose request would not fit: one definition, so the two
+never disagree. Deliberately no value of the chart.
+*/}}
+{{- define "sozu-gateway.maxCommandBufferSize" -}}1638400{{- end -}}
+
+{{/*
 Whether the HTTP listeners serve cleartext HTTP/2 by prior knowledge
 (`sozu.h2cPriorKnowledge`). Presence, then value: an absent or null key, which
 is what `helm upgrade --reuse-values` from a release predating it replays, is

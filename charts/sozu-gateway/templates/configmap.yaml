@@ -10,7 +10,7 @@ data:
     # Rendered by Helm — keep in sync with deploy/sozu/config.toml.
     command_socket = "/run/sozu/sozu.sock"
     command_buffer_size = 163_840
-    max_command_buffer_size = 1_638_400
+    max_command_buffer_size = {{ include "sozu-gateway.maxCommandBufferSize" . }}
 
     log_level = "{{ .Values.sozu.logLevel }}"
     log_target = "stdout"

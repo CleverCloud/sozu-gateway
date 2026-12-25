@@ -2562,6 +2562,7 @@ dependencies = [
  "idna",
  "insta",
  "k8s-openapi",
+ "prost",
  "regex",
  "regex-syntax",
  "ring",

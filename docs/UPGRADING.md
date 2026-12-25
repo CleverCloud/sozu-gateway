@@ -4,6 +4,37 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## A certificate too large for Sōzu's command socket is refused
+
+Sōzu's command socket carries no request larger than its
+`max_command_buffer_size` (1,638,400 bytes in the chart). The request that
+loads a certificate holds its chain, the text of `tls.key` and every SNI name
+declared for it, and nothing bounded it: one that did not fit was sent on every
+reconcile, failed every time, and kept the routes, endpoints and certificates of
+every other object from being applied.
+
+Such a certificate is now left out and reported as `CertificateTooLarge`, in a
+Warning Event on the Ingress or Gateway asking for it, with the size of its
+request and the limit (`max_command_buffer_size` less 4 KiB). It is treated as a
+Secret that does not load: its hosts get no HTTPS frontend and no HTTP→HTTPS
+redirect and plain HTTP keeps routing; a Gateway listener left without a
+certificate reads `Programmed: False` and `ResolvedRefs: False` /
+`InvalidCertificateRef`. Objects that name one leaf certificate share one
+request, their names added up: past the limit the oldest objects
+(`creationTimestamp`, then `namespace/name`) keep it and the newer ones that no
+longer fit are refused. To fix one, declare fewer names (a wildcard, or several
+certificates), or remove what is not PEM from `tls.crt` and `tls.key`.
+
+A certificate that fits is sent exactly as before, and no chart value changes.
+The controller learns the limit from `--sozu-max-command-buffer-size`
+(`SOZU_GW_SOZU_MAX_COMMAND_BUFFER_SIZE`, default 1638400), which the chart
+renders from the same definition as Sōzu's config. Only a deployment that runs
+the controller against a Sōzu config of its own with another
+`max_command_buffer_size` has to set it, to that value; the controller does not
+start with one below 163840 bytes.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The
