@@ -248,6 +248,15 @@ chart-lint:
     helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/service.yaml --set service.type=NodePort --set service.externalTrafficPolicy=Local | grep -qx '  externalTrafficPolicy: Local'
     helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/service.yaml --set service.type=NodePort --set service.externalTrafficPolicy=Cluster | grep -qx '  externalTrafficPolicy: Cluster'
     out="$(helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/service.yaml --set service.type=ClusterIP --set service.externalTrafficPolicy=Local)" && ! printf '%s\n' "$out" | grep -q externalTrafficPolicy
+    # Services choose their own check unless the operator says no, which only a
+    # real `false` does: a quoted one must fail the render, not be ignored.
+    # Instances provisioned per Gateway follow the same value.
+    helm template {{HELM_RELEASE}} {{CHART}} | grep -A1 SOZU_GW_HEALTH_CHECK_SERVICE_ANNOTATIONS | grep -q '"true"'
+    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.healthCheck=null | grep -A1 SOZU_GW_HEALTH_CHECK_SERVICE_ANNOTATIONS | grep -q '"true"'
+    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.healthCheck.serviceAnnotations=null | grep -A1 SOZU_GW_HEALTH_CHECK_SERVICE_ANNOTATIONS | grep -q '"true"'
+    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.healthCheck.serviceAnnotations=false | grep -A1 SOZU_GW_HEALTH_CHECK_SERVICE_ANNOTATIONS | grep -q '"false"'
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/gateway-provisioner.yaml --set gatewayProvisioning.enabled=true --set sozu.healthCheck.serviceAnnotations=false | grep -q '"name":"SOZU_GW_HEALTH_CHECK_SERVICE_ANNOTATIONS","value":"false"'
+    helm template {{HELM_RELEASE}} {{CHART}} --set-string sozu.healthCheck.serviceAnnotations=false 2>&1 | grep -q 'sozu.healthCheck.serviceAnnotations must be true or false'
     helm template {{HELM_RELEASE}} {{CHART}} --set replicaCount=2 > /dev/null
     helm template {{HELM_RELEASE}} {{CHART}} --set replicaCount=3 > /dev/null
     helm template {{HELM_RELEASE}} {{CHART}} --set rbac.allowGatewayStatusWrites=false > /dev/null
