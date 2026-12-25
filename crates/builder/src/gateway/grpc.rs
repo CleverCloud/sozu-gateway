@@ -83,7 +83,7 @@ use super::{
     ParentOutcome, ParsedFilters, RouteKind, RouteMatch,
 };
 use crate::{
-    admit_path, FrontendSource, HeaderRegexes, HttpBackendProtocol, Index, Inputs, Problem,
+    admit_path, FrontendSource, HttpBackendProtocol, Index, Inputs, Problem, RegexCache,
     SourcedFrontend, SozuRequestHeaders, TreeOffer,
 };
 
@@ -223,11 +223,11 @@ enum Segment<'a> {
 
 /// Whether one segment of a call can meet both sides. Conservative: two
 /// patterns are assumed to.
-fn segment_meets(a: Segment, b: Segment, regexes: &mut HeaderRegexes) -> bool {
+fn segment_meets(a: Segment, b: Segment, regexes: &mut RegexCache) -> bool {
     match (a, b) {
         (Segment::Any, _) | (_, Segment::Any) | (Segment::Pattern(_), Segment::Pattern(_)) => true,
         (Segment::Literal(x), Segment::Literal(y)) => x == y,
-        // `HeaderRegexes` matches a whole value, as the path rule matches a
+        // `RegexCache` matches a whole value, as the path rule matches a
         // whole segment.
         (Segment::Literal(literal), Segment::Pattern(pattern))
         | (Segment::Pattern(pattern), Segment::Literal(literal)) => {
@@ -237,7 +237,7 @@ fn segment_meets(a: Segment, b: Segment, regexes: &mut HeaderRegexes) -> bool {
 }
 
 /// Whether one gRPC call can meet both method matches.
-fn shapes_meet(a: &MethodShape, b: &MethodShape, regexes: &mut HeaderRegexes) -> bool {
+fn shapes_meet(a: &MethodShape, b: &MethodShape, regexes: &mut RegexCache) -> bool {
     let ((a_service, a_method), (b_service, b_method)) = (a.segments(), b.segments());
     segment_meets(a_service, b_service, regexes) && segment_meets(a_method, b_method, regexes)
 }
@@ -305,6 +305,7 @@ pub(super) fn attach_rule(
     rule: &GrpcRouteRules,
     source: &FrontendSource,
     sozu_headers: &SozuRequestHeaders,
+    regexes: &mut RegexCache,
     outcome: &mut ParentOutcome,
 ) {
     let typed_refs: Vec<&GrpcRouteRulesBackendRefs> = rule.backend_refs.iter().flatten().collect();
@@ -455,6 +456,7 @@ pub(super) fn attach_rule(
     let mut route_matches: Vec<RouteMatch> = Vec::new();
     match rule.matches.as_deref() {
         None | Some([]) => route_matches.push(RouteMatch {
+            index: 0,
             path: ir::PathMatch::Prefix("/".to_string()),
             method: None,
             headers: vec![],
@@ -465,7 +467,7 @@ pub(super) fn attach_rule(
             let mut refusals = Vec::new();
             let mut unknown_value = false;
             for (match_index, m) in matches.iter().enumerate() {
-                let problem = match reduce_match(m, sozu_headers) {
+                let problem = match reduce_match(match_index, m, sozu_headers, regexes) {
                     Ok(reduced) => {
                         route_matches.push(reduced);
                         continue;
@@ -514,6 +516,7 @@ pub(super) fn attach_rule(
     emit_frontends(
         frontends,
         candidates,
+        rule_index,
         &route_matches,
         Some(&cluster_id),
         unavailable,
@@ -553,8 +556,10 @@ fn drop_whole_rule(
 /// is looked for first, so the reason given for the route's rejection names
 /// it whatever else the match asks for.
 fn reduce_match(
+    index: usize,
     m: &GrpcRouteRulesMatches,
     sozu_headers: &SozuRequestHeaders,
+    regexes: &mut RegexCache,
 ) -> Result<RouteMatch, MatchRefusal> {
     if let Some(problem) = unknown_match_value(m) {
         return Err(MatchRefusal::UnknownValue(problem));
@@ -562,9 +567,10 @@ fn reduce_match(
     let headers = header_matches(
         &header_specs(m.headers.as_deref().unwrap_or(&[])),
         sozu_headers,
+        regexes,
     )
     .map_err(MatchRefusal::Unsupported)?;
-    let (path, shape) = method_path(m.method.as_ref()).map_err(|refusal| {
+    let (path, shape) = method_path(m.method.as_ref(), regexes).map_err(|refusal| {
         if refusal.unsupported_type {
             MatchRefusal::UnknownValue(refusal.problem)
         } else {
@@ -594,6 +600,7 @@ fn reduce_match(
     // below it, in every order it may hold them.
     let method = matches!(shape, MethodShape::ServiceMethod(..)).then(|| GRPC_METHOD.to_string());
     Ok(RouteMatch {
+        index,
         path,
         method,
         headers,
@@ -771,26 +778,36 @@ pub(super) fn settle_parent(
         .cloned()
         .collect();
     let earlier = std::mem::take(&mut outcome.dropped_rules);
-    outcome.dropped_rules = rules
-        .iter()
+    outcome.dropped_rules =
+        drop_every_rule(rules.iter().map(|rule| &rule.name), &earlier, &refusals);
+}
+
+/// Every rule of a parent, by `names`, as dropped whole for `refusals`, beside
+/// what each was dropped for `earlier`.
+pub(super) fn drop_every_rule<'a>(
+    names: impl Iterator<Item = &'a Option<String>>,
+    earlier: &[DroppedRule],
+    refusals: &[Problem],
+) -> Vec<DroppedRule> {
+    names
         .enumerate()
-        .map(|(index, rule)| {
+        .map(|(index, name)| {
             let before = earlier.iter().find(|dropped| dropped.index == index);
             let mut problems = before.map(|d| d.problems.clone()).unwrap_or_default();
-            for refusal in &refusals {
+            for refusal in refusals {
                 if !problems.contains(refusal) {
                     problems.push(refusal.clone());
                 }
             }
             DroppedRule {
                 index,
-                name: rule.name.clone(),
+                name: name.clone(),
                 matches: None,
                 problems,
                 unknown_value: before.is_some_and(|d| d.unknown_value),
             }
         })
-        .collect();
+        .collect()
 }
 
 /// Why a GRPCRoute method match cannot be programmed.
@@ -835,6 +852,7 @@ fn written(method: Option<&GrpcRouteRulesMatchesMethod>) -> String {
 ///   holds, and the match would be accepted and serve nothing.
 fn method_path(
     method: Option<&GrpcRouteRulesMatchesMethod>,
+    regexes: &mut RegexCache,
 ) -> Result<(ir::PathMatch, MethodShape), MethodRefusal> {
     let Some(m) = method else {
         return Ok((ir::PathMatch::Prefix("/".to_string()), MethodShape::Any));
@@ -880,7 +898,7 @@ fn method_path(
         Some(GrpcRouteRulesMatchesMethodType::RegularExpression) => {
             let (service, name) = (service.map(unanchored), name.map(unanchored));
             for part in [service, name].into_iter().flatten() {
-                if let Some(reason) = crate::sozu_regex_refusal(part) {
+                if let Some(reason) = regexes.sozu_refusal(part) {
                     return Err(refuse(
                         format!(
                             "{:?} is not a regular expression Sōzu can compile: {reason}",
@@ -919,11 +937,18 @@ fn method_path(
             return Err(refuse(UNKNOWN_MATCH_TYPE.to_string(), true));
         }
     };
-    let path = admit_path(path).map_err(|problem| match problem {
+    let path = admit_path(path, regexes).map_err(|problem| match problem {
         Problem::InvalidPathRegex { reason, .. } => refuse(
             format!("the path rule it compiles to is not one Sōzu can compile: {reason}"),
             false,
         ),
+        Problem::RegexTooLarge { limit, .. } => MethodRefusal {
+            problem: Problem::RegexTooLarge {
+                what: format!("gRPC method match {:?}", written(Some(m))),
+                limit,
+            },
+            unsupported_type: false,
+        },
         problem => MethodRefusal {
             problem,
             unsupported_type: false,
@@ -1082,6 +1107,7 @@ fn parse_filters(
 /// so the work stays linear in the `Exact` matches of a hostname.
 pub(crate) fn settle_plain_order(
     frontends: Vec<SourcedFrontend>,
+    regexes: &mut RegexCache,
 ) -> (Vec<SourcedFrontend>, Vec<(SourcedFrontend, Problem)>) {
     let mut groups: BTreeMap<crate::Group, Vec<usize>> = BTreeMap::new();
     for (index, sf) in frontends.iter().enumerate() {
@@ -1092,10 +1118,9 @@ pub(crate) fn settle_plain_order(
                 .push(index);
         }
     }
-    let mut regexes = HeaderRegexes::default();
     let mut skips: Vec<(usize, Problem)> = Vec::new();
     for members in groups.values().filter(|members| members.len() > 1) {
-        settle_group(&frontends, members, &mut regexes, &mut skips);
+        settle_group(&frontends, members, regexes, &mut skips);
     }
     crate::take_skipped(frontends, skips)
 }
@@ -1105,7 +1130,7 @@ pub(crate) fn settle_plain_order(
 fn settle_group(
     frontends: &[SourcedFrontend],
     members: &[usize],
-    regexes: &mut HeaderRegexes,
+    regexes: &mut RegexCache,
     skips: &mut Vec<(usize, Problem)>,
 ) {
     let shape = |index: usize| {
@@ -1226,7 +1251,7 @@ fn shape_of(sf: &SourcedFrontend) -> &MethodShape {
 fn conflict(
     high: &SourcedFrontend,
     low: &SourcedFrontend,
-    regexes: &mut HeaderRegexes,
+    regexes: &mut RegexCache,
 ) -> Option<&'static str> {
     let (h, l) = (&high.frontend, &low.frontend);
     if h.cluster_id == l.cluster_id && h.filters == l.filters {
@@ -1258,13 +1283,13 @@ mod tests {
     }
 
     fn path(value: serde_json::Value) -> Result<ir::PathMatch, Problem> {
-        method_path(Some(&method(value)))
+        method_path(Some(&method(value)), &mut RegexCache::default())
             .map(|(path, _)| path)
             .map_err(|refusal| refusal.problem)
     }
 
     fn shape(value: serde_json::Value) -> MethodShape {
-        method_path(Some(&method(value)))
+        method_path(Some(&method(value)), &mut RegexCache::default())
             .map(|(_, shape)| shape)
             .unwrap_or_else(|refusal| panic!("{:?}", refusal.problem))
     }
@@ -1347,7 +1372,7 @@ mod tests {
             ir::PathMatch::Prefix("/".into())
         );
         assert_eq!(
-            method_path(None).ok(),
+            method_path(None, &mut RegexCache::default()).ok(),
             Some((ir::PathMatch::Prefix("/".into()), MethodShape::Any))
         );
     }
@@ -1409,7 +1434,7 @@ mod tests {
             ),
             (json!({ "type": "SomethingNewer", "service": "a" }), true),
         ] {
-            let refusal = method_path(Some(&method(value.clone())))
+            let refusal = method_path(Some(&method(value.clone())), &mut RegexCache::default())
                 .expect_err(&format!("{value} is refused"));
             assert!(
                 matches!(refusal.problem, Problem::GrpcMethodMatchRefused { .. }),
@@ -1474,9 +1499,12 @@ mod tests {
             ("^^pkg", "Say"),
             ("pkg", "Say$$"),
         ] {
-            let refusal = method_path(Some(&method(json!({
-                "type": "RegularExpression", "service": service, "method": name
-            }))))
+            let refusal = method_path(
+                Some(&method(json!({
+                    "type": "RegularExpression", "service": service, "method": name
+                }))),
+                &mut RegexCache::default(),
+            )
             .expect_err(&format!("{service} {name} is refused"));
             assert!(
                 matches!(
@@ -1516,7 +1544,7 @@ mod tests {
 
     #[test]
     fn two_matches_meet_unless_a_named_segment_tells_them_apart() {
-        let mut regexes = HeaderRegexes::default();
+        let mut regexes = RegexCache::default();
         let mut meet = |a: serde_json::Value, b: serde_json::Value| {
             shapes_meet(&shape(a), &shape(b), &mut regexes)
         };

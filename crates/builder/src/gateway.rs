@@ -84,12 +84,13 @@ use sozu_gw_gateway_api::httproute::{
 use sozu_gw_gateway_api::{Gateway, TcpRoute, UdpRoute};
 use sozu_gw_ir as ir;
 
+use crate::regexes::BudgetRefusal;
 use crate::selector::NamespaceSelector;
 use crate::{
     add_service_route, add_service_route_as, admit_path, extract_cert, l4_protocol_name, meta_nn,
     BuildConfig, CertificateSource, ClaimedCert, ExposedProtocol, FrontendSource,
-    HttpBackendProtocol, Index, Inputs, PortRef, Problem, RetryGap, SourcedFrontend,
-    SozuRequestHeaders,
+    HttpBackendProtocol, Index, Inputs, MatchIndex, PortRef, Problem, RegexCache, RetryGap,
+    SourcedFrontend, SozuRequestHeaders,
 };
 
 pub(crate) mod grpc;
@@ -815,6 +816,7 @@ pub(crate) fn build_gateway(
     referenced: &mut BTreeSet<String>,
     frontends: &mut Vec<SourcedFrontend>,
     certificates: &mut Vec<ClaimedCert>,
+    regexes: &mut RegexCache,
 ) -> GatewayBuildResults {
     // 1. GatewayClasses we own (controllerName matches).
     let mut classes = Vec::new();
@@ -1037,6 +1039,7 @@ pub(crate) fn build_gateway(
                                 rule,
                                 source,
                                 &cfg.sozu_request_headers,
+                                regexes,
                                 &mut outcome.problems,
                                 &mut outcome.resolved_refs,
                                 &mut outcome.resolved_refs_reason,
@@ -1096,6 +1099,7 @@ pub(crate) fn build_gateway(
                                 rule,
                                 source,
                                 &cfg.sozu_request_headers,
+                                regexes,
                                 outcome,
                             );
                         }
@@ -1894,6 +1898,7 @@ fn attach_rule(
     rule: &sozu_gw_gateway_api::httproute::HttpRouteRules,
     source: &FrontendSource,
     sozu_headers: &SozuRequestHeaders,
+    regexes: &mut RegexCache,
     problems: &mut Vec<Problem>,
     resolved_refs: &mut bool,
     resolved_refs_reason: &mut &'static str,
@@ -2029,7 +2034,7 @@ fn attach_rule(
             let mut refusals = Vec::new();
             let mut unknown_value = false;
             for (match_index, m) in ms.iter().enumerate() {
-                let problem = match reduce_match(m, sozu_headers) {
+                let problem = match reduce_match(match_index, m, sozu_headers, regexes) {
                     Ok(reduced) => {
                         route_matches.push(reduced);
                         continue;
@@ -2155,6 +2160,7 @@ fn attach_rule(
     emit_frontends(
         frontends,
         candidates,
+        rule_index,
         &route_matches,
         cluster_id.as_deref(),
         None,
@@ -2437,6 +2443,8 @@ fn rule_backend_servable(
 
 /// One match of an HTTP-family rule, compiled.
 struct RouteMatch {
+    /// Its index in the rule's `matches`; 0 for a rule without any.
+    index: usize,
     path: ir::PathMatch,
     method: Option<String>,
     headers: Vec<ir::HeaderMatch>,
@@ -2448,6 +2456,7 @@ impl RouteMatch {
     /// An HTTPRoute rule without matches: every request.
     fn root() -> Self {
         RouteMatch {
+            index: 0,
             path: ir::PathMatch::Prefix("/".to_string()),
             method: None,
             headers: vec![],
@@ -2465,6 +2474,7 @@ impl RouteMatch {
 fn emit_frontends(
     frontends: &mut Vec<SourcedFrontend>,
     candidates: &[(&ListenerInfo, Vec<String>)],
+    rule_index: usize,
     route_matches: &[RouteMatch],
     cluster_id: Option<&str>,
     unavailable: Option<&'static str>,
@@ -2473,6 +2483,7 @@ fn emit_frontends(
     problems: &mut Vec<Problem>,
 ) {
     for RouteMatch {
+        index,
         path,
         method,
         headers: header_matches,
@@ -2521,6 +2532,10 @@ fn emit_frontends(
                     source: source.clone(),
                     grpc: grpc.clone(),
                     unavailable,
+                    origin: MatchIndex {
+                        rule: rule_index,
+                        matched: *index,
+                    },
                 });
             }
         }
@@ -2586,6 +2601,115 @@ fn record_whole_drop(
     });
 }
 
+/// Of the routes of the HTTP family `wanted` selects, each rule's name and how
+/// many matches it has, a rule without `matches` having one.
+#[allow(clippy::type_complexity)]
+pub(crate) fn rules_of(
+    inputs: &Inputs,
+    wanted: impl Fn(RouteKind, &str, &str) -> bool,
+) -> BTreeMap<(RouteKind, String, String), Vec<(Option<String>, usize)>> {
+    let count = |matches: Option<usize>| matches.unwrap_or_default().max(1);
+    let mut rules = BTreeMap::new();
+    for route in &inputs.http_routes {
+        let (ns, name) = meta_nn(&route.metadata.namespace, &route.metadata.name);
+        if wanted(RouteKind::HttpRoute, &ns, &name) {
+            let of_route = route.spec.rules.iter().flatten();
+            let of_route = of_route
+                .map(|r| (r.name.clone(), count(r.matches.as_ref().map(Vec::len))))
+                .collect();
+            rules.insert((RouteKind::HttpRoute, ns, name), of_route);
+        }
+    }
+    for route in &inputs.grpc_routes {
+        let (ns, name) = meta_nn(&route.metadata.namespace, &route.metadata.name);
+        if wanted(RouteKind::GrpcRoute, &ns, &name) {
+            let of_route = route.spec.rules.iter().flatten();
+            let of_route = of_route
+                .map(|r| (r.name.clone(), count(r.matches.as_ref().map(Vec::len))))
+                .collect();
+            rules.insert((RouteKind::GrpcRoute, ns, name), of_route);
+        }
+    }
+    rules
+}
+
+/// Record on one parent the matches its namespace's regex budget left out, as
+/// dropped matches beside the ones its rules already dropped, or, when one of
+/// them was to be answered `UNAVAILABLE`, its every rule as dropped, as
+/// [`grpc::settle_parent`] does. `rules` are the route's ([`rules_of`]).
+pub(crate) fn drop_over_budget(
+    parent: &mut RouteParentResult,
+    rules: &[(Option<String>, usize)],
+    refusals: Vec<BudgetRefusal>,
+) {
+    let mut whole_parent = Vec::new();
+    for BudgetRefusal {
+        origin,
+        problem,
+        unavailable,
+        ..
+    } in refusals
+    {
+        let problem = match unavailable {
+            None => problem,
+            Some(cause) => Problem::UnavailableMatchRefused {
+                cause,
+                refusal: problem.to_string(),
+            },
+        };
+        if !parent.problems.contains(&problem) {
+            parent.problems.push(problem.clone());
+        }
+        if unavailable.is_some() {
+            whole_parent.push(problem);
+            continue;
+        }
+        let Some((name, count)) = rules.get(origin.rule) else {
+            continue;
+        };
+        let at = parent
+            .dropped_rules
+            .iter()
+            .position(|d| d.index == origin.rule);
+        let dropped = match at {
+            Some(at) => &mut parent.dropped_rules[at],
+            None => {
+                // In rule order, as attaching the rules lists them.
+                let at = parent
+                    .dropped_rules
+                    .partition_point(|d| d.index < origin.rule);
+                parent.dropped_rules.insert(
+                    at,
+                    DroppedRule {
+                        index: origin.rule,
+                        name: name.clone(),
+                        matches: Some(Vec::new()),
+                        problems: Vec::new(),
+                        unknown_value: false,
+                    },
+                );
+                &mut parent.dropped_rules[at]
+            }
+        };
+        if !dropped.problems.contains(&problem) {
+            dropped.problems.push(problem);
+        }
+        if let Some(matches) = &mut dropped.matches {
+            if let Err(at) = matches.binary_search(&origin.matched) {
+                matches.insert(at, origin.matched);
+            }
+            if matches.len() == *count {
+                dropped.matches = None;
+            }
+        }
+    }
+    if !whole_parent.is_empty() {
+        let earlier = std::mem::take(&mut parent.dropped_rules);
+        parent.dropped_rules =
+            grpc::drop_every_rule(rules.iter().map(|(name, _)| name), &earlier, &whole_parent);
+    }
+}
+
 /// Why an HTTPRoute match is not programmed.
 enum MatchRefusal {
     /// It asks for what Sōzu cannot serve (or the builder will not).
@@ -2600,8 +2724,10 @@ enum MatchRefusal {
 /// this build does not know is looked for first, so the reason given for the
 /// route's rejection names it whatever else the match asks for.
 fn reduce_match(
+    index: usize,
     m: &HttpRouteRulesMatches,
     sozu_headers: &SozuRequestHeaders,
+    regexes: &mut RegexCache,
 ) -> Result<RouteMatch, MatchRefusal> {
     if let Some(problem) = unknown_match_value(m) {
         return Err(MatchRefusal::UnknownValue(problem));
@@ -2612,10 +2738,12 @@ fn reduce_match(
     let headers = header_matches(
         &HeaderMatchSpec::http(m.headers.as_deref().unwrap_or(&[])),
         sozu_headers,
+        regexes,
     )
     .map_err(MatchRefusal::Unsupported)?;
-    let path = path_match(m.path.as_ref()).map_err(MatchRefusal::Unsupported)?;
+    let path = path_match(m.path.as_ref(), regexes).map_err(MatchRefusal::Unsupported)?;
     Ok(RouteMatch {
+        index,
         path,
         method: m.method.as_ref().and_then(method_string),
         headers,
@@ -2702,9 +2830,12 @@ fn unknown_header_match_type(header: &str) -> Problem {
 }
 
 /// Map an HTTPRoute path match to an IR path match. `Err` is a regex Sōzu
-/// would refuse; the caller skips the rule.
-fn path_match(path: Option<&HttpRouteRulesMatchesPath>) -> Result<ir::PathMatch, Problem> {
-    admit_path(unadmitted_path_match(path))
+/// would refuse, or one over the size bound; the caller skips the match.
+fn path_match(
+    path: Option<&HttpRouteRulesMatchesPath>,
+    regexes: &mut RegexCache,
+) -> Result<ir::PathMatch, Problem> {
+    admit_path(unadmitted_path_match(path), regexes)
 }
 
 /// [`path_match`] before Sōzu's compilation is checked.
@@ -2853,7 +2984,8 @@ enum HeaderMatchType {
 ///   `Host` and `Cookie`, an exact value carrying a control byte. Programmed,
 ///   it would fail every reconcile of the shared instance;
 /// - a regex Sōzu cannot compile, by the calls it makes
-///   ([`crate::sozu_regex_refusal`]);
+///   ([`crate::sozu_regex_refusal`]), or one over the gateway's own bound
+///   ([`Problem::RegexTooLarge`]);
 /// - a header Sōzu sets or rewrites before it routes
 ///   ([`SozuRequestHeaders::set_before_routing`]): the condition would test
 ///   Sōzu's value, not the client's;
@@ -2865,6 +2997,7 @@ enum HeaderMatchType {
 fn header_matches(
     headers: &[HeaderMatchSpec],
     sozu_headers: &SozuRequestHeaders,
+    regexes: &mut RegexCache,
 ) -> Result<Vec<ir::HeaderMatch>, Problem> {
     let refuse = |header: &str, reason: String| Problem::HeaderMatchRefused {
         header: header.to_string(),
@@ -2914,11 +3047,20 @@ fn header_matches(
                 ));
             }
             ir::HeaderMatchKind::Regex(pattern) => {
-                if let Some(reason) = crate::sozu_regex_refusal(pattern) {
+                if let Some(reason) = regexes.sozu_refusal(pattern) {
                     return Err(refuse(
                         header.name,
                         format!("not a regular expression Sōzu can compile: {reason}"),
                     ));
+                }
+                if let Some(limit) = regexes.too_large(pattern) {
+                    return Err(Problem::RegexTooLarge {
+                        what: format!(
+                            "header match on {:?}",
+                            crate::clip(header.name, crate::MESSAGE_PIECE)
+                        ),
+                        limit,
+                    });
                 }
             }
             ir::HeaderMatchKind::Exact(_) => {}

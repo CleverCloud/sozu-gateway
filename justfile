@@ -168,6 +168,18 @@ chart-lint:
     helm template {{HELM_RELEASE}} {{CHART}} | grep -A1 SOZU_GW_WATCH_TIMEOUT_SECS | grep -q '"60"'
     helm template {{HELM_RELEASE}} {{CHART}} --set controller.watchTimeoutSecs=0 | grep -A1 SOZU_GW_WATCH_TIMEOUT_SECS | grep -q '"0"'
     ! helm template {{HELM_RELEASE}} {{CHART}} --set controller.watchTimeoutSecs=null | grep -q SOZU_GW_WATCH_TIMEOUT_SECS
+    # The regex bounds follow the same rule: 0 is the opt-out and must reach
+    # the container, an absent key leaves the binary's default, and a values-file
+    # float must not print as `1.048576e+06`. What would read as 0 by accident
+    # fails the render.
+    helm template {{HELM_RELEASE}} {{CHART}} | grep -A1 SOZU_GW_MAX_REGEX_KIB | grep -q '"512"'
+    helm template {{HELM_RELEASE}} {{CHART}} | grep -A1 SOZU_GW_NAMESPACE_REGEX_BUDGET_KIB | grep -q '"32768"'
+    helm template {{HELM_RELEASE}} {{CHART}} --set controller.maxRegexKiB=0 | grep -A1 SOZU_GW_MAX_REGEX_KIB | grep -q '"0"'
+    helm template {{HELM_RELEASE}} {{CHART}} --set-json controller.namespaceRegexBudgetKiB=1048576 | grep -A1 SOZU_GW_NAMESPACE_REGEX_BUDGET_KIB | grep -q '"1048576"'
+    out="$(helm template {{HELM_RELEASE}} {{CHART}} --set controller.maxRegexKiB=null --set controller.namespaceRegexBudgetKiB=null)" && ! printf '%s\n' "$out" | grep -q REGEX
+    ! helm template {{HELM_RELEASE}} {{CHART}} --set controller.maxRegexKiB=512Ki > /dev/null 2>&1
+    ! helm template {{HELM_RELEASE}} {{CHART}} --set controller.namespaceRegexBudgetKiB=-1 > /dev/null 2>&1
+    ! helm template {{HELM_RELEASE}} {{CHART}} --set-json controller.maxRegexKiB=1.5 > /dev/null 2>&1
     # Health checks are off unless asked for, and the whole block is always
     # rendered from the chart's defaults — also when it is absent, as
     # --reuse-values from a release predating it replays values. A value the

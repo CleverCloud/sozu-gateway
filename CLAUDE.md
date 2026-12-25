@@ -558,8 +558,9 @@ characters, and the whole status patch with it, and a tenant sets the length of 
 **A route is accepted as soon as one of its rules is implemented** (the Gateway API's rule): an
 HTTPRoute rule, or match, refused for what it asks for (a filter that cannot be honoured, whether
 on the rule or on its only backendRef; a `retry` with `attempts: 0`; a query or refused header
-match; a regex Sōzu cannot compile) is a builder `DroppedRule`, written as
-`PartiallyInvalid: True` / `UnsupportedValue` (message starting
+match; a regex Sōzu cannot compile or over the gateway's size bound, `RegexTooLarge`; a match past
+its namespace's regex budget, `RegexBudgetExceeded`, `regexes::settle_budget`) is a builder
+`DroppedRule`, written as `PartiallyInvalid: True` / `UnsupportedValue` (message starting
 "Dropped Rule", bounded per rule shown) beside `Accepted: True`, and the route counts toward
 `attachedRoutes`; only a route whose every rule is dropped reads `Accepted: False` /
 `UnsupportedValue`. Matches are checked before the backend resolves, so an HTTPRoute drop never
@@ -582,7 +583,8 @@ API wants `ResolvedRefs: True` and the split or the `500`), and its `ResolvedRef
 `BackendNotFound` is this controller's own deviation, kept as it was. Cross-object outcomes are
 not dropped rules either: a lost route key keeps its `RouteCollision` (`Accepted: False`, and uncounted from
 `attachedRoutes` once arbitration settles it, as the GRPCRoute paragraph says), and a header match
-`lift_header_matches` skips on a hostname is an Event only.
+`lift_header_matches` skips on a hostname, or whose copies there do not fit that budget
+(`regexes::settle_copies`), is an Event only.
 The route writer is **generic over the route kind** (kopium emits one status triple per kind with no
 trait in common, so `RouteParents` is declared controller-side and implemented per kind) and keys a
 `status.parents[]` entry on the **whole** parentRef, `sectionName` and `port` included: one route may

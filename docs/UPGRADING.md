@@ -4,6 +4,48 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## Regexes are bounded per pattern and per namespace
+
+Sōzu compiles every path but the root prefix `/` to a regex, `Prefix` and
+`Exact` included, and every `RegularExpression` header value and GRPCRoute
+method match; each worker keeps a compiled copy per hostname and listener. The
+only bound was Sōzu's own 10 MiB per regex, so a short Ingress or route could
+take hundreds of MiB in every worker of a gateway shared with other tenants,
+and the controller compiled all of it again on every reconcile. Two bounds now
+apply, **on by default**, in KiB of the `regex` crate's own accounting:
+
+| chart value | flag / variable | default | Event on what is skipped |
+|---|---|---|---|
+| `controller.maxRegexKiB` | `--max-regex-kib` / `SOZU_GW_MAX_REGEX_KIB` | 512 | `RegexTooLarge` |
+| `controller.namespaceRegexBudgetKiB` | `--namespace-regex-budget-kib` / `SOZU_GW_NAMESPACE_REGEX_BUDGET_KIB` | 32768 | `RegexBudgetExceeded` |
+
+- **What may stop being served.** A regex with a large counted repetition of a
+  Unicode class, such as `/[\w-]{1,64}/x` (3 MiB), or a literal path past about
+  16,000 characters; and, in a namespace whose regexes add up to more than
+  32 MiB, the matches of its newest objects. At 2 KiB for an ordinary path of
+  up to some 45 characters, that is 16,384 of them, counted once per hostname
+  and once more when served over HTTPS too. A longer path, or `\w` (50 KiB),
+  counts for more. A header match also counts, on each hostname, for the copies
+  of the more specific plain routes it needs above it (up to 64, each with its
+  regex values), and gives way there when they do not fit, even to newer paths.
+  The rest of the object is still served; a skipped path's requests go to
+  whatever else matches them.
+- **What to look for.** `kubectl get events -A --field-selector type=Warning`
+  lists both reasons on the Ingress or route; a route also lists the match in
+  `PartiallyInvalid`, or reads `Accepted: False` / `UnsupportedValue` when no
+  rule is left. A header match skipped on one hostname for its copies is an
+  Event only.
+- **What to do.** Spell the class in ASCII (`[0-9A-Za-z_-]{1,64}` takes some
+  10 KiB), split the routes over several namespaces, or raise the value,
+  with the memory of the Pod: a namespace at the default budget takes some
+  40 MiB in each Sōzu worker for large regexes and 150 MiB for 16,384 short
+  paths (measured on 2.3.7, the latter from 4,000). `0` turns a bound off:
+  Sōzu's 10 MiB per regex is then the only one left.
+- `helm upgrade --reuse-values` replays values without these keys: the
+  controller's own defaults, the same ones, apply.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The

@@ -116,7 +116,7 @@ Legend: ✅ supported · 🟡 planned · ❌ not supported.
   cannot program because of what it asks for (a filter it cannot honour, on the rule or on its
   only `backendRef`, refused as the rows above say, or a `retry` with `attempts: 0`) is dropped;
   so is a match it cannot serve (a query match, a refused header match, a `RegularExpression`
-  Sōzu cannot compile), the rule's other matches kept, whether or not the rule's backend
+  Sōzu cannot compile or [over the gateway's bounds](#regex-bounds)), the rule's other matches kept, whether or not the rule's backend
   resolves. As the Gateway API asks, a route
   with at least one rule left stays `Accepted: True`, counts toward its listeners'
   `attachedRoutes`, and carries
@@ -229,6 +229,29 @@ Legend: ✅ supported · 🟡 planned · ❌ not supported.
   shares the key of that pattern *without* the `;GET` suffix restricted to `GET` (`/x;GET`
   against `/x` + `GET`) and the two are arbitrated as a collision; write a literal `;` as
   `[;]` to avoid that.
+- <a id="regex-bounds"></a>**What regexes may cost.** Every path but the root prefix `/`, `Prefix` and
+  `Exact` included, is a compiled regex in Sōzu, and so are a GRPCRoute method match and a
+  `RegularExpression` header value; each worker keeps a copy per hostname and listener. Two bounds
+  apply, on by default, in KiB of the `regex` crate's own accounting:
+  - **one regex**, 512 KiB (`controller.maxRegexKiB`, `--max-regex-kib`): over it, the path or match
+    is skipped and reported `RegexTooLarge`. `/api/v\d+/users/\w+` takes 55 KiB and a literal path 32
+    bytes per byte; a counted repetition of a Unicode class goes over (`\w{32}` takes 1.5 MiB), where
+    its ASCII spelling, `[0-9A-Za-z_]{32}`, does not;
+  - **one namespace**, 32 MiB (`controller.namespaceRegexBudgetKiB`,
+    `--namespace-regex-budget-kib`): the regexes of its Ingresses, HTTPRoutes and GRPCRoutes, each
+    counted for every hostname and listener it is served on, at least 2 KiB each. Objects
+    are charged oldest first (`creationTimestamp`, then `namespace/name`); a match that does not fit
+    is skipped on all its hostnames and reported `RegexBudgetExceeded`, and a later, smaller one may
+    still fit. The copies [header-match precedence](#header-matches) needs are then charged to the
+    header match's namespace, never to the plain routes'; where they do not fit what is left, the
+    header match is skipped on that hostname, under the same reason. The default holds 8,192 ordinary paths served over HTTP and HTTPS. With automatic
+    Gateway instances, each instance counts its own.
+
+  Both are Warning Events, and on a route a dropped match ([route status](#route-status)), but for
+  a header match skipped on one hostname for its copies, which is an Event only. A
+  GRPCRoute match answered `UNAVAILABLE` is not skipped alone: its route is refused on that parent
+  (`UnavailableMatchRefused`), or on that hostname for its copies (`UnavailableMatchUnordered`).
+  `0` turns a bound off.
 - **API-gateway filters.** Header edits, redirects and host rewrites are exposed through the IR
   and Gateway API HTTPRoute filters (Phase 3). A Gateway `set` deletes existing occurrences before
   appending its value; `add` appends and `remove` deletes, on requests and responses. Empty `set`

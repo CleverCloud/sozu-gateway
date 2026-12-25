@@ -38,7 +38,8 @@ use tracing_subscriber::EnvFilter;
 
 use sozu_gw_agent::SozuAgentHandle;
 use sozu_gw_builder::{
-    build, BuildConfig, ExposedPort, HealthCheckDefault, Inputs, SozuRequestHeaders,
+    build_with, BuildConfig, ExposedPort, HealthCheckDefault, Inputs, RegexCache,
+    SozuRequestHeaders, DEFAULT_MAX_REGEX_SIZE, DEFAULT_NAMESPACE_REGEX_BUDGET,
 };
 use sozu_gw_gateway_api::{
     BackendTlsPolicy, Gateway, GatewayClass, GrpcRoute, HttpRoute, ListenerSet, ReferenceGrant,
@@ -310,6 +311,35 @@ struct Args {
         action = clap::ArgAction::Set
     )]
     sozu_h2c_prior_knowledge: bool,
+    /// The most one regex of the route table may take compiled, in KiB of the
+    /// `regex` crate's accounting: an Ingress or route path (`Prefix` and
+    /// `Exact` compile to regexes too), a gRPC method match, a
+    /// `RegularExpression` header value. One over it is skipped and reported
+    /// (`RegexTooLarge`). Each Sōzu worker keeps a compiled copy per hostname
+    /// and listener, and Sōzu's own limit, all that is left at `0`, lets one
+    /// copy take 10 MiB.
+    #[arg(
+        long,
+        env = "SOZU_GW_MAX_REGEX_KIB",
+        default_value_t = (DEFAULT_MAX_REGEX_SIZE / 1024) as u32
+    )]
+    max_regex_kib: u32,
+    /// The most the regexes of one namespace's Ingresses and routes may take
+    /// together, in KiB of the same accounting, each counted once per
+    /// hostname and listener it is served on. Objects are charged oldest
+    /// first; a match that does not fit is skipped and reported
+    /// (`RegexBudgetExceeded`). `0` is no bound.
+    #[arg(
+        long,
+        env = "SOZU_GW_NAMESPACE_REGEX_BUDGET_KIB",
+        default_value_t = (DEFAULT_NAMESPACE_REGEX_BUDGET / 1024) as u32
+    )]
+    namespace_regex_budget_kib: u32,
+}
+
+/// A size flag in KiB, as the builder counts it: in bytes.
+fn kib(size: u32) -> usize {
+    (size as usize).saturating_mul(1024)
 }
 
 /// `--default-health-check`.
@@ -1154,6 +1184,7 @@ async fn reconcile(
     problem_events: &mut events::ProblemEvents,
     referenced_services: &RwLock<BTreeSet<String>>,
     exposure: &[ExposedPort],
+    regexes: &mut RegexCache,
 ) -> Result<()> {
     verify_gateway_identity(args, client).await?;
     let cfg = BuildConfig {
@@ -1164,6 +1195,8 @@ async fn reconcile(
         health_check: health_check_default(args),
         sozu_request_headers: sozu_request_headers(args),
         h2c_prior_knowledge: args.sozu_h2c_prior_knowledge,
+        max_regex_size: kib(args.max_regex_kib),
+        namespace_regex_budget: kib(args.namespace_regex_budget_kib),
     };
     let policy_status_ready = policy_status_ready(&stores.config_maps);
     // The stores hand out `Arc`s to the cached objects; the builder borrows
@@ -1196,7 +1229,7 @@ async fn reconcile(
             "waiting for the scoped Gateway incarnation in the reflector cache"
         );
     }
-    let out = build(&cfg, &inputs);
+    let out = build_with(&cfg, &inputs, regexes);
 
     // Publish the Services this build referenced (resolved or not) for the
     // EndpointSlice ping filter — before and independent of the apply:
@@ -1840,6 +1873,10 @@ async fn main() -> Result<()> {
     // Event publisher for reported problems, with its diff baseline.
     let mut problem_events = events::ProblemEvents::new(ops_client.clone());
 
+    // What compiling the route table's regexes told, so that a reconcile
+    // compiles only the patterns the previous one did not have.
+    let mut regexes = RegexCache::default();
+
     // Initial reconcile (full apply). Readiness latches once this succeeds.
     let started = std::time::Instant::now();
     match reconcile(
@@ -1851,6 +1888,7 @@ async fn main() -> Result<()> {
         &mut problem_events,
         &referenced_services,
         &exposure,
+        &mut regexes,
     )
     .await
     {
@@ -2012,6 +2050,7 @@ async fn main() -> Result<()> {
             &mut problem_events,
             &referenced_services,
             &exposure,
+            &mut regexes,
         )
         .await
         {
@@ -2199,6 +2238,49 @@ mod tests {
             arg.get_env(),
             Some(std::ffi::OsStr::new("SOZU_GW_SOZU_H2C_PRIOR_KNOWLEDGE"))
         );
+    }
+
+    /// The regex bounds are on without a flag, at the builder's defaults, and
+    /// an explicit 0 reaches it as "no bound".
+    #[test]
+    fn regex_bounds_follow_the_flags_and_their_env_names() {
+        use clap::CommandFactory;
+
+        let sizes = |argv: &[&str]| {
+            let args = Args::try_parse_from(argv).unwrap();
+            (
+                kib(args.max_regex_kib),
+                kib(args.namespace_regex_budget_kib),
+            )
+        };
+        assert_eq!(
+            sizes(&["controller"]),
+            (DEFAULT_MAX_REGEX_SIZE, DEFAULT_NAMESPACE_REGEX_BUDGET)
+        );
+        assert_eq!(
+            sizes(&[
+                "controller",
+                "--max-regex-kib",
+                "64",
+                "--namespace-regex-budget-kib",
+                "0"
+            ]),
+            (64 * 1024, 0)
+        );
+        let command = Args::command();
+        for (id, env) in [
+            ("max_regex_kib", "SOZU_GW_MAX_REGEX_KIB"),
+            (
+                "namespace_regex_budget_kib",
+                "SOZU_GW_NAMESPACE_REGEX_BUDGET_KIB",
+            ),
+        ] {
+            let arg = command
+                .get_arguments()
+                .find(|a| a.get_id() == id)
+                .expect("the argument exists");
+            assert_eq!(arg.get_env(), Some(std::ffi::OsStr::new(env)));
+        }
     }
 
     /// What `main` starts the metrics server with, from parsed flags: the
