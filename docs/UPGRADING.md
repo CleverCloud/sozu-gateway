@@ -4,6 +4,37 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## An explicit 0 is honoured for the HSTS max-age and the drain delay
+
+Two chart values treated `0` as unset. Check them before upgrading if you set
+either to `0`:
+
+- **`sozu.hardening.hsts.maxAge: 0`** rendered no `max_age`, and Sōzu then
+  advertised its default of one year. It now reaches Sōzu, which answers with
+  `Strict-Transport-Security: max-age=0` (measured on 2.3.7): browsers forget
+  the policy on their next HTTPS visit. That is how to withdraw HSTS; with
+  `hsts.enabled: false` the header is only no longer sent, and browsers keep
+  the policy they learnt until it expires. Browsers that visited while the `0`
+  was ignored learnt a year, so leave `enabled: true` with `maxAge: 0` in place
+  long enough for them to come back.
+- **`sozu.drain.delaySeconds: 0`** rendered the default of 5. The proxy now
+  stops accepting as soon as its Pod is deleted, before the endpoint removal
+  has propagated, so new connections are refused meanwhile. Set `5`, or remove
+  the key, to keep the delay you had.
+
+The render also fails, naming the value, where a wrong one used to change the
+setting or stop Sōzu from starting: `hsts.maxAge` must be a whole number from 0
+to 4294967295, even with HSTS off, `drain.delaySeconds` a whole number, and
+`hsts.enabled`, `hsts.includeSubdomains`, `hsts.preload` and `drain.enabled`
+booleans. Whole numbers may be quoted, `--set-string` included, and are read in
+decimal (a delay of `"010"` is 10; it was read as octal, 8); a sign, a fraction
+or an exponent in quotes is refused. A quoted switch is accepted where it
+rendered what it says, and refused where it did not: a quoted
+`hsts.enabled: "false"` used to turn HSTS on, and a `drain.enabled` of `"yes"`
+dropped the `preStop` hook. Other values render as before.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The

@@ -59,8 +59,10 @@ data:
     {{- if and (eq .protocol "HTTPS") $.Values.sozu.hardening.hsts.enabled }}
     [listeners.hsts]
     enabled = true
-    {{- with $.Values.sozu.hardening.hsts.maxAge }}
-    max_age = {{ printf "%.0f" (float64 .) }}
+    {{- /* On presence: 0 withdraws the policy, and without the key Sōzu
+         advertises a year. An empty string is an unset key. */}}
+    {{- if not (or (kindIs "invalid" $.Values.sozu.hardening.hsts.maxAge) (eq (toString $.Values.sozu.hardening.hsts.maxAge) "")) }}
+    max_age = {{ printf "%.0f" (float64 $.Values.sozu.hardening.hsts.maxAge) }}
     {{- end }}
     {{- with $.Values.sozu.hardening.hsts.includeSubdomains }}
     include_subdomains = {{ . }}
