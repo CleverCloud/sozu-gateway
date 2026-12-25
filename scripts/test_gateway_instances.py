@@ -182,7 +182,7 @@ class GatewayProvisioning(RenderedChart):
             values_files=[CHART / "ci/multiple-listeners.yaml"])
         template = config(resources)
         expected = [("web", 80, 8080, "http"), ("tls", 443, 8443, "https"),
-                    ("web-extra", 5300, 5300, "http"), ("tls-extra", 9443, 9443, "https")]
+                    ("web-extra", 5300, 15300, "http"), ("tls-extra", 9443, 9443, "https")]
         for deployment, service in [
             (select(resources, "Deployment", "sozu"), select(resources, "Service", "sozu")),
             (template["deployment"], template["service"]),

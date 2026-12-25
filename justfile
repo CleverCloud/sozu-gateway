@@ -294,6 +294,13 @@ chart-lint:
     helm template {{HELM_RELEASE}} {{CHART}} --set minReadySeconds=30s 2>&1 | grep -q 'minReadySeconds must be a whole number of seconds from 0 to 599'
     helm template {{HELM_RELEASE}} {{CHART}} --set-json minReadySeconds=1.5 2>&1 | grep -q 'minReadySeconds must be a whole number of seconds from 0 to 599'
     helm template {{HELM_RELEASE}} {{CHART}} -f {{CHART}}/ci/multiple-listeners.yaml --show-only templates/configmap.yaml | python3 scripts/check-listener-config.py
+    # Backends are told the advertised port in X-Forwarded-Port, not the Pod's
+    # bind, which no client can dial: in the default render and in the static
+    # file kept in sync with it by hand.
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml | grep -A1 -x '    address = "0.0.0.0:8080"' | grep -qx '    public_address = "0.0.0.0:80"'
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml | grep -A1 -x '    address = "0.0.0.0:8443"' | grep -qx '    public_address = "0.0.0.0:443"'
+    grep -A1 -x 'address = "0.0.0.0:8080"' deploy/sozu/config.toml | grep -qx 'public_address = "0.0.0.0:80"'
+    grep -A1 -x 'address = "0.0.0.0:8443"' deploy/sozu/config.toml | grep -qx 'public_address = "0.0.0.0:443"'
     helm template {{HELM_RELEASE}} {{CHART}} --set image.controller.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000 > /dev/null
 
     # Provisioning renders, their inheritance and every rejected option (with

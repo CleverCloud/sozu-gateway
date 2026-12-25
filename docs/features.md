@@ -408,6 +408,13 @@ Warning Event, a Gateway listener declaring it is refused (`PortUnavailable`),
 and what the exposed protocol can carry is still served. Without HTTPS, a host
 with a certificate stays plain HTTP and is not redirected.
 
+Backends receive the entry's advertised `port` in `X-Forwarded-Port` (`80` and
+`443` with the defaults), never the bind inside the Pod: the chart sets it as the
+listener's `public_address` (measured on Sōzu 2.3.7, over HTTP/1.1 and HTTP/2).
+An `X-Forwarded-Port` the client, or a proxy in front of the gateway, already
+sent is passed on as it came. The IP a client dialled is not known to Sōzu here,
+so the `by=` of `Forwarded` stays `0.0.0.0`.
+
 Sōzu creates these listeners at boot. Updating the table rolls the gateway Pods
 and interrupts connections that do not finish draining before termination.
 

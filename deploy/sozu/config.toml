@@ -50,7 +50,12 @@ connect_timeout = 2
 
 [[listeners]]
 protocol = "http"
+# `public_address` holds the port the Service advertises, which backends receive
+# as X-Forwarded-Port; without it Sōzu sends them the bind. Its IP appears only
+# in the `by=` of `Forwarded` and stays the bind's. The chart renders the port
+# from `exposure[].port`.
 address = "0.0.0.0:8080"
+public_address = "0.0.0.0:80"
 # Cleartext HTTP/2 by prior knowledge stays off: the chart renders
 # `h2c_prior_knowledge = true` here only with `sozu.h2cPriorKnowledge`, since a
 # Sōzu older than 2.3.4 refuses to start with the key present at all.
@@ -58,4 +63,5 @@ address = "0.0.0.0:8080"
 [[listeners]]
 protocol = "https"
 address = "0.0.0.0:8443"
+public_address = "0.0.0.0:443"
 tls_versions = ["TLS_V12", "TLS_V13"]
