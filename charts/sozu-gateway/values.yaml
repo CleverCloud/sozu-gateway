@@ -456,7 +456,8 @@ sozu:
 
   # Active health checks, the default for every Service that does not choose
   # with the `sozu.io/health-check` annotation ("tcp" or "off"; the
-  # `sozu.io/health-check-*` annotations retune one Service). A TCP check only
+  # `sozu.io/health-check-*` annotations retune one Service), which
+  # `serviceAnnotations` below can turn off. A TCP check only
   # proves the port accepts a connection — the kernel completes the handshake
   # without the application — so it ejects black-holed, refusing and vanished
   # backends, but not a hung application until its accept queue fills. Each
@@ -498,6 +499,16 @@ sozu:
     # Probes in a row that bring a backend back, and that take one out.
     healthyThreshold: 2
     unhealthyThreshold: 2
+    # Whether Services may choose their own check with the
+    # `sozu.io/health-check*` annotations. `mode: "off"` does not stop them: a
+    # Service annotated "tcp" is still probed, on the port and at the interval
+    # its owner picks. Set it to false on a gateway shared between tenants you
+    # would not let decide what the gateway connects to, and how often. Every
+    # one of those annotations is then ignored, `sozu.io/health-check: off`
+    # included: each Service gets exactly the settings above, and the objects
+    # routing to an annotated one get a `HealthCheckAnnotationsIgnored` Warning
+    # Event.
+    serviceAnnotations: true
 
 service:
   type: LoadBalancer

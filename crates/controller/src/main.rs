@@ -275,6 +275,20 @@ struct Args {
         default_value_t = HealthCheckDefault::DEFAULT_CHECK.unhealthy_threshold
     )]
     health_check_unhealthy_threshold: u32,
+    /// Whether Services may choose their own check with the
+    /// `sozu.io/health-check*` annotations. `false` ignores every one of them,
+    /// `sozu.io/health-check: off` included: each Service gets exactly
+    /// `--default-health-check` and its timing, and every object routing to an
+    /// annotated one is told by a Warning Event. For a gateway shared between
+    /// tenants, where a Service owner would otherwise choose a port and a rate
+    /// for every worker to open connections at.
+    #[arg(
+        long,
+        env = "SOZU_GW_HEALTH_CHECK_SERVICE_ANNOTATIONS",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    health_check_service_annotations: bool,
     /// The correlation header Sōzu adds to every request: its `sozu_id_header`
     /// listener option, which the chart renders from the same value
     /// (`sozu.hardening.sozuIdHeader`). Sōzu adds it before it routes, so an
@@ -319,7 +333,7 @@ enum HealthCheckMode {
     Tcp,
 }
 
-/// The health-check default the flags describe.
+/// The health-check settings the flags describe.
 fn health_check_default(args: &Args) -> HealthCheckDefault {
     HealthCheckDefault {
         enabled: args.default_health_check == HealthCheckMode::Tcp,
@@ -330,6 +344,7 @@ fn health_check_default(args: &Args) -> HealthCheckDefault {
             unhealthy_threshold: args.health_check_unhealthy_threshold,
             port: None,
         },
+        service_annotations: args.health_check_service_annotations,
     }
 }
 
@@ -2838,6 +2853,7 @@ mod tests {
         let default = health_check_default(&args);
         assert!(!default.enabled);
         assert_eq!(default.check, HealthCheckDefault::DEFAULT_CHECK);
+        assert!(default.service_annotations, "annotations stay honoured");
         assert!(validate_health_check_default(&default).is_ok());
 
         let args = Args::parse_from([
@@ -2864,11 +2880,31 @@ mod tests {
                     unhealthy_threshold: 4,
                     port: None,
                 },
+                service_annotations: true,
             }
         );
         assert!(
             Args::try_parse_from(["sozu-gw-controller", "--default-health-check", "http"]).is_err()
         );
+    }
+
+    #[test]
+    fn service_health_check_annotations_are_turned_off_by_an_explicit_false() {
+        let parse = |value: &str| {
+            Args::try_parse_from([
+                "sozu-gw-controller",
+                "--health-check-service-annotations",
+                value,
+            ])
+        };
+        for (value, honoured) in [("true", true), ("false", false)] {
+            let default = health_check_default(&parse(value).unwrap());
+            assert_eq!(default.service_annotations, honoured, "{value}");
+            // It says who decides, never what the default is.
+            assert!(!default.enabled);
+            assert_eq!(default.check, HealthCheckDefault::DEFAULT_CHECK);
+        }
+        assert!(parse("off").is_err(), "a typo must not leave them honoured");
     }
 
     #[test]

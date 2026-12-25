@@ -514,11 +514,14 @@ fn settings(
                 },
             );
         }
-        let check = settings.health_check.unwrap_or_else(|problem| {
+        if let Some(problem) = settings.health_check_problem {
             push_once(problems, problem);
-            None
-        });
-        checks.push((service, service_asks_for_health_check(svc), check));
+        }
+        checks.push((
+            service,
+            service_asks_for_health_check(svc, index.health_check),
+            settings.health_check,
+        ));
     }
     match protocol {
         ir::L4Protocol::Udp => {

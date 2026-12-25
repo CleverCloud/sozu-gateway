@@ -4,6 +4,31 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## Service health-check annotations can be turned off
+
+Nothing changes until you ask. A Service owner can turn active health checks on
+with `sozu.io/health-check: tcp`, whatever `sozu.healthCheck.mode` says: `"off"`
+is only the default for Services that do not choose. On a gateway shared
+between tenants, `sozu.healthCheck.serviceAnnotations: false`
+(`--health-check-service-annotations=false`,
+`SOZU_GW_HEALTH_CHECK_SERVICE_ANNOTATIONS=false`) now leaves that choice to you
+alone. Before setting it:
+
+- **Every `sozu.io/health-check*` annotation is ignored**, and each Service gets
+  exactly the chart's `sozu.healthCheck` settings. With `mode: "off"`, Services
+  that turned a check on lose it. With `mode: "tcp"`, Services that opted out
+  with `sozu.io/health-check: off` are probed, so a backend that logs every
+  probe starts doing so. To list the annotated Services:
+  `kubectl get services -A -o json | jq -r '.items[] | select(any(.metadata.annotations // {} | keys[]; startswith("sozu.io/health-check"))) | .metadata.namespace + "/" + .metadata.name'`.
+- **Each Ingress and route to an annotated Service gets a
+  `HealthCheckAnnotationsIgnored` Warning Event.** Its `Accepted` and
+  `ResolvedRefs` conditions stay as they are.
+- **It needs the controller image that ships with the value.** An older
+  `image.controller` tag or digest ignores the variable without a word and keeps
+  honouring the annotations.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The

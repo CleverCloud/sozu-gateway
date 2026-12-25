@@ -795,7 +795,9 @@ changes.
   release that ships it.
 - **Health checks are TCP-connect only, opt-in, and admitted by the builder.**
   `ir::Cluster::health_check` comes from the `sozu.io/health-check*` Service annotations or the
-  controller default (`--default-health-check`, chart `sozu.healthCheck`, off). The builder
+  controller default (`--default-health-check`, chart `sozu.healthCheck`, off) — from the default
+  alone, `HealthCheckAnnotationsIgnored` reported, when the operator turns the annotations off
+  (`--health-check-service-annotations=false`, chart `serviceAnnotations`). The builder
   validates each with Sōzu's own `validate_health_check_config` (`health_check_refusal`), since
   `ConfigState::add_cluster` refuses an invalid one and translation is all-or-nothing, and an
   unusable one is reported (`InvalidHealthCheck`) and programs no check — never the default.

@@ -499,6 +499,8 @@ release predating the block replays values without it, and the render must
 still succeed and leave checks off, as they were. Always rendered, so the
 container's settings never depend on the binary's own defaults agreeing with
 the chart's. An unquoted `off` in a values file reaches here as `false`.
+`serviceAnnotations` is off only on an explicit `false`: absent or null, the
+annotations stay honoured, as before the key.
 */}}
 {{- define "sozu-gateway.healthCheckEnv" -}}
 {{- $hc := (.Values.sozu | default dict).healthCheck | default dict -}}
@@ -517,6 +519,12 @@ the chart's. An unquoted `off` in a values file reaches here as `false`.
 - name: {{ index $spec 1 }}
   value: {{ $value | int64 | quote }}
 {{- end }}
+{{- $annotations := true -}}
+{{- if and (hasKey $hc "serviceAnnotations") (kindIs "bool" $hc.serviceAnnotations) -}}
+{{- $annotations = $hc.serviceAnnotations -}}
+{{- end }}
+- name: SOZU_GW_HEALTH_CHECK_SERVICE_ANNOTATIONS
+  value: {{ $annotations | quote }}
 {{- end -}}
 
 {{/*
@@ -526,6 +534,8 @@ let through here is a CrashLoopBackOff rather than a message. Validated on the
 raw values, not their coercion (`int64` turns "3s" into 0). An absent key is
 fine — the defaults above cover it — and so is an unquoted `off`, which YAML
 reads as `false`; an unquoted `on` is not, since nothing says it meant "tcp".
+`serviceAnnotations` must be a boolean: a quoted "false" is refused rather than
+read as leaving the annotations honoured.
 */}}
 {{- define "sozu-gateway.validateHealthCheck" -}}
 {{- $hc := (.Values.sozu | default dict).healthCheck | default dict -}}
@@ -534,14 +544,20 @@ reads as `false`; an unquoted `on` is not, since nothing says it meant "tcp".
 {{- end -}}
 {{- $timing := fromJson (include "sozu-gateway.healthCheckTimingKeys" .) -}}
 {{- range $key, $value := $hc -}}
-  {{- if and (ne $key "mode") (not (hasKey $timing $key)) -}}
-    {{- fail (printf "sozu.healthCheck.%s is not a key this chart reads — it reads mode, %s" $key (join ", " (keys $timing | sortAlpha))) -}}
+  {{- if not (or (has $key (list "mode" "serviceAnnotations")) (hasKey $timing $key)) -}}
+    {{- fail (printf "sozu.healthCheck.%s is not a key this chart reads — it reads mode, serviceAnnotations, %s" $key (join ", " (keys $timing | sortAlpha))) -}}
   {{- end -}}
 {{- end -}}
 {{- if hasKey $hc "mode" -}}
   {{- $mode := $hc.mode -}}
   {{- if not (or (kindIs "invalid" $mode) (and (kindIs "bool" $mode) (not $mode)) (has $mode (list "off" "tcp"))) -}}
     {{- fail (printf "sozu.healthCheck.mode must be \"off\" or \"tcp\", got %v" $mode) -}}
+  {{- end -}}
+{{- end -}}
+{{- if hasKey $hc "serviceAnnotations" -}}
+  {{- $annotations := $hc.serviceAnnotations -}}
+  {{- if not (or (kindIs "invalid" $annotations) (kindIs "bool" $annotations)) -}}
+    {{- fail (printf "sozu.healthCheck.serviceAnnotations must be true or false, got %v (%s)" $annotations (kindOf $annotations)) -}}
   {{- end -}}
 {{- end -}}
 {{- range $key, $spec := $timing -}}
