@@ -4,6 +4,39 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## `X-Forwarded-Port` carries the advertised port
+
+Backends behind an HTTP or HTTPS listener now receive the port the Service
+advertises (`exposure[].port`) in `X-Forwarded-Port`: `80` and `443` with the
+default values. They used to receive the port Sōzu binds inside the Pod, `8080`
+and `8443`, which no client can reach, so an application that builds absolute
+URLs from that header sent its users to `https://app.example.com:8443/…`.
+
+Most applications need nothing. Look for one that worked around the old value:
+a rule mapping `8443` back to `443`, or a check that the header reads `8080` or
+`8443`. An `HTTPRoute` that `set`s `X-Forwarded-Port` itself still wins, and can
+drop that edit.
+
+What stays the same:
+
+- An `X-Forwarded-Port` already on the request, from the client or from a load
+  balancer in front of the gateway, still reaches the backend as it came. Sōzu's
+  `http.trusting.x_port.diff` counter, which counts such a header when it
+  differs from the listener's port, now compares it with the advertised port.
+- `Forwarded` is unchanged, `by=0.0.0.0` included, and so is the `Location` of
+  the redirects Sōzu answers itself.
+- Where something in front of the Service publishes another port (a NodePort, a
+  load balancer mapping `8000` to `80`), backends still receive the Service's
+  port, not that one.
+
+The chart sets this as `public_address` on each listener of Sōzu's config, so the
+upgrade rolls the gateway Pods, the provisioned per-Gateway ones included. A Sōzu
+config of your own needs the same line; Sōzu refuses to start with it on a
+listener that also sets `expect_proxy`. The IR and the shadow file are unchanged,
+and a downgrade brings the old value back.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The

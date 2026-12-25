@@ -198,7 +198,8 @@ rbac:
 # Sōzu's listeners, and what a Gateway API listener may declare.
 #
 #   port  — advertised: what a Gateway `listeners[].port` declares and what
-#           clients dial. This is the Service port.
+#           clients dial. This is the Service port, and what an HTTP or HTTPS
+#           listener tells backends in X-Forwarded-Port.
 #   bind  — where Sōzu listens inside the Pod. Cannot be privileged: both
 #           containers run as uid 1000 with all capabilities dropped, so 80 and
 #           443 are unreachable and map to 8080/8443 below.

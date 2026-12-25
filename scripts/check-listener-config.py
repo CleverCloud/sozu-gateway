@@ -38,11 +38,15 @@ if args.h2c:
     check_h2c(args.h2c == "on")
     sys.exit(0)
 
-assert [(item["protocol"], item["address"]) for item in listeners] == [
-    ("http", "0.0.0.0:8080"),
-    ("https", "0.0.0.0:8443"),
-    ("http", "0.0.0.0:5300"),
-    ("https", "0.0.0.0:9443"),
+# `public_address` carries the advertised port, which Sōzu sends to backends as
+# X-Forwarded-Port; the IP stays the bind's, which `Forwarded` names in `by=`.
+assert [
+    (item["protocol"], item["address"], item.get("public_address")) for item in listeners
+] == [
+    ("http", "0.0.0.0:8080", "0.0.0.0:80"),
+    ("https", "0.0.0.0:8443", "0.0.0.0:443"),
+    ("http", "0.0.0.0:5300", "0.0.0.0:5300"),
+    ("https", "0.0.0.0:9443", "0.0.0.0:9443"),
 ]
 assert config["front_timeout"] == 45
 check_h2c(True)
