@@ -95,12 +95,26 @@ struct Desired {
 /// pattern), so each problem shown is clipped rather than left to push the
 /// message past what the CRDs accept.
 fn problems_message(problems: &[&Problem], fallback: &str) -> String {
+    problems_message_led_by(problems, |_| false, fallback)
+}
+
+/// [`problems_message`] with the problems `leads` picks ahead of the others,
+/// so the ones a condition's reason stands for are never those left out.
+fn problems_message_led_by(
+    problems: &[&Problem],
+    leads: impl Fn(&Problem) -> bool,
+    fallback: &str,
+) -> String {
     if problems.is_empty() {
         return fallback.to_string();
     }
-    let mut lines: Vec<String> = problems.iter().map(|p| p.to_string()).collect();
-    lines.sort();
-    lines.dedup();
+    let mut ranked: Vec<(bool, String)> = problems
+        .iter()
+        .map(|p| (!leads(p), p.to_string()))
+        .collect();
+    ranked.sort();
+    ranked.dedup();
+    let mut lines: Vec<String> = ranked.into_iter().map(|(_, line)| line).collect();
     const MAX_SHOWN: usize = 5;
     let extra = lines.len().saturating_sub(MAX_SHOWN);
     lines.truncate(MAX_SHOWN);
@@ -718,11 +732,13 @@ fn build_listeners_status(gw: &GatewayResult, current: &DynamicObject) -> Vec<Li
                 .find(|cl| cl["name"] == l.name)
                 .and_then(|cl| raw_list(Some(cl), "conditions"));
             // Problems that name this listener carry the user-facing detail
-            // for its False conditions.
+            // for its False conditions. Those of its certificates are told
+            // apart, in the conditions they can falsify: never `Accepted`.
             let listener_problems: Vec<&Problem> = gw
                 .problems
                 .iter()
                 .filter(|p| p.listener() == Some(l.name.as_str()))
+                .filter(|p| !l.certificate_problems.contains(p))
                 .collect();
             let conditions = build_conditions(
                 LISTENER_CONDITIONS,
@@ -757,10 +773,14 @@ fn build_listeners_status(gw: &GatewayResult, current: &DynamicObject) -> Vec<Li
                                 .collect();
                             problems_message(&claimed, "Listener programmed into Sōzu")
                         } else {
-                            problems_message(
-                                &listener_problems,
-                                "Listener could not be programmed into Sōzu",
-                            )
+                            // An accepted listener is unprogrammed for want of
+                            // a certificate. A refused one is so whatever its
+                            // certificates, so they are not blamed for it.
+                            let mut causes = listener_problems.clone();
+                            if l.accepted {
+                                causes.extend(&l.certificate_problems);
+                            }
+                            problems_message(&causes, "Listener could not be programmed into Sōzu")
                         },
                     },
                     Desired {
@@ -769,6 +789,26 @@ fn build_listeners_status(gw: &GatewayResult, current: &DynamicObject) -> Vec<Li
                         reason: l.resolved_refs_reason,
                         message: if l.resolved_refs {
                             "Listener references resolved".to_string()
+                        } else if !l.certificate_problems.is_empty() {
+                            // Alone: a name lost to an older object is no
+                            // failed reference, and `Programmed` tells it.
+                            let failed: Vec<&Problem> = l.certificate_problems.iter().collect();
+                            let message = problems_message_led_by(
+                                &failed,
+                                |p| matches!(p, Problem::BackendRefNotPermitted { .. }),
+                                "",
+                            );
+                            // Its reason wins over the certificates' and no
+                            // problem carries it: say it, or the message
+                            // would explain another fault than the reason.
+                            if l.resolved_refs_reason == "InvalidRouteKinds" {
+                                format!(
+                                    "allowedRoutes.kinds names a kind this listener does not \
+                                     serve; {message}"
+                                )
+                            } else {
+                                message
+                            }
                         } else {
                             problems_message(
                                 &listener_problems,
@@ -3577,6 +3617,7 @@ mod tests {
             programmed_reason: "Programmed",
             resolved_refs: true,
             resolved_refs_reason: "ResolvedRefs",
+            certificate_problems: vec![],
         };
         let mut gw = gateway_result();
         gw.listeners = vec![listener("https"), listener("other")];
@@ -3635,6 +3676,168 @@ mod tests {
         );
     }
 
+    /// A certificateRef that fails is named, with why, in its own listener's
+    /// conditions: in `ResolvedRefs` alone while another certificate serves
+    /// the listener, in `Programmed` too when none does. Neither the sibling
+    /// listener nor the Gateway's own conditions change, and a Gateway refused
+    /// as a whole never blames the certificate for it.
+    #[test]
+    fn a_failed_certificate_ref_is_named_on_its_own_listener() {
+        let gateway = |extra: serde_json::Value| {
+            let listener = |name: &str, refs: serde_json::Value| {
+                json!({ "name": name, "protocol": "HTTPS", "port": 443,
+                    "hostname": format!("{name}.example.com"),
+                    "tls": { "certificateRefs": refs } })
+            };
+            let mut many: Vec<_> = (1..=6)
+                .map(|n| json!({ "name": format!("gone-{n}") }))
+                .collect();
+            many.push(json!({ "name": "team-tls", "namespace": "team" }));
+            let many = serde_json::Value::from(many);
+            let mut kinds = listener("kinds", json!([{ "name": "misspelt-tls" }]));
+            kinds["allowedRoutes"] = json!({ "kinds": [{ "kind": "TCPRoute" }] });
+            let mut spec = json!({ "gatewayClassName": "sozu", "listeners": [
+                listener("good", json!([{ "name": "app-tls" }])),
+                listener("partial", json!([{ "name": "app-tls" },
+                    { "name": "renamed-tls" }, { "name": "team-tls", "namespace": "team" }])),
+                listener("broken", json!([{ "name": "misspelt-tls" }])),
+                listener("bare", json!([])),
+                listener("many", many),
+                kinds,
+            ] });
+            spec.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let object = json!({
+                "metadata": { "name": "gw", "namespace": "demo", "generation": 1 }, "spec": spec
+            });
+            let secret: k8s_openapi::api::core::v1::Secret = serde_json::from_value(json!({
+                "metadata": { "name": "app-tls", "namespace": "demo" },
+                "type": "kubernetes.io/tls",
+            }))
+            .unwrap();
+            let pem = |s: &str| k8s_openapi::ByteString(s.as_bytes().to_vec());
+            let secret = k8s_openapi::api::core::v1::Secret {
+                data: Some(std::collections::BTreeMap::from([
+                    (
+                        "tls.crt".to_string(),
+                        pem(include_str!("../../builder/tests/fixtures/cert_a.pem")),
+                    ),
+                    (
+                        "tls.key".to_string(),
+                        pem(include_str!("../../builder/tests/fixtures/key_a.pem")),
+                    ),
+                ])),
+                ..secret
+            };
+            let class = json!({ "metadata": { "name": "sozu" },
+                "spec": { "controllerName": "sozu.io/gateway-controller" } });
+            let inputs = sozu_gw_builder::Inputs {
+                gateway_classes: vec![std::sync::Arc::new(serde_json::from_value(class).unwrap())],
+                gateways: vec![std::sync::Arc::new(serde_json::from_value(object).unwrap())],
+                secrets: vec![std::sync::Arc::new(secret)],
+                ..Default::default()
+            };
+            sozu_gw_builder::build(&sozu_gw_builder::BuildConfig::default(), &inputs)
+                .gateways
+                .remove(0)
+        };
+        let mut current: DynamicObject = serde_json::from_value(current_gateway()).unwrap();
+        let condition = |listeners: &[ListenerStatus], name: &str, type_: &str| {
+            let listener = listeners.iter().find(|l| l.name == name).unwrap();
+            let found = listener.conditions.iter().find(|c| c["type"] == type_);
+            let c = typed(found.expect("the condition"));
+            (c.status, c.reason, c.message)
+        };
+        let expect = |status: &str, reason: &str, message: &str| {
+            (status.to_string(), reason.to_string(), message.to_string())
+        };
+
+        let gw = gateway(json!({}));
+        let listeners = build_listeners_status(&gw, &current);
+        let resolved = expect("True", "ResolvedRefs", "Listener references resolved");
+        let programmed = expect("True", "Programmed", "Listener programmed into Sōzu");
+        let accepted = expect("True", "Accepted", "Listener accepted by sozu-gateway");
+        assert_eq!(condition(&listeners, "good", "ResolvedRefs"), resolved);
+        assert_eq!(condition(&listeners, "good", "Programmed"), programmed);
+        assert_eq!(
+            condition(&listeners, "partial", "ResolvedRefs"),
+            expect(
+                "False",
+                "RefNotPermitted",
+                "cross-namespace reference Secret team/team-tls is not permitted (no \
+                 ReferenceGrant covers it); TLS Secret \"renamed-tls\" not found"
+            )
+        );
+        // The cause its reason stands for is never the one left out.
+        let (_, reason, message) = condition(&listeners, "many", "ResolvedRefs");
+        assert_eq!(reason, "RefNotPermitted");
+        assert!(message.contains("team/team-tls"), "{message}");
+        assert!(message.contains("\"gone-4\""), "{message}");
+        assert!(message.ends_with("(+2 more)"), "{message}");
+        assert_eq!(condition(&listeners, "partial", "Programmed"), programmed);
+        let missing = "TLS Secret \"misspelt-tls\" not found";
+        assert_eq!(
+            condition(&listeners, "broken", "ResolvedRefs"),
+            expect("False", "InvalidCertificateRef", missing)
+        );
+        assert_eq!(
+            condition(&listeners, "broken", "Programmed"),
+            expect("False", "Invalid", missing)
+        );
+        // Two faults under one reason: the message tells both.
+        assert_eq!(
+            condition(&listeners, "kinds", "ResolvedRefs"),
+            expect(
+                "False",
+                "InvalidRouteKinds",
+                &format!(
+                    "allowedRoutes.kinds names a kind this listener does not serve; {missing}"
+                )
+            )
+        );
+        assert_eq!(
+            condition(&listeners, "kinds", "Programmed"),
+            expect("False", "Invalid", missing)
+        );
+        let bare = "HTTPS listener \"bare\" has no tls.certificateRefs entry, so it has no \
+                    certificate to serve TLS with";
+        assert_eq!(
+            condition(&listeners, "bare", "ResolvedRefs"),
+            expect("False", "InvalidCertificateRef", bare)
+        );
+        assert_eq!(
+            condition(&listeners, "bare", "Programmed"),
+            expect("False", "Invalid", bare)
+        );
+        for name in ["good", "partial", "broken", "bare", "many", "kinds"] {
+            assert_eq!(condition(&listeners, name, "Accepted"), accepted);
+        }
+        for c in build_gateway_conditions(&gw, &current, &Publication::NotPublished) {
+            assert_eq!(c["status"], "True", "{c}");
+        }
+
+        current.data["status"] = json!({ "listeners": listeners });
+        assert_eq!(
+            serde_json::to_value(build_listeners_status(&gw, &current)).unwrap(),
+            serde_json::to_value(&listeners).unwrap(),
+            "rebuilding from our own status must be a no-op"
+        );
+
+        let refused = gateway(json!({ "infrastructure": { "parametersRef":
+            { "group": "invalid.io", "kind": "Parameters", "name": "p" } } }));
+        let listeners = build_listeners_status(&refused, &current);
+        for name in ["partial", "broken", "bare"] {
+            for type_ in ["Accepted", "Programmed"] {
+                let (status, _, message) = condition(&listeners, name, type_);
+                assert_eq!(status, "False");
+                assert!(!message.contains("tls"), "{message}");
+            }
+        }
+        let (_, _, message) = condition(&listeners, "partial", "ResolvedRefs");
+        assert!(message.contains("renamed-tls"), "{message}");
+    }
+
     /// An HTTPS listener refused for the client-certificate validation it asks
     /// for says why in its Accepted condition, in either mode, and its
     /// unread CA reference fails ResolvedRefs, saying it was not read. The
@@ -3652,6 +3855,7 @@ mod tests {
             programmed_reason: "Invalid",
             resolved_refs: false,
             resolved_refs_reason: "CACertificateRefNotResolved",
+            certificate_problems: vec![],
         };
         let mut gw = gateway_result();
         gw.listeners = vec![listener("valid-only"), listener("fallback")];
@@ -4738,6 +4942,7 @@ mod tests {
             programmed_reason: "Programmed",
             resolved_refs: true,
             resolved_refs_reason: "ResolvedRefs",
+            certificate_problems: vec![],
         }];
         write_gateway(&client, &built, &published, None)
             .await
@@ -5796,6 +6001,7 @@ mod tests {
             programmed_reason: "Programmed",
             resolved_refs: true,
             resolved_refs_reason: "ResolvedRefs",
+            certificate_problems: vec![],
         }];
         let (client, state) = mock_client(current, false, false);
         let write = || write_gateway(&client, &gateway, &Publication::NotPublished, None);

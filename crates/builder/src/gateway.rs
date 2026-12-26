@@ -186,6 +186,11 @@ pub struct ListenerStatus {
     pub programmed_reason: &'static str,
     pub resolved_refs: bool,
     pub resolved_refs_reason: &'static str,
+    /// Why certificates this HTTPS listener asks for are not loaded, the
+    /// detail of its `ResolvedRefs: False`. It may still be `programmed`, on
+    /// the certificates that are. Also among the Gateway's `problems`, which
+    /// carry them to the Warning Events.
+    pub certificate_problems: Vec<Problem>,
 }
 
 /// Status of one `HTTPRoute` for a single parentRef. The parentRef's
@@ -414,6 +419,8 @@ struct ListenerInfo {
     accepted_reason: &'static str,
     resolved_refs: bool,
     resolved_refs_reason: &'static str,
+    /// See [`ListenerStatus::certificate_problems`].
+    certificate_problems: Vec<Problem>,
     /// Route kinds this listener admits (its protocol's kinds, or the subset
     /// `allowedRoutes.kinds` asks for).
     supported_kinds: Vec<String>,
@@ -495,6 +502,7 @@ fn build_listener(
         accepted_reason: "Accepted",
         resolved_refs: true,
         resolved_refs_reason: "ResolvedRefs",
+        certificate_problems: vec![],
         supported_kinds: vec![],
         grpc_needs_h2c: false,
     };
@@ -636,7 +644,7 @@ fn build_listener(
         match protocol {
             ListenerProtocol::Http => info.programmed = true,
             ListenerProtocol::Https => {
-                let (loaded, reason) = load_listener_certs(
+                let certs = load_listener_certs(
                     inputs,
                     index,
                     gw_ns,
@@ -644,16 +652,19 @@ fn build_listener(
                     l,
                     info.bind.expect("bind resolved above"),
                     certificates,
-                    problems,
                 );
-                if loaded {
-                    info.programmed = true;
-                } else {
-                    info.programmed = false;
+                // One certificate is enough to serve the listener, and one
+                // reference that fails is enough to say so.
+                info.programmed = certs.loaded;
+                if !certs.loaded {
                     info.programmed_reason = "Invalid";
+                }
+                if let Some(reason) = certs.failure {
                     info.resolved_refs = false;
                     info.resolved_refs_reason = reason;
                 }
+                problems.extend(certs.problems.iter().cloned());
+                info.certificate_problems = certs.problems;
             }
             // A layer-4 listener needs nothing loaded: the exposure entry
             // reserves the socket for it, and Sōzu binds that socket the moment
@@ -1142,6 +1153,7 @@ pub(crate) fn build_gateway(
                 programmed_reason: l.programmed_reason,
                 resolved_refs: l.resolved_refs,
                 resolved_refs_reason: l.resolved_refs_reason,
+                certificate_problems: l.certificate_problems.clone(),
             })
             .collect();
     }
@@ -1565,9 +1577,22 @@ fn attach_http_family_route(
     })
 }
 
-/// Load an HTTPS listener's `certificateRefs` (Terminate only). Returns whether
-/// at least one certificate was loaded (so the listener can serve TLS).
-#[allow(clippy::too_many_arguments)]
+/// What loading an HTTPS listener's `certificateRefs` came to. Whether it can
+/// serve TLS and whether its references resolve are separate facts: a listener
+/// with one certificate loaded and one missing serves the names of the first
+/// and leaves those of the second to another certificate.
+struct ListenerCerts {
+    /// At least one certificate was loaded, so the listener can serve TLS.
+    loaded: bool,
+    /// The `ResolvedRefs: False` reason, when any reference failed or there is
+    /// none. `RefNotPermitted` comes first: the Gateway API requires it of a
+    /// reference no ReferenceGrant allows, whatever the others are.
+    failure: Option<&'static str>,
+    /// Why, in the order of the references.
+    problems: Vec<Problem>,
+}
+
+/// Load an HTTPS listener's `certificateRefs` (Terminate only).
 fn load_listener_certs(
     inputs: &Inputs,
     index: &Index,
@@ -1576,17 +1601,30 @@ fn load_listener_certs(
     listener: &sozu_gw_gateway_api::gateway::GatewayListeners,
     bind: SocketAddr,
     certificates: &mut Vec<ClaimedCert>,
-    problems: &mut Vec<Problem>,
-) -> (bool, &'static str) {
-    let Some(tls) = &listener.tls else {
-        problems.push(Problem::TlsEntryWithoutSecret);
-        return (false, "InvalidCertificateRef");
+) -> ListenerCerts {
+    let none_loaded = |problem| ListenerCerts {
+        loaded: false,
+        failure: Some("InvalidCertificateRef"),
+        problems: vec![problem],
     };
-    if !matches!(tls.mode, None | Some(GatewayListenersTlsMode::Terminate)) {
-        problems.push(Problem::UnsupportedTlsMode {
+    let tls = listener.tls.as_ref();
+    if !matches!(
+        tls.and_then(|tls| tls.mode.as_ref()),
+        None | Some(GatewayListenersTlsMode::Terminate)
+    ) {
+        return none_loaded(Problem::UnsupportedTlsMode {
             mode: "Passthrough".to_string(),
         });
-        return (false, "InvalidCertificateRef");
+    }
+    let refs = tls
+        .and_then(|tls| tls.certificate_refs.as_deref())
+        .unwrap_or_default();
+    // The CRD admits a listener without `tls`, and one with `tls.options` in
+    // place of references.
+    if refs.is_empty() {
+        return none_loaded(Problem::ListenerWithoutCertificateRef {
+            listener: listener.name.clone(),
+        });
     }
 
     let names = listener
@@ -1596,13 +1634,19 @@ fn load_listener_certs(
         .unwrap_or_default();
     let mut loaded = false;
     let mut ref_not_permitted = false;
-    for cref in tls.certificate_refs.iter().flatten() {
-        let is_secret = cref.group.as_deref().unwrap_or("").is_empty()
-            && cref.kind.as_deref().unwrap_or("Secret") == "Secret";
-        if !is_secret {
+    let mut problems = Vec::new();
+    for cref in refs {
+        let group = cref.group.as_deref().unwrap_or("");
+        let kind = cref.kind.as_deref().unwrap_or("Secret");
+        if !group.is_empty() || kind != "Secret" {
+            let kind = if group.is_empty() {
+                kind.to_string()
+            } else {
+                format!("{group}/{kind}")
+            };
             problems.push(Problem::InvalidCertificate {
                 secret: cref.name.clone(),
-                reason: "unsupported certificateRef kind".to_string(),
+                reason: format!("unsupported certificateRef kind {kind:?}"),
             });
             continue;
         }
@@ -1621,10 +1665,15 @@ fn load_listener_certs(
             ref_not_permitted = true;
             continue;
         }
+        // A Secret of another namespace is named with it: the Gateway's own
+        // may hold one of the same name, which works.
+        let reported = if secret_ns == gateway_ns {
+            cref.name.clone()
+        } else {
+            format!("{secret_ns}/{}", cref.name)
+        };
         match index.secrets.get(&(secret_ns, cref.name.clone())) {
-            None => problems.push(Problem::SecretNotFound {
-                secret: cref.name.clone(),
-            }),
+            None => problems.push(Problem::SecretNotFound { secret: reported }),
             // Keep the listener's own bind: the same certificate may be
             // exposed at several addresses with different name overrides.
             // The Gateway claims the names, hostname or inferred alike; a
@@ -1646,22 +1695,24 @@ fn load_listener_certs(
                     loaded = true;
                 }
                 Err(reason) => problems.push(Problem::InvalidCertificate {
-                    secret: cref.name.clone(),
+                    secret: reported,
                     reason,
                 }),
             },
         }
     }
-    let reason = if loaded {
-        "ResolvedRefs"
-    } else if ref_not_permitted {
-        // A forbidden cross-namespace certificateRef is the listener's headline
-        // failure (Gateway API ListenerReasonRefNotPermitted).
-        "RefNotPermitted"
+    let failure = if ref_not_permitted {
+        Some("RefNotPermitted")
+    } else if !problems.is_empty() {
+        Some("InvalidCertificateRef")
     } else {
-        "InvalidCertificateRef"
+        None
     };
-    (loaded, reason)
+    ListenerCerts {
+        loaded,
+        failure,
+        problems,
+    }
 }
 
 /// One `spec.tls.frontend` validation block, from `default` or a `perPort`

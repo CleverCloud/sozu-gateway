@@ -615,6 +615,12 @@ pub enum Problem {
         hostname: String,
         listener: String,
     },
+    /// An HTTPS Gateway listener names no certificate: no `tls` at all, or a
+    /// `tls` without `certificateRefs`. It cannot terminate TLS, so it is not
+    /// programmed.
+    ListenerWithoutCertificateRef {
+        listener: String,
+    },
     // Gateway API (Phase 2) — features Sōzu or this phase does not cover yet.
     UnsupportedTlsMode {
         mode: String,
@@ -1089,6 +1095,7 @@ impl Problem {
             Problem::InvalidPathRegex { .. } => "InvalidPathRegex",
             Problem::InvalidHostname { .. } => "InvalidHostname",
             Problem::HostnameWithoutCertificate { .. } => "HostnameWithoutCertificate",
+            Problem::ListenerWithoutCertificateRef { .. } => "ListenerWithoutCertificateRef",
             Problem::UnsupportedTlsMode { .. } => "UnsupportedTlsMode",
             Problem::UnsupportedProtocol { .. } => "UnsupportedProtocol",
             Problem::UnsupportedAppProtocol { .. } => "UnsupportedAppProtocol",
@@ -1148,6 +1155,7 @@ impl Problem {
             | Problem::CACertificateRefInvalid { listener, .. }
             | Problem::CACertificateRefNotResolved { listener, .. }
             | Problem::NoValidCACertificate { listener }
+            | Problem::ListenerWithoutCertificateRef { listener }
             | Problem::GrpcNeedsCleartextHttp2 { listener } => Some(listener),
             Problem::InvalidHostname { listener, .. }
             | Problem::CertificateNameClaimed { listener, .. } => listener.as_deref(),
@@ -1448,6 +1456,12 @@ impl std::fmt::Display for Unbounded<'_> {
                  listener {listener}, whose certificate covers one label, and no certificate \
                  at that listener is registered for it; it is not served there, rather than \
                  with Sōzu's default certificate"
+            ),
+            Problem::ListenerWithoutCertificateRef { listener } => write!(
+                f,
+                "HTTPS listener {:?} has no tls.certificateRefs entry, so it has no \
+                 certificate to serve TLS with",
+                clip(listener, MESSAGE_PIECE)
             ),
             Problem::UnsupportedTlsMode { mode } => {
                 write!(f, "TLS mode {mode:?} is not supported (Terminate only)")
