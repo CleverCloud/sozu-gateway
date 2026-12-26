@@ -1520,7 +1520,7 @@ fn filters_follow_the_http_route_policy() {
         }]
     );
     assert_eq!(
-        out.ir.frontends[0].filters.header_mods,
+        out.ir.frontends[0].filters.header_mods[..],
         [
             ir::HeaderMod {
                 on: ir::HeaderTarget::Response,
@@ -1763,7 +1763,7 @@ fn the_filters_of_a_rules_only_backend_ref_follow_the_rules() {
         .find(|f| f.path == ir::PathMatch::Exact("/pkg.Echo/Say".into()))
         .expect("the rule is served");
     assert_eq!(
-        say_frontend.filters.header_mods,
+        say_frontend.filters.header_mods[..],
         [
             request("X-Tenant", None),
             request("X-Tenant", Some("backend")),

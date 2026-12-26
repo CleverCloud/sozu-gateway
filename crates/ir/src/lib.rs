@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -441,7 +442,12 @@ impl Frontend {
 /// Sōzu's per-frontend filter fields. Empty by default.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct FrontendFilters {
-    pub header_mods: Vec<HeaderMod>,
+    /// Shared by the frontends of one rule, which differ by their match,
+    /// hostname and listener but not by these: a rule may carry a hundred
+    /// kilobytes of them and become a thousand frontends. Serialised as the
+    /// plain list, once per frontend, so the persisted shadow reads the same
+    /// with or without the sharing (and a reloaded one is no longer shared).
+    pub header_mods: Arc<[HeaderMod]>,
     pub redirect: Option<Redirect>,
     pub rewrite: Option<Rewrite>,
 }
@@ -763,6 +769,38 @@ mod tests {
         };
         let json = serde_json::to_value(&frontend).expect("serialises");
         assert!(json.get("header_matches").is_none(), "{json}");
+    }
+
+    /// Sharing a rule's header edits between its frontends stays out of the
+    /// JSON: each frontend spells its own list, as before they were shared, and
+    /// reads back equal.
+    #[test]
+    fn shared_header_edits_serialise_as_each_frontends_own_list() {
+        let header_mods: Arc<[HeaderMod]> = Arc::new([HeaderMod {
+            on: HeaderTarget::Response,
+            key: "X-A".to_string(),
+            value: Some("1".to_string()),
+        }]);
+        let frontends = ["/a", "/b"].map(|path| Frontend {
+            filters: FrontendFilters {
+                header_mods: header_mods.clone(),
+                ..Default::default()
+            },
+            ..frontend(PathMatch::Exact(path.to_string()), true)
+        });
+        let json = serde_json::to_value(&frontends).expect("serialises");
+        for frontend in json.as_array().expect("a list") {
+            assert_eq!(
+                frontend["filters"],
+                serde_json::json!({
+                    "header_mods": [{ "on": "Response", "key": "X-A", "value": "1" }],
+                    "redirect": null,
+                    "rewrite": null
+                })
+            );
+        }
+        let read: Vec<Frontend> = serde_json::from_value(json).expect("reads back");
+        assert_eq!(read, frontends);
     }
 
     fn frontend(path: PathMatch, path_only: bool) -> Frontend {

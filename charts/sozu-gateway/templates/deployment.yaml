@@ -186,6 +186,10 @@ spec:
             - name: SOZU_GW_KUBE_READ_TIMEOUT_SECS
               value: {{ .Values.controller.kubeReadTimeoutSecs | quote }}
             {{- end }}
+            {{- with include "sozu-gateway.routeHeaderEditEnv" . }}
+            # Bound on the header edits one route may put on its frontends.
+            {{- . | nindent 12 }}
+            {{- end }}
             # Health-check default for Services without `sozu.io/health-check`,
             # from `sozu.healthCheck` (off unless set).
             {{- include "sozu-gateway.healthCheckEnv" . | nindent 12 }}

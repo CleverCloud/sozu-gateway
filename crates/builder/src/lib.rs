@@ -143,6 +143,42 @@ pub struct BuildConfig {
     /// command socket. A gRPC client without TLS speaks nothing else, so an
     /// HTTP listener admits GRPCRoutes only when it is on.
     pub h2c_prior_knowledge: bool,
+    /// The most bytes of header edits the frontends of one HTTPRoute or
+    /// GRPCRoute may carry in all ([`header_edit_bytes`] of each rule, once
+    /// per frontend): the rule that would exceed it is refused
+    /// ([`Problem::HeaderEditBudgetExceeded`]). The copies
+    /// `lift_header_matches` makes of the route may carry as much again. `0`
+    /// is no bound.
+    pub max_route_header_edit_bytes: usize,
+}
+
+/// The default of [`BuildConfig::max_route_header_edit_bytes`].
+///
+/// 16 MiB is 8 kB of edits on each of the 2048 frontends one route can have on
+/// one listener (the CRD's 128 matches on its 16 hostnames), several times a
+/// full set of security headers with a long content security policy, so no
+/// route written to be served is expected to meet it. What it bounds, measured
+/// against Sōzu 2.3.7 with two workers: 2048 frontends charged about 16 MiB
+/// took some 160 MB more over the gateway Pod than the same frontends without
+/// edits (17 MB in Sōzu's main process, 38 MB in each worker, 50 MB in the
+/// process applying them, 16 MB of persisted shadow), where the 128 largest
+/// edits the CRD lets a rule carry, on 1024 frontends, took more than 5 GB.
+pub const DEFAULT_MAX_ROUTE_HEADER_EDIT_BYTES: usize = 16 * 1024 * 1024;
+
+/// What one header edit is charged beside its text: the list entry holding
+/// it, in the controller and in every Sōzu process, so that many small edits
+/// do not pass for nothing.
+const HEADER_EDIT_OVERHEAD: usize = 64;
+
+/// What one frontend carrying `filters` is charged for its header edits: the
+/// name and value of each, and [`HEADER_EDIT_OVERHEAD`]. A Gateway API `set`
+/// is two edits, a deletion and an append.
+pub(crate) fn header_edit_bytes(filters: &ir::FrontendFilters) -> usize {
+    filters
+        .header_mods
+        .iter()
+        .map(|m| HEADER_EDIT_OVERHEAD + m.key.len() + m.value.as_ref().map_or(0, String::len))
+        .sum()
 }
 
 /// The controller-wide health-check default: the `--default-health-check` and
@@ -381,6 +417,7 @@ impl Default for BuildConfig {
             sozu_request_headers: SozuRequestHeaders::default(),
             // Off, as the chart's `sozu.h2cPriorKnowledge` defaults.
             h2c_prior_knowledge: false,
+            max_route_header_edit_bytes: DEFAULT_MAX_ROUTE_HEADER_EDIT_BYTES,
         }
     }
 }
@@ -765,6 +802,21 @@ pub enum Problem {
     ZeroWeightBackendUnsupported {
         service: String,
     },
+    /// The header edits of this HTTPRoute or GRPCRoute rule, `bytes` on each
+    /// of the `frontends` it needs under this parent, do not fit in what the
+    /// route's earlier rules and parents (`used`, those whose backend cannot
+    /// be served included) left of the `limit` its
+    /// frontends may carry in all
+    /// ([`BuildConfig::max_route_header_edit_bytes`]). Sōzu keeps every
+    /// frontend's edits in its main process and in each worker, so a route of
+    /// a few hundred kilobytes could otherwise take gigabytes of every
+    /// gateway Pod. The rule is skipped (a [`DroppedRule`]).
+    HeaderEditBudgetExceeded {
+        bytes: usize,
+        frontends: usize,
+        used: usize,
+        limit: usize,
+    },
     /// `rule.timeouts` has no Sōzu equivalent; the rule still routes,
     /// without the timeout, and the gap is reported.
     TimeoutsUnsupported,
@@ -906,6 +958,18 @@ pub enum Problem {
     /// routes.
     HeaderMatchPrecedenceLimit {
         hostname: String,
+        limit: usize,
+    },
+    /// Keeping Gateway API precedence for this header match on `hostname`
+    /// would take copies of `route`, a more specific route there (see
+    /// `lift_header_matches`), whose header edits come to more than `limit`
+    /// bytes: the share of [`BuildConfig::max_route_header_edit_bytes`] the
+    /// copies of its object may carry on one listener and hostname. The match
+    /// is skipped on that hostname, as for
+    /// [`Problem::HeaderMatchPrecedenceLimit`].
+    HeaderMatchCopyEditsLimit {
+        hostname: String,
+        route: String,
         limit: usize,
     },
     /// More than `limit` header matches target `hostname` on one listener
@@ -1102,6 +1166,7 @@ impl Problem {
             Problem::WeightedRuleNotServed { .. } => "WeightedRuleNotServed",
             Problem::WeightedClusterIgnoresAnnotation { .. } => "WeightedClusterIgnoresAnnotation",
             Problem::ZeroWeightBackendUnsupported { .. } => "ZeroWeightBackendUnsupported",
+            Problem::HeaderEditBudgetExceeded { .. } => "HeaderEditBudgetExceeded",
             Problem::TimeoutsUnsupported => "TimeoutsUnsupported",
             Problem::RetryUnsupported { .. } => "RetryUnsupported",
             Problem::QueryMatchUnsupported => "QueryMatchUnsupported",
@@ -1115,6 +1180,7 @@ impl Problem {
             Problem::UnavailableMatchRefused { .. } => "UnavailableMatchRefused",
             Problem::GrpcRegexMatchLimit { .. } => "GrpcRegexMatchLimit",
             Problem::HeaderMatchPrecedenceLimit { .. } => "HeaderMatchPrecedenceLimit",
+            Problem::HeaderMatchCopyEditsLimit { .. } => "HeaderMatchCopyEditsLimit",
             Problem::HeaderMatchLimit { .. } => "HeaderMatchLimit",
             Problem::HeaderMatchOutranksRoute { .. } => "HeaderMatchOutranksRoute",
             Problem::HeaderMatchOverlap { .. } => "HeaderMatchOverlap",
@@ -1559,6 +1625,18 @@ impl std::fmt::Display for Unbounded<'_> {
                  TCPRoute or UDPRoute drains only with several backendRefs); the rule does not \
                  route to it"
             ),
+            Problem::HeaderEditBudgetExceeded {
+                bytes,
+                frontends,
+                used,
+                limit,
+            } => write!(
+                f,
+                "the rule's header filters add {bytes} bytes to each of the {frontends} Sōzu \
+                 frontends it needs here (matches x hostnames x listeners), and with the {used} \
+                 bytes already counted for the route that is more than the {limit} bytes of \
+                 header edits one route may put on its frontends; the rule was skipped"
+            ),
             Problem::TimeoutsUnsupported => {
                 write!(f, "rule.timeouts has no Sōzu equivalent; the rule routes without it")
             }
@@ -1665,6 +1743,18 @@ impl std::fmt::Display for Unbounded<'_> {
                 "keeping Gateway API precedence for a header match on {hostname} would take more \
                  than {limit} copies of the more specific routes there; the match was skipped on \
                  that hostname"
+            ),
+            Problem::HeaderMatchCopyEditsLimit {
+                hostname,
+                route,
+                limit,
+            } => write!(
+                f,
+                "keeping Gateway API precedence for a header match on {} would copy {} there past \
+                 the {limit} bytes of header edits the copies of its route may carry on one \
+                 hostname; the match was skipped on that hostname",
+                clip(hostname, MESSAGE_PIECE),
+                clip(route, MESSAGE_PIECE)
             ),
             Problem::HeaderMatchLimit { hostname, limit } => write!(
                 f,
@@ -3391,9 +3481,11 @@ fn route_parent<'a>(
 fn arbitrate_frontends(
     frontends: Vec<SourcedFrontend>,
     claims: &BTreeMap<OwnerIdent, OwnerClaim>,
+    max_route_header_edit_bytes: usize,
 ) -> Arbitrated {
+    let shares = CopyShares::new(&frontends, max_route_header_edit_bytes);
     if !frontends.iter().any(|sf| answers_unavailable(&sf.frontend)) {
-        return arbitration_round(frontends, claims).settled(BTreeMap::new());
+        return arbitration_round(frontends, claims, &shares).settled(BTreeMap::new());
     }
     let mut refused: BTreeMap<Group, BTreeMap<FrontendSource, Problem>> = BTreeMap::new();
     let is_refused = |refused: &BTreeMap<Group, BTreeMap<FrontendSource, Problem>>,
@@ -3411,7 +3503,7 @@ fn arbitrate_frontends(
             .filter(|sf| !is_refused(&refused, sf))
             .cloned()
             .collect();
-        let mut outcome = arbitration_round(input, claims);
+        let mut outcome = arbitration_round(input, claims, &shares);
         let unavailable = std::mem::take(&mut outcome.unavailable);
         if unavailable.is_empty() {
             return outcome.settled(refused);
@@ -3472,10 +3564,11 @@ struct ArbitrationRound {
 fn arbitration_round(
     frontends: Vec<SourcedFrontend>,
     claims: &BTreeMap<OwnerIdent, OwnerClaim>,
+    shares: &CopyShares,
 ) -> ArbitrationRound {
     let (kept, folded, collisions) = resolve_frontend_collisions(frontends, claims);
     let (kept, order_skipped) = gateway::grpc::settle_plain_order(kept);
-    let (kept, copies, lift_skipped) = lift_header_matches(kept);
+    let (kept, copies, lift_skipped) = lift_header_matches(kept, shares);
     // An identical match from another source was folded into the one skipped
     // (see `resolve_frontend_collisions`): the skip is theirs too.
     let mut folded_by_key: BTreeMap<RouteKey, Vec<&FrontendSource>> = BTreeMap::new();
@@ -3735,6 +3828,44 @@ fn settle_health_checks(
 /// is for.
 pub const MAX_LIFTED_PER_HOSTNAME: usize = 64;
 
+/// The bytes of header edits the copies [`lift_header_matches`] makes of one
+/// object's routes may carry on one [`Group`]. A copy carries the filters of
+/// the route it copies, so copies multiply what a route may already put on its
+/// own frontends ([`BuildConfig::max_route_header_edit_bytes`]). They may come
+/// to as much again in all, split evenly between the groups the object has
+/// frontends with edits on: a fixed share each, so that hostnames keep being
+/// planned alone. A route's rules serve the same hostnames, so a share holds
+/// about one copy of everything the route has on its group at the least.
+struct CopyShares(BTreeMap<OwnerIdent, usize>);
+
+impl CopyShares {
+    /// From every frontend up for arbitration, `limit` being the
+    /// configuration's (`0` for no bound).
+    fn new(frontends: &[SourcedFrontend], limit: usize) -> Self {
+        let mut groups: BTreeMap<OwnerIdent, BTreeSet<Group>> = BTreeMap::new();
+        if limit > 0 {
+            for sf in frontends {
+                if !sf.frontend.filters.header_mods.is_empty() {
+                    groups
+                        .entry(owner_ident(&sf.source))
+                        .or_default()
+                        .insert(group_of(&sf.frontend));
+                }
+            }
+        }
+        CopyShares(
+            groups
+                .into_iter()
+                .map(|(owner, groups)| (owner, limit / groups.len().max(1)))
+                .collect(),
+        )
+    }
+
+    fn of(&self, owner: &OwnerIdent) -> usize {
+        self.0.get(owner).copied().unwrap_or(usize::MAX)
+    }
+}
+
 /// The most header matches [`lift_header_matches`] weighs on one (listener,
 /// hostname). The rest are skipped there before any planning
 /// ([`Problem::HeaderMatchLimit`]), in the order collision resolution
@@ -3838,8 +3969,9 @@ pub const MAX_HEADER_MATCHES_PER_HOSTNAME: usize = 64;
 /// Any other holder spelled the key with a regex path (Sōzu does not quote the
 /// path in it): the copy cannot be programmed, so P is skipped
 /// ([`Problem::HeaderMatchCopyKeyTaken`]). Past [`MAX_LIFTED_PER_HOSTNAME`]
-/// copies on one hostname the header match that needs them is skipped and
-/// reported, never programmed without its copies.
+/// copies on one hostname, or past the header edits the copies of one route
+/// may carry there ([`CopyShares`]), the header match that needs them is
+/// skipped and reported, never programmed without its copies.
 ///
 /// Each (listener, hostname) is planned alone, once
 /// [`MAX_HEADER_MATCHES_PER_HOSTNAME`] has capped its header matches: a Sōzu
@@ -3855,6 +3987,7 @@ pub const MAX_HEADER_MATCHES_PER_HOSTNAME: usize = 64;
 /// them, then the header matches it skipped, with why.
 fn lift_header_matches(
     frontends: Vec<SourcedFrontend>,
+    shares: &CopyShares,
 ) -> (
     Vec<SourcedFrontend>,
     Vec<ir::Frontend>,
@@ -3871,7 +4004,7 @@ fn lift_header_matches(
     let mut skips: Vec<Skip> = Vec::new();
     let mut copies: Vec<Brought> = Vec::new();
     for members in groups.values() {
-        let (lifted, skipped) = plan_group(&frontends, members, &mut regexes);
+        let (lifted, skipped) = plan_group(&frontends, members, shares, &mut regexes);
         copies.extend(lifted);
         skips.extend(skipped);
     }
@@ -3918,6 +4051,7 @@ type Skip = (usize, Problem);
 fn plan_group(
     frontends: &[SourcedFrontend],
     members: &[usize],
+    shares: &CopyShares,
     regexes: &mut HeaderRegexes,
 ) -> (Vec<Brought>, Vec<Skip>) {
     let mut skips = Vec::new();
@@ -3955,7 +4089,7 @@ fn plan_group(
         }
     }
     let mut skipped: BTreeSet<usize> = skips.iter().map(|(index, _)| *index).collect();
-    let mut plan = GroupPlan::new(frontends, members, originals);
+    let mut plan = GroupPlan::new(frontends, members, shares, originals);
     loop {
         match plan.round(&skipped, regexes) {
             Ok(copies) => return (copies, skips),
@@ -4030,6 +4164,7 @@ fn grpc_outranked(
 /// What [`plan_group`] works out once for a group and reuses in every round.
 struct GroupPlan<'a> {
     frontends: &'a [SourcedFrontend],
+    shares: &'a CopyShares,
     /// The group's plain routes, regex paths aside, in frontend order.
     plain: Vec<usize>,
     /// The group's header matches within the cap, in frontend order, each
@@ -4061,7 +4196,12 @@ struct Candidate {
 }
 
 impl<'a> GroupPlan<'a> {
-    fn new(frontends: &'a [SourcedFrontend], members: &[usize], originals: Vec<usize>) -> Self {
+    fn new(
+        frontends: &'a [SourcedFrontend],
+        members: &[usize],
+        shares: &'a CopyShares,
+        originals: Vec<usize>,
+    ) -> Self {
         let plain: Vec<usize> = members
             .iter()
             .copied()
@@ -4080,6 +4220,7 @@ impl<'a> GroupPlan<'a> {
             .collect();
         GroupPlan {
             frontends,
+            shares,
             plain,
             originals: originals
                 .into_iter()
@@ -4138,6 +4279,8 @@ impl<'a> GroupPlan<'a> {
         let frontends = self.frontends;
         // The copy keys added so far, and each header match's copies by slot.
         let mut brought: BTreeSet<usize> = BTreeSet::new();
+        // The header edits those copies carry, by the object they copy.
+        let mut copied: BTreeMap<OwnerIdent, usize> = BTreeMap::new();
         let mut chosen: Vec<(usize, Vec<usize>)> = Vec::new();
         for slot in 0..self.originals.len() {
             let index = self.originals[slot].0;
@@ -4192,6 +4335,27 @@ impl<'a> GroupPlan<'a> {
                         Problem::HeaderMatchPrecedenceLimit {
                             hostname: p.hostname.clone(),
                             limit: MAX_LIFTED_PER_HOSTNAME,
+                        },
+                    ));
+                }
+            }
+            for &(_, c) in &fresh {
+                let u = &frontends[self.candidates[slot].0[c].route];
+                let bytes = header_edit_bytes(&u.frontend.filters);
+                if bytes == 0 {
+                    continue;
+                }
+                let owner = owner_ident(&u.source);
+                let limit = self.shares.of(&owner);
+                let total = copied.entry(owner).or_insert(0);
+                *total = total.saturating_add(bytes);
+                if *total > limit {
+                    return Err((
+                        index,
+                        Problem::HeaderMatchCopyEditsLimit {
+                            hostname: p.hostname.clone(),
+                            route: clip(&describe_source(u), MESSAGE_PIECE).into_owned(),
+                            limit,
                         },
                     ));
                 }
@@ -5304,7 +5468,7 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
         folded,
         copies,
         reports,
-    } = arbitrate_frontends(frontends, &owner_claims);
+    } = arbitrate_frontends(frontends, &owner_claims, cfg.max_route_header_edit_bytes);
     // Indexed once: a skipped header match is reported per route rule, and
     // past the per-hostname cap one tenant can produce thousands of reports,
     // each of which a scan of every result would make cost the route count.

@@ -79,8 +79,8 @@ use sozu_gw_ir as ir;
 use super::{
     as_rule_filters, emit_frontends, fail_ref, header_matches, record_whole_drop,
     resolve_rule_backend, rule_backend_servable, shown_backend_ref, unknown_header_type,
-    BackendRefView, DroppedRule, HeaderMatchSpec, HeaderMatchType, ListenerInfo, MatchRefusal,
-    ParentOutcome, ParsedFilters, RouteKind, RouteMatch,
+    BackendRefView, DroppedRule, HeaderEditBudget, HeaderMatchSpec, HeaderMatchType, ListenerInfo,
+    MatchRefusal, ParentOutcome, ParsedFilters, RouteKind, RouteMatch,
 };
 use crate::{
     admit_path, FrontendSource, HeaderRegexes, HttpBackendProtocol, Index, Inputs, Problem,
@@ -305,6 +305,7 @@ pub(super) fn attach_rule(
     rule: &GrpcRouteRules,
     source: &FrontendSource,
     sozu_headers: &SozuRequestHeaders,
+    budget: &mut HeaderEditBudget,
     outcome: &mut ParentOutcome,
 ) {
     let typed_refs: Vec<&GrpcRouteRulesBackendRefs> = rule.backend_refs.iter().flatten().collect();
@@ -313,11 +314,21 @@ pub(super) fn attach_rule(
         parsed:
             ParsedFilters {
                 filters,
-                unprogrammable,
+                mut unprogrammable,
                 unknown_value,
             },
         extension_ref,
     } = parse_filters(rule, &typed_refs, &mut outcome.problems);
+    // Header edits past what the route's frontends may carry in total refuse
+    // the rule as an edit Sōzu cannot hold would ([`HeaderEditBudget`]). An
+    // `ExtensionRef` has its matches answered without any edit.
+    if !unprogrammable && !extension_ref {
+        let matches = rule.matches.as_ref().map_or(0, Vec::len);
+        if let Err(problem) = budget.charge(rule_index, matches, &filters, candidates) {
+            outcome.problems.push(problem);
+            unprogrammable = true;
+        }
+    }
     // A filter we cannot honour takes the whole rule out, as on an
     // HTTPRoute: serving the rule without it answers something nobody asked
     // for. The rule is listed as dropped (`PartiallyInvalid` while another

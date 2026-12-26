@@ -1596,7 +1596,8 @@ fn ir_to_requests_with_filters() {
                 key: "Server".into(),
                 value: None, // delete
             },
-        ],
+        ]
+        .into(),
         redirect: Some(ir::Redirect {
             scheme: Some(ir::Scheme::Https),
             status: ir::RedirectStatus::MovedPermanently,

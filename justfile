@@ -168,6 +168,15 @@ chart-lint:
     helm template {{HELM_RELEASE}} {{CHART}} | grep -A1 SOZU_GW_WATCH_TIMEOUT_SECS | grep -q '"60"'
     helm template {{HELM_RELEASE}} {{CHART}} --set controller.watchTimeoutSecs=0 | grep -A1 SOZU_GW_WATCH_TIMEOUT_SECS | grep -q '"0"'
     ! helm template {{HELM_RELEASE}} {{CHART}} --set controller.watchTimeoutSecs=null | grep -q SOZU_GW_WATCH_TIMEOUT_SECS
+    # The bound on a route's header edits: a plain integer whatever Helm read it
+    # as, 0 (no bound) passed through, an absent key left to the binary's
+    # default, and a value that is no byte count refused: "16Mi" would coerce
+    # to 0, which lifts the bound.
+    helm template {{HELM_RELEASE}} {{CHART}} | grep -A1 SOZU_GW_MAX_ROUTE_HEADER_EDIT_BYTES | grep -q '"16777216"'
+    helm template {{HELM_RELEASE}} {{CHART}} --set controller.maxRouteHeaderEditBytes=0 | grep -A1 SOZU_GW_MAX_ROUTE_HEADER_EDIT_BYTES | grep -q '"0"'
+    out="$(helm template {{HELM_RELEASE}} {{CHART}} --set controller.maxRouteHeaderEditBytes=null)" && ! printf '%s\n' "$out" | grep -q SOZU_GW_MAX_ROUTE_HEADER_EDIT_BYTES
+    helm template {{HELM_RELEASE}} {{CHART}} --set controller.maxRouteHeaderEditBytes=16Mi 2>&1 | grep -q 'controller.maxRouteHeaderEditBytes must be a whole number of bytes'
+    helm template {{HELM_RELEASE}} {{CHART}} --set controller.maxRouteHeaderEditBytes=-1 2>&1 | grep -q 'controller.maxRouteHeaderEditBytes must be a whole number of bytes'
     # Health checks are off unless asked for, and the whole block is always
     # rendered from the chart's defaults — also when it is absent, as
     # --reuse-values from a release predating it replays values. A value the

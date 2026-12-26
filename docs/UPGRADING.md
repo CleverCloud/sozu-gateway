@@ -4,6 +4,69 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## The header edits of one route are bounded
+
+A rule of an HTTPRoute or GRPCRoute becomes one Sōzu frontend per match,
+hostname and listener, and Sōzu's main process and each of its workers keep
+the rule's header edits on every one. Nothing bounded the product: an object of
+a few hundred kilobytes, valid to the CRD, could take gigabytes of memory in
+every gateway Pod. One route may now put at most **16 MiB** of header edits
+(`RequestHeaderModifier` and `ResponseHeaderModifier`, on the rule or on its
+only `backendRef`) on its frontends in all. Each edit counts its name, its
+value and 64 bytes, a `set` being two edits, a deletion and an append.
+
+- **The rule that would exceed the budget is dropped**, whole, as for a filter
+  Sōzu cannot honour: a `HeaderEditBudgetExceeded` Warning Event with the
+  figures, `PartiallyInvalid: True` / `UnsupportedValue` while another rule is
+  served, `Accepted: False` / `UnsupportedValue` when none is
+  ([dropped rules](#a-route-with-dropped-rules-stays-accepted-partiallyinvalid)).
+  Its requests go to whatever else matches them. Rules are weighed in order, so
+  a later one that still fits is served. A rule whose backend cannot be served
+  (a missing Service, a weighted split) is weighed too, so that a Service
+  appearing never changes which rule is refused.
+- **A header match can be skipped for the same reason**
+  (`HeaderMatchCopyEditsLimit`, a Warning Event on its route). The controller
+  copies the more specific routes of a hostname above a header match, filters
+  included; the copies of one route may carry as much as the budget again,
+  split evenly between the hostnames and listeners it has edits on.
+- **No ordinary route is expected to meet it**: the default leaves 8 kB of
+  edits on each of the 2048 frontends (128 matches on 16 hostnames) a route can
+  have on one listener. This lists the routes past an eighth of it on one
+  listener, with the bytes they are charged there; multiply by the listeners
+  each attaches to:
+
+  ```sh
+  kubectl get httproutes,grpcroutes -A -o json | jq -r '
+    def size: utf8bytelength;
+    def edits: [(.set[]? | ((.name | size) + 64) * 2 + (.value | size)),
+      (.add[]? | (.name | size) + 64 + (.value | size)),
+      (.remove[]? | size + 64)] | add // 0;
+    def count: length | if . == 0 then 1 else . end;
+    .items[]
+    | ([.spec.hostnames[]?] | count) as $hosts
+    | (([.spec.rules[]?
+        | ([.matches[]?] | count) as $matches
+        | [(.filters[]?,
+            ([.backendRefs[]?] | select(length == 1) | .[0].filters[]?))
+            | (.requestHeaderModifier, .responseHeaderModifier)
+            | select(. != null) | edits]
+        | (add // 0) * $matches] | add // 0) * $hosts) as $charged
+    | select($charged > 2097152)
+    | "\(.kind) \(.metadata.namespace)/\(.metadata.name) \($charged)"'
+  ```
+
+To change the bound, set the chart value `controller.maxRouteHeaderEditBytes`
+(`--max-route-header-edit-bytes`, `SOZU_GW_MAX_ROUTE_HEADER_EDIT_BYTES`), a
+plain number of bytes; `0` removes it. Measured on Sōzu 2.3.7 with two workers,
+a route using all of the default takes about 160 MB over the Pod. The bound is
+per route: it does not replace sizing `resources` for the routes you admit.
+
+An upgrade with `--reuse-values` gets the default from the controller. The IR
+and the shadow format are unchanged, and a downgraded controller programs the
+dropped rules again.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The
