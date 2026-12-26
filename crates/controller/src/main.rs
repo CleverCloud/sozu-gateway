@@ -47,6 +47,7 @@ use sozu_gw_gateway_api::{
 use sozu_gw_translator as tr;
 
 mod changes;
+mod class_finalizer;
 mod events;
 mod health;
 mod metrics;
@@ -169,7 +170,8 @@ struct Args {
         default_value = "/run/sozu/shadow.json"
     )]
     shadow_file: String,
-    /// Write Gateway API status (GatewayClass/Gateway/HTTPRoute conditions).
+    /// Write Gateway API status (GatewayClass/Gateway/HTTPRoute conditions),
+    /// and the finalizer that keeps a GatewayClass while a Gateway names it.
     /// On by default — conditions are the API's UX — but can be disabled for
     /// least-privilege deployments without the `*/status` RBAC grants (Helm
     /// `rbac.allowGatewayStatusWrites=false`), where every write would 403.
@@ -1320,6 +1322,16 @@ async fn reconcile(
     // Skippable for least-privilege deployments running without the
     // gateways/status RBAC grants, where every write would 403.
     if args.gateway_status_writes {
+        // Not status, but the other write a GatewayClass takes, granted by the
+        // same chart switch.
+        class_finalizer::settle(
+            client,
+            &args.controller_name,
+            &args.gateway_scope,
+            &stores.gateway_classes,
+            &stores.gateways,
+        )
+        .await;
         let route_updates = status::route_updates(
             &out.routes,
             &inputs,

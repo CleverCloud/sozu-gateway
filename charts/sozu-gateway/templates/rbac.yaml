@@ -80,6 +80,12 @@ rules:
       - listenersets/status
       - backendtlspolicies/status
     verbs: ["update", "patch"]
+  # The finalizer that keeps a GatewayClass while a Gateway names it lives in
+  # its metadata, which the status subresource does not cover. The names of
+  # the classes are not known here, so the grant covers every GatewayClass.
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["gatewayclasses"]
+    verbs: ["patch"]
 {{- end }}
   # Problem reporting as Events on the owning Ingress/Gateway/route
   # (kubectl describe). patch updates the series count of a repeated event.

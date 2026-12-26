@@ -179,6 +179,13 @@ rbac:
   # also tells the controller to skip the writes (they are best-effort either
   # way).
   #
+  # It also grants `patch` on gatewayclasses, for the finalizer the controller
+  # keeps on its GatewayClass while a Gateway names it: a class deleted by
+  # mistake then waits for its Gateways instead of taking them down with it.
+  # Off, nothing protects the class. Turning it off, or uninstalling, leaves a
+  # finalizer already there in place: see "A GatewayClass in use waits for its
+  # Gateways" in docs/UPGRADING.md.
+  #
   # With it on, each Gateway's status.addresses carries this release's Service
   # address (what external-dns's gateway sources and the conformance suite
   # read): a LoadBalancer's ingress IPs or hostnames, a ClusterIP's cluster IPs,
