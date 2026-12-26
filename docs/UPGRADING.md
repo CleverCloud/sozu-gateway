@@ -4,6 +4,29 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## Provisioned Gateways are programmed during an apiserver outage
+
+This concerns only the instances created by
+[`gatewayProvisioning`](#automatic-gateway-instances). Each one asks the
+apiserver whether its Gateway is still its own before programming Sōzu, and a
+request that failed used to fail the whole pass: a Sōzu that restarted during
+an apiserver outage answered `404` behind a NotReady Pod until the apiserver
+returned. Now only an answer that the Gateway is gone, replaced or being
+deleted stops the pass. Without an answer within three seconds the instance
+programs Sōzu from its caches, as the default instance does, and postpones its
+status writes. Nothing has to be changed, but two things may be noticed:
+
+- **`sozu_gw_controller_reconcile_failures_total` no longer rises on these
+  instances for an unreachable apiserver**, and their Pods can turn ready. An
+  alert that relied on either to notice an apiserver outage has to watch the
+  apiserver itself; the instance's log says `status writes deferred`.
+- **Status waits for an apiserver that answers within three seconds.** One that
+  works but is always slower leaves the status and the Warning Events of these
+  Gateways and their routes unwritten, where up to 30 seconds were allowed.
+  Routing is not affected.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The
@@ -2629,7 +2652,8 @@ only its static listeners does not keep taking traffic it would answer 404/503. 
 tick (`--sozu-probe-secs` / `controller.sozuProbeSecs`, default 2 s, `0` disables) runs the
 generation check on a timer so an idle cluster notices a restart in ~2 s rather than at the next
 resync; it does one `Status` round-trip and reconciles only when it finds a change —
-or when a previous reconcile failed and its work is still pending: a transient
+or when a previous reconcile failed, or postponed its status writes, and that
+work is still pending: a transient
 socket error during an apply is then retried on the next tick that reaches Sōzu,
 rather than waiting for an unrelated Kubernetes event (which, with the resync
 disabled, might never come).
@@ -2692,6 +2716,16 @@ and checks infrastructure drift every `controller.resyncSecs` (60 by default;
 0 disables periodic checks). Failed operations retry after five seconds. It
 checks current API identity before updating or removing resources and refuses
 to adopt a foreign object with a colliding name.
+
+An instance also asks the apiserver whether its Gateway is still the one it was
+created for, before programming Sōzu and before writing any status. It changes
+nothing once the apiserver, or its own cache, has said that the Gateway is gone,
+replaced or being deleted. When the apiserver gives no such answer within three
+seconds (unreachable, or answering with any other error), the instance programs
+Sōzu from its caches. Its status writes, and the Warning Events of that pass,
+wait until the apiserver confirms the Gateway: the pass is retried like a failed
+one, but counts as successful in `/metrics`.
+
 Gateway deletion or loss of class ownership removes that Gateway's generated
 resources. The Helm-managed template ConfigMap owns them within the release
 namespace, so uninstalling the release also triggers Kubernetes garbage
