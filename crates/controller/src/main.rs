@@ -310,6 +310,19 @@ struct Args {
         action = clap::ArgAction::Set
     )]
     sozu_h2c_prior_knowledge: bool,
+    /// The largest frame Sōzu's command channel carries, in bytes: its
+    /// `max_command_buffer_size`, which the chart renders from the same value.
+    /// A certificate whose request would not fit is refused on the object
+    /// asking for it, since sending it would keep every other change from
+    /// being applied. This only tells the controller what Sōzu is configured
+    /// with; it must equal the value in Sōzu's config. Less than 163840 is
+    /// refused at startup.
+    #[arg(
+        long,
+        env = "SOZU_GW_SOZU_MAX_COMMAND_BUFFER_SIZE",
+        default_value_t = sozu_gw_builder::DEFAULT_MAX_COMMAND_BUFFER_SIZE
+    )]
+    sozu_max_command_buffer_size: usize,
 }
 
 /// `--default-health-check`.
@@ -612,6 +625,25 @@ fn metrics_endpoint(args: &Args) -> Option<metrics::Endpoint> {
         addr,
         per_cluster: args.metrics_per_cluster,
     })
+}
+
+/// The smallest `--sozu-max-command-buffer-size` taken: the
+/// `command_buffer_size` of both shipped Sōzu configs, below which Sōzu does
+/// not load them. The largest leaf Sōzu accepts (64 KiB of DER) still fits,
+/// with its key.
+const MIN_SOZU_MAX_COMMAND_BUFFER_SIZE: usize = 163_840;
+
+/// Refuse at startup a command buffer size too small to be Sōzu's. Let
+/// through, a mistyped value would have every certificate, or most of them,
+/// refused as too large, and those Sōzu already holds removed.
+fn validate_max_command_buffer_size(bytes: usize) -> Result<()> {
+    anyhow::ensure!(
+        bytes >= MIN_SOZU_MAX_COMMAND_BUFFER_SIZE,
+        "--sozu-max-command-buffer-size {bytes} is below {MIN_SOZU_MAX_COMMAND_BUFFER_SIZE}: \
+         certificates would be refused as too large for Sōzu's command socket; set it, in \
+         bytes, to the max_command_buffer_size of Sōzu's config"
+    );
+    Ok(())
 }
 
 /// Refuse a `--watch-timeout-secs` kube-rs would refuse on every watch start,
@@ -1164,6 +1196,7 @@ async fn reconcile(
         health_check: health_check_default(args),
         sozu_request_headers: sozu_request_headers(args),
         h2c_prior_knowledge: args.sozu_h2c_prior_knowledge,
+        max_command_buffer_size: args.sozu_max_command_buffer_size,
     };
     let policy_status_ready = policy_status_ready(&stores.config_maps);
     // The stores hand out `Arc`s to the cached objects; the builder borrows
@@ -1386,6 +1419,7 @@ async fn main() -> Result<()> {
     args.gateway_scope.validate().map_err(anyhow::Error::msg)?;
     validate_watch_timeout(args.watch_timeout_secs)?;
     validate_health_check_default(&health_check_default(&args))?;
+    validate_max_command_buffer_size(args.sozu_max_command_buffer_size)?;
     info!(?args, "starting sozu gateway controller");
 
     // The exposure table decides both what a Gateway listener may declare and
@@ -2199,6 +2233,69 @@ mod tests {
             arg.get_env(),
             Some(std::ffi::OsStr::new("SOZU_GW_SOZU_H2C_PRIOR_KNOWLEDGE"))
         );
+    }
+
+    /// The certificate bound follows Sōzu's channel: the value both shipped
+    /// configs give it unless told, under the variable the chart renders.
+    #[test]
+    fn the_command_buffer_size_defaults_to_the_shipped_sozu_config() {
+        use clap::CommandFactory;
+
+        let config = include_str!("../../../deploy/sozu/config.toml");
+        let shipped: usize = config
+            .lines()
+            .find_map(|l| l.strip_prefix("max_command_buffer_size = "))
+            .expect("deploy/sozu/config.toml sets max_command_buffer_size")
+            .replace('_', "")
+            .parse()
+            .unwrap();
+        assert_eq!(
+            Args::try_parse_from(["controller"])
+                .unwrap()
+                .sozu_max_command_buffer_size,
+            shipped
+        );
+        assert_eq!(
+            Args::try_parse_from(["controller", "--sozu-max-command-buffer-size", "2000000"])
+                .unwrap()
+                .sozu_max_command_buffer_size,
+            2_000_000
+        );
+        let command = Args::command();
+        let arg = command
+            .get_arguments()
+            .find(|a| a.get_id() == "sozu_max_command_buffer_size")
+            .expect("the sozu_max_command_buffer_size argument exists");
+        assert_eq!(
+            arg.get_env(),
+            Some(std::ffi::OsStr::new("SOZU_GW_SOZU_MAX_COMMAND_BUFFER_SIZE"))
+        );
+    }
+
+    #[test]
+    fn a_command_buffer_size_too_small_for_certificates_is_refused_at_startup() {
+        for ok in [
+            MIN_SOZU_MAX_COMMAND_BUFFER_SIZE,
+            sozu_gw_builder::DEFAULT_MAX_COMMAND_BUFFER_SIZE,
+            2_000_000,
+        ] {
+            assert!(
+                validate_max_command_buffer_size(ok).is_ok(),
+                "{ok} must be accepted"
+            );
+        }
+        // Nothing at all, a size typed in kilobytes, the room kept free under
+        // the limit, and one byte short.
+        for refused in [0, 1638, 4096, MIN_SOZU_MAX_COMMAND_BUFFER_SIZE - 1] {
+            let err = validate_max_command_buffer_size(refused)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(&format!("--sozu-max-command-buffer-size {refused} "))
+                    && err.contains("163840"),
+                "{refused} must be refused naming the flag and the floor, got: {err}"
+            );
+        }
     }
 
     /// What `main` starts the metrics server with, from parsed flags: the

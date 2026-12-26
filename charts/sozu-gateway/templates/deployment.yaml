@@ -165,6 +165,11 @@ spec:
             - name: SOZU_GW_SOZU_H2C_PRIOR_KNOWLEDGE
               value: "true"
             {{- end }}
+            # The largest request Sōzu's command socket carries
+            # (max_command_buffer_size in the config above): the controller
+            # refuses a certificate whose request would not fit.
+            - name: SOZU_GW_SOZU_MAX_COMMAND_BUFFER_SIZE
+              value: {{ include "sozu-gateway.maxCommandBufferSize" . | quote }}
             - name: SOZU_GW_DEBOUNCE_MS
               value: {{ .Values.controller.debounceMs | quote }}
             - name: SOZU_GW_RESYNC_SECS
