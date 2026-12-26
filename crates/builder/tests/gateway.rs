@@ -192,6 +192,19 @@ fn missing_listener_certificate_preserves_gateway_acceptance() {
     assert!(!listener.programmed);
     assert!(!listener.resolved_refs);
     assert_eq!(listener.resolved_refs_reason, "InvalidCertificateRef");
+    // Only `kubernetes.io/tls` Secrets are watched: one of another type looks
+    // missing here while its owner sees it in the cluster.
+    assert_eq!(
+        gateway
+            .problems
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        [
+            "TLS Secret \"app-tls\" not found among Secrets of type kubernetes.io/tls \
+             (a Secret of another type is not read)"
+        ]
+    );
 }
 
 #[test]

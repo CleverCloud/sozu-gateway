@@ -254,6 +254,13 @@ fn missing_secret_reports_problem_and_skips_tls() {
             secret: "app-tls".to_string()
         }]
     );
+    // Only `kubernetes.io/tls` Secrets are watched: one of another type looks
+    // missing here while its owner sees it in the cluster.
+    assert_eq!(
+        out.results[0].problems[0].to_string(),
+        "TLS Secret \"app-tls\" not found among Secrets of type kubernetes.io/tls \
+         (a Secret of another type is not read)"
+    );
 }
 
 #[test]
