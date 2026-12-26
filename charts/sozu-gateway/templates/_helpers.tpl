@@ -577,6 +577,54 @@ binary's default applies. `hasKey` on nil is a template error, hence the
 {{- if and (hasKey $controller "watchTimeoutSecs") (not (kindIs "invalid" $controller.watchTimeoutSecs)) -}}true{{- else -}}false{{- end -}}
 {{- end -}}
 
+{{/*
+The bounds on compiled regexes the chart exposes under `controller`, and the
+controller variable each one is rendered into.
+*/}}
+{{- define "sozu-gateway.regexBoundKeys" -}}
+{{- toJson (dict
+  "maxRegexKiB" "SOZU_GW_MAX_REGEX_KIB"
+  "namespaceRegexBudgetKiB" "SOZU_GW_NAMESPACE_REGEX_BUDGET_KIB") -}}
+{{- end -}}
+
+{{/*
+Those bounds as the controller's environment, rendered on presence like
+`watchTimeoutSecs`: an explicit `0` (no bound) reaches the container, and an
+absent key (an old values file replayed by `--reuse-values`) leaves the
+binary's default, which is on. `int64` because a values-file number is a float,
+which a large one would otherwise print as `1.048576e+06`.
+*/}}
+{{- define "sozu-gateway.regexBoundsEnv" -}}
+{{- $controller := .Values.controller | default dict -}}
+{{- $env := list -}}
+{{- range $key, $name := fromJson (include "sozu-gateway.regexBoundKeys" .) -}}
+{{- $value := get $controller $key -}}
+{{- if and (hasKey $controller $key) (not (kindIs "invalid" $value)) -}}
+{{- $env = append $env (dict "name" $name "value" (toString (int64 $value))) -}}
+{{- end -}}
+{{- end -}}
+{{- if $env -}}{{- toYaml $env -}}{{- end -}}
+{{- end -}}
+
+{{/*
+Reject, while rendering, a regex bound the controller could not parse, or that
+`int64` would turn into `0` — no bound — without a word ("512Ki").
+*/}}
+{{- define "sozu-gateway.validateRegexBounds" -}}
+{{- $controller := .Values.controller | default dict -}}
+{{- range $key, $name := fromJson (include "sozu-gateway.regexBoundKeys" .) -}}
+  {{- $value := get $controller $key -}}
+  {{- if and (hasKey $controller $key) (not (kindIs "invalid" $value)) -}}
+    {{- if not (or (kindIs "int" $value) (kindIs "int64" $value) (kindIs "float64" $value)) -}}
+      {{- fail (printf "controller.%s must be a whole number of KiB, got %v (%s)" $key $value (kindOf $value)) -}}
+    {{- end -}}
+    {{- if or (ne (float64 $value) (float64 (int64 $value))) (lt (int64 $value) 0) (gt (int64 $value) 4294967295) -}}
+      {{- fail (printf "controller.%s must be a whole number of KiB from 0 (no bound) to 4294967295, got %v" $key $value) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{/* Automatic provisioning is opt-in so an upgrade does not move existing
      Gateway addresses. Old unreleased static entries must not disappear silently. */}}
 {{- define "sozu-gateway.gatewayProvisioningEnabled" -}}

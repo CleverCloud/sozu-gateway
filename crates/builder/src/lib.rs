@@ -26,6 +26,7 @@ use sozu_gw_ir as ir;
 mod backend_tls;
 mod gateway;
 mod listenerset;
+mod regexes;
 mod selector;
 pub use backend_tls::{
     policy_names_config_map, BackendTlsPolicyResult, PolicyAncestorResult, CA_CERTIFICATE_KEY,
@@ -36,6 +37,7 @@ pub use gateway::{
     RouteKind, RouteParentResult, RouteResult,
 };
 pub use listenerset::{build_listener_sets, ListenerSetRefusal, ListenerSetResult};
+pub use regexes::{RegexCache, DEFAULT_MAX_REGEX_SIZE, DEFAULT_NAMESPACE_REGEX_BUDGET};
 
 const SERVICE_NAME_LABEL: &str = "kubernetes.io/service-name";
 const LEGACY_CLASS_ANNOTATION: &str = "kubernetes.io/ingress.class";
@@ -143,6 +145,20 @@ pub struct BuildConfig {
     /// command socket. A gRPC client without TLS speaks nothing else, so an
     /// HTTP listener admits GRPCRoutes only when it is on.
     pub h2c_prior_knowledge: bool,
+    /// The most one regex of the route table may take, in bytes of the
+    /// `regex` crate's accounting (`RegexBuilder::size_limit`), compiled
+    /// anchored as Sōzu holds it: an Ingress or HTTPRoute path, a GRPCRoute
+    /// method match, a `RegularExpression` header value. One over it is
+    /// refused ([`Problem::RegexTooLarge`]). 0 leaves only Sōzu's own limit,
+    /// 10 MiB.
+    pub max_regex_size: usize,
+    /// The most the regexes of one namespace's Ingresses and routes may take
+    /// together, in the same unit, a copy per frontend as each Sōzu worker
+    /// holds them. The matches past it are left out, newest object first
+    /// ([`Problem::RegexBudgetExceeded`]), then the header matches whose
+    /// copies do not fit ([`Problem::HeaderMatchCopiesOverBudget`]). 0 is no
+    /// bound.
+    pub namespace_regex_budget: usize,
 }
 
 /// The controller-wide health-check default: the `--default-health-check` and
@@ -381,6 +397,8 @@ impl Default for BuildConfig {
             sozu_request_headers: SozuRequestHeaders::default(),
             // Off, as the chart's `sozu.h2cPriorKnowledge` defaults.
             h2c_prior_knowledge: false,
+            max_regex_size: DEFAULT_MAX_REGEX_SIZE,
+            namespace_regex_budget: DEFAULT_NAMESPACE_REGEX_BUDGET,
         }
     }
 }
@@ -577,6 +595,40 @@ pub enum Problem {
     InvalidPathRegex {
         path: String,
         reason: String,
+    },
+    /// A regex Sōzu would compile, but to more than the `limit` bytes this
+    /// gateway allows one ([`BuildConfig::max_regex_size`]): `what` is the
+    /// path, header match or gRPC method match it is. Each Sōzu worker keeps
+    /// a compiled copy per frontend, and Sōzu's own limit lets one take
+    /// 10 MiB. Skipped as a regex Sōzu refuses is
+    /// ([`Problem::InvalidPathRegex`]).
+    RegexTooLarge {
+        what: String,
+        limit: usize,
+    },
+    /// The regexes of `namespace` already take what is left of the `budget`
+    /// bytes one namespace may hold
+    /// ([`BuildConfig::namespace_regex_budget`]) without the match `what`,
+    /// charged oldest object first (`regexes::settle_budget`). The match is
+    /// skipped on every hostname and listener, the rest of the object still
+    /// programs; on a route it is a dropped match ([`DroppedRule`]).
+    RegexBudgetExceeded {
+        what: String,
+        namespace: String,
+        budget: usize,
+    },
+    /// Keeping Gateway API precedence for `header_match`, a header match of
+    /// this route on `hostname`, may take copies of the plain routes there
+    /// that outrank it (see `lift_header_matches`), each holding its header
+    /// values again, and `namespace` has no room left for them in the `budget`
+    /// of [`Problem::RegexBudgetExceeded`], under whose reason it is reported.
+    /// The header match pays for them, never the plain routes, which may be
+    /// another namespace's. It is skipped on that hostname.
+    HeaderMatchCopiesOverBudget {
+        hostname: String,
+        header_match: String,
+        namespace: String,
+        budget: usize,
     },
     /// A hostname Sōzu's router cannot parse. Kubernetes validates hostnames
     /// against the RFC 1123 label grammar only, so an A-label that fails IDNA
@@ -883,7 +935,9 @@ pub enum Problem {
     /// invalid backend or an unresolved filter. So nothing of the route is
     /// programmed on that parent, every rule of it listed as dropped
     /// (`Accepted: False`, `UnsupportedValue`), and it holds no hostname
-    /// there.
+    /// there — but for a match past its namespace's regex budget, settled
+    /// once every route is attached: the hostnames stay held, as a
+    /// `RouteCollision` loser's do.
     UnavailableMatchRefused {
         cause: &'static str,
         /// The match and why it cannot be programmed.
@@ -1087,6 +1141,10 @@ impl Problem {
             Problem::HealthCheckNotApplied { .. } => "HealthCheckNotApplied",
             Problem::RouteCollision { .. } => "RouteCollision",
             Problem::InvalidPathRegex { .. } => "InvalidPathRegex",
+            Problem::RegexTooLarge { .. } => "RegexTooLarge",
+            Problem::RegexBudgetExceeded { .. } | Problem::HeaderMatchCopiesOverBudget { .. } => {
+                "RegexBudgetExceeded"
+            }
             Problem::InvalidHostname { .. } => "InvalidHostname",
             Problem::HostnameWithoutCertificate { .. } => "HostnameWithoutCertificate",
             Problem::UnsupportedTlsMode { .. } => "UnsupportedTlsMode",
@@ -1423,6 +1481,42 @@ impl std::fmt::Display for Unbounded<'_> {
                 f,
                 "path {path:?} is not a regular expression Sōzu can compile ({reason}); no \
                  route was programmed for it"
+            ),
+            Problem::RegexTooLarge { what, limit } => write!(
+                f,
+                "{what} compiles to a regular expression larger than the {} KiB this gateway \
+                 allows (its --max-regex-kib setting); no route was programmed for it. A counted \
+                 repetition of \\w or another Unicode class is the usual cause: an ASCII class \
+                 such as [0-9A-Za-z_] takes far less",
+                limit / 1024
+            ),
+            Problem::RegexBudgetExceeded {
+                what,
+                namespace,
+                budget,
+            } => write!(
+                f,
+                "{what} does not fit in the {} KiB of compiled regular expressions this gateway \
+                 allows namespace {namespace} (its --namespace-regex-budget-kib setting); no \
+                 route was programmed for it. The paths and header matches of the namespace's \
+                 Ingresses and routes count once per hostname and listener, the oldest object's \
+                 first",
+                budget / 1024
+            ),
+            Problem::HeaderMatchCopiesOverBudget {
+                hostname,
+                header_match,
+                namespace,
+                budget,
+            } => write!(
+                f,
+                "header match {} is skipped on {}: ranking the plain routes there above it takes a \
+                 copy of each with its header values, which do not fit in the {} KiB of compiled \
+                 regular expressions this gateway allows namespace {namespace} (its \
+                 --namespace-regex-budget-kib setting)",
+                clip(header_match, MESSAGE_PIECE),
+                clip(hostname, MESSAGE_PIECE),
+                budget / 1024
             ),
             Problem::InvalidHostname {
                 hostname,
@@ -1971,13 +2065,18 @@ pub fn is_ours(ingress: &Ingress, cfg: &BuildConfig) -> bool {
 }
 
 /// Map a Kubernetes `pathType` + `path` to an IR path match. `Err` is a regex
-/// path Sōzu would refuse; the caller skips that path.
-fn path_match(path_type: &str, path: Option<&str>) -> Result<ir::PathMatch, Problem> {
+/// path Sōzu would refuse, or one over the size bound; the caller skips that
+/// path.
+fn path_match(
+    path_type: &str,
+    path: Option<&str>,
+    regexes: &mut RegexCache,
+) -> Result<ir::PathMatch, Problem> {
     let value = match path {
         Some(p) if !p.is_empty() => p.to_string(),
         _ => "/".to_string(),
     };
-    admit_path(match path_type {
+    let path = match path_type {
         "Exact" => ir::PathMatch::Exact(value),
         "ImplementationSpecific" => ir::PathMatch::Regex(value),
         // "Prefix" and anything unknown default to Prefix — element-boundary
@@ -1989,7 +2088,8 @@ fn path_match(path_type: &str, path: Option<&str>) -> Result<ir::PathMatch, Prob
         // is what route-collision detection compares, and two Ingresses spelling
         // one path differently are a collision to report, not two routes.
         _ => ir::PathMatch::Prefix(canonical_prefix(&value)),
-    })
+    };
+    admit_path(path, regexes)
 }
 
 /// Whether a frontend on `path` is [`path_only`](ir::Frontend::path_only):
@@ -2051,17 +2151,31 @@ pub(crate) fn path_only(path: &ir::PathMatch, gateway_regex: bool) -> bool {
 /// same message (measured on 2.3.6,
 /// `docs/probes/regex-path_sozu-2.3.6_2026-11-23.txt`), so the pattern alone
 /// decides, whichever kind the frontend sends it as.
-pub(crate) fn admit_path(path: ir::PathMatch) -> Result<ir::PathMatch, Problem> {
+///
+/// A rule Sōzu would load is still refused over the gateway's own bound on
+/// one regex ([`BuildConfig::max_regex_size`]). What compiling told is kept in
+/// `regexes`, so each pattern is checked once, not once per reference and
+/// build.
+pub(crate) fn admit_path(
+    path: ir::PathMatch,
+    regexes: &mut RegexCache,
+) -> Result<ir::PathMatch, Problem> {
     let pattern = match path.sozu_rule() {
         // The root `/` is a plain prefix rule: nothing to compile.
         ir::SozuPathRule::Prefix(_) => return Ok(path),
         ir::SozuPathRule::Regex(pattern) | ir::SozuPathRule::RegexPath(pattern) => pattern,
     };
-    match sozu_regex_refusal(&pattern) {
-        None => Ok(path),
-        Some(reason) => Err(Problem::InvalidPathRegex {
+    if let Some(reason) = regexes.sozu_refusal(&pattern) {
+        return Err(Problem::InvalidPathRegex {
             path: display_path(path_value(&path)),
             reason,
+        });
+    }
+    match regexes.too_large(&pattern) {
+        None => Ok(path),
+        Some(limit) => Err(Problem::RegexTooLarge {
+            what: format!("path {:?}", display_path(path_value(&path))),
+            limit,
         }),
     }
 }
@@ -2076,7 +2190,8 @@ pub(crate) fn admit_path(path: ir::PathMatch) -> Result<ir::PathMatch, Problem> 
 /// levels (a group and a concatenation) push a pattern nested 248 or 249 deep
 /// past the parser's limit of 250, and the size limit trips a few bytes
 /// earlier. Same calls, same `regex` version (pinned, see
-/// `tests/sozu_lock_pins.rs`).
+/// `tests/sozu_lock_pins.rs`). Asked through [`RegexCache::sozu_refusal`],
+/// which remembers the answer.
 pub(crate) fn sozu_regex_refusal(pattern: &str) -> Option<String> {
     let anchored = format!("\\A(?:{pattern})\\z");
     match regex::bytes::Regex::new(pattern).and_then(|_| regex::bytes::Regex::new(&anchored)) {
@@ -3067,6 +3182,16 @@ pub(crate) struct SourcedFrontend {
     /// [`Problem::AnsweredUnavailable`] its parent reports; `None` for a
     /// frontend to a backend, and for every other kind.
     pub(crate) unavailable: Option<&'static str>,
+    /// Which match of its object it was emitted for.
+    pub(crate) origin: MatchIndex,
+}
+
+/// The place of a match in its object: rule and path of an Ingress, rule and
+/// match of a route (0 for a rule without `matches`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct MatchIndex {
+    pub(crate) rule: usize,
+    pub(crate) matched: usize,
 }
 
 /// The route identity Sōzu keys on — the exact string its frontend map uses
@@ -3201,6 +3326,17 @@ fn claim_for(ident: &OwnerIdent, claims: &BTreeMap<OwnerIdent, OwnerClaim>) -> O
         .unwrap_or_else(|| (true, None, format!("{}/{}", ident.1, ident.2)))
 }
 
+/// The indexes of `frontends` by their owner's claim, then in emission order,
+/// so that an object's own frontends keep their rule order.
+fn owner_claim_order(
+    frontends: &[SourcedFrontend],
+    claims: &BTreeMap<OwnerIdent, OwnerClaim>,
+) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..frontends.len()).collect();
+    order.sort_by_cached_key(|&index| claim_of(&frontends[index].source, claims));
+    order
+}
+
 /// Keep exactly one frontend per Sōzu route key and report the losers.
 ///
 /// The winner is the **oldest claimant** of the contested key (`creationTimestamp`,
@@ -3256,6 +3392,7 @@ fn resolve_frontend_collisions(
                 source: sf.source.clone(),
                 grpc: sf.grpc.clone(),
                 unavailable: sf.unavailable,
+                origin: sf.origin,
             });
         }
     }
@@ -3391,9 +3528,10 @@ fn route_parent<'a>(
 fn arbitrate_frontends(
     frontends: Vec<SourcedFrontend>,
     claims: &BTreeMap<OwnerIdent, OwnerClaim>,
+    regexes: &mut RegexCache,
 ) -> Arbitrated {
     if !frontends.iter().any(|sf| answers_unavailable(&sf.frontend)) {
-        return arbitration_round(frontends, claims).settled(BTreeMap::new());
+        return arbitration_round(frontends, claims, regexes).settled(BTreeMap::new());
     }
     let mut refused: BTreeMap<Group, BTreeMap<FrontendSource, Problem>> = BTreeMap::new();
     let is_refused = |refused: &BTreeMap<Group, BTreeMap<FrontendSource, Problem>>,
@@ -3411,7 +3549,7 @@ fn arbitrate_frontends(
             .filter(|sf| !is_refused(&refused, sf))
             .cloned()
             .collect();
-        let mut outcome = arbitration_round(input, claims);
+        let mut outcome = arbitration_round(input, claims, regexes);
         let unavailable = std::mem::take(&mut outcome.unavailable);
         if unavailable.is_empty() {
             return outcome.settled(refused);
@@ -3472,10 +3610,11 @@ struct ArbitrationRound {
 fn arbitration_round(
     frontends: Vec<SourcedFrontend>,
     claims: &BTreeMap<OwnerIdent, OwnerClaim>,
+    regexes: &mut RegexCache,
 ) -> ArbitrationRound {
     let (kept, folded, collisions) = resolve_frontend_collisions(frontends, claims);
-    let (kept, order_skipped) = gateway::grpc::settle_plain_order(kept);
-    let (kept, copies, lift_skipped) = lift_header_matches(kept);
+    let (kept, order_skipped) = gateway::grpc::settle_plain_order(kept, regexes);
+    let (kept, copies, lift_skipped) = lift_header_matches(kept, regexes);
     // An identical match from another source was folded into the one skipped
     // (see `resolve_frontend_collisions`): the skip is theirs too.
     let mut folded_by_key: BTreeMap<RouteKey, Vec<&FrontendSource>> = BTreeMap::new();
@@ -3855,6 +3994,7 @@ pub const MAX_HEADER_MATCHES_PER_HOSTNAME: usize = 64;
 /// them, then the header matches it skipped, with why.
 fn lift_header_matches(
     frontends: Vec<SourcedFrontend>,
+    regexes: &mut RegexCache,
 ) -> (
     Vec<SourcedFrontend>,
     Vec<ir::Frontend>,
@@ -3867,11 +4007,10 @@ fn lift_header_matches(
             .or_default()
             .push(index);
     }
-    let mut regexes = HeaderRegexes::default();
     let mut skips: Vec<Skip> = Vec::new();
     let mut copies: Vec<Brought> = Vec::new();
     for members in groups.values() {
-        let (lifted, skipped) = plan_group(&frontends, members, &mut regexes);
+        let (lifted, skipped) = plan_group(&frontends, members, regexes);
         copies.extend(lifted);
         skips.extend(skipped);
     }
@@ -3918,7 +4057,7 @@ type Skip = (usize, Problem);
 fn plan_group(
     frontends: &[SourcedFrontend],
     members: &[usize],
-    regexes: &mut HeaderRegexes,
+    regexes: &mut RegexCache,
 ) -> (Vec<Brought>, Vec<Skip>) {
     let mut skips = Vec::new();
     let mut originals = Vec::new();
@@ -4133,7 +4272,7 @@ impl<'a> GroupPlan<'a> {
     fn round(
         &mut self,
         skipped: &BTreeSet<usize>,
-        regexes: &mut HeaderRegexes,
+        regexes: &mut RegexCache,
     ) -> Result<Vec<Brought>, Skip> {
         let frontends = self.frontends;
         // The copy keys added so far, and each header match's copies by slot.
@@ -4306,7 +4445,7 @@ impl Admission {
         &mut self,
         frontends: &[SourcedFrontend],
         tier: &[Predicated],
-        regexes: &mut HeaderRegexes,
+        regexes: &mut RegexCache,
     ) -> Option<(usize, usize, &'static str)> {
         self.round += 1;
         let round = self.round;
@@ -4362,7 +4501,7 @@ impl Admission {
 fn scan_unsettled(
     frontends: &[SourcedFrontend],
     tier: &[Predicated],
-    regexes: &mut HeaderRegexes,
+    regexes: &mut RegexCache,
 ) -> Option<(usize, usize, &'static str)> {
     let mut found: Option<(PrecedenceKey, usize, usize, &'static str)> = None;
     for high in 0..tier.len() {
@@ -4387,7 +4526,7 @@ fn conflict(
     frontends: &[SourcedFrontend],
     high: &Predicated,
     low: &Predicated,
-    regexes: &mut HeaderRegexes,
+    regexes: &mut RegexCache,
 ) -> Option<&'static str> {
     if high.rule.cluster_id == low.rule.cluster_id && high.rule.filters == low.rule.filters {
         return None;
@@ -4533,7 +4672,7 @@ fn paths_meet(a: &ir::PathMatch, b: &ir::PathMatch) -> bool {
 /// Whether one request can match both frontends of one [`Group`]: their
 /// paths, their methods and their header matches. Conservative: `true`
 /// wherever this cannot rule it out.
-fn can_meet(a: &ir::Frontend, b: &ir::Frontend, regexes: &mut HeaderRegexes) -> bool {
+fn can_meet(a: &ir::Frontend, b: &ir::Frontend, regexes: &mut RegexCache) -> bool {
     methods_meet(a, b)
         && paths_meet(&a.path, &b.path)
         && a.header_matches.iter().all(|x| {
@@ -4549,27 +4688,6 @@ fn can_meet(a: &ir::Frontend, b: &ir::Frontend, regexes: &mut HeaderRegexes) -> 
                     (ir::HeaderMatchKind::Regex(_), ir::HeaderMatchKind::Regex(_)) => true,
                 })
         })
-}
-
-/// Header match regexes, compiled as Sōzu matches them (`\A(?:…)\z` over the
-/// value's bytes), once per pattern.
-#[derive(Default)]
-struct HeaderRegexes(BTreeMap<String, Option<regex::bytes::Regex>>);
-
-impl HeaderRegexes {
-    /// Whether a request value `value` meets regex `pattern`. `true` for a
-    /// pattern that does not compile (never admitted anyway): it cannot rule
-    /// a meeting out.
-    fn accepts(&mut self, pattern: &str, value: &str) -> bool {
-        if !self.0.contains_key(pattern) {
-            let regex = regex::bytes::Regex::new(&format!("\\A(?:{pattern})\\z")).ok();
-            self.0.insert(pattern.to_string(), regex);
-        }
-        self.0
-            .get(pattern)
-            .and_then(Option::as_ref)
-            .is_none_or(|regex| regex.is_match(value.as_bytes()))
-    }
 }
 
 /// How Sōzu 2.3.6 weighs one of the rules we emit when it selects among the
@@ -4970,6 +5088,77 @@ fn merge_certificates(certs: Vec<FingerprintedCert>) -> Vec<ir::Certificate> {
         .collect()
 }
 
+/// Report the matches [`regexes::settle_budget`] left out, as a regex Sōzu
+/// refuses is: a problem on the Ingress; on a route parent, a dropped match
+/// ([`DroppedRule`]) too, and `Accepted: False` / `UnsupportedValue` once it
+/// has no rule left. Every parent this takes `Accepted` from joins
+/// `withdrawn`.
+fn report_over_budget(
+    refusals: Vec<regexes::BudgetRefusal>,
+    inputs: &Inputs,
+    results: &mut [IngressResult],
+    ingress_at: &BTreeMap<(String, String), usize>,
+    routes: &mut [RouteResult],
+    route_at: &BTreeMap<(RouteKind, String, String), usize>,
+    withdrawn: &mut Vec<FrontendSource>,
+) {
+    if refusals.is_empty() {
+        return;
+    }
+    // An Ingress has no bound on its paths, so its reports are deduplicated
+    // here (one path under several hosts) rather than by a search of the ones
+    // it already has.
+    let mut told: BTreeSet<(usize, String)> = BTreeSet::new();
+    let mut by_parent: BTreeMap<FrontendSource, Vec<regexes::BudgetRefusal>> = BTreeMap::new();
+    for refusal in refusals {
+        match &refusal.source {
+            FrontendSource::Ingress { namespace, name } => {
+                let Some(&at) = ingress_at.get(&(namespace.clone(), name.clone())) else {
+                    continue;
+                };
+                if told.insert((at, refusal.problem.to_string())) {
+                    results[at].problems.push(refusal.problem);
+                }
+            }
+            FrontendSource::Route { .. } => by_parent
+                .entry(refusal.source.clone())
+                .or_default()
+                .push(refusal),
+        }
+    }
+    if by_parent.is_empty() {
+        return;
+    }
+    let refused: BTreeSet<OwnerIdent> = by_parent.keys().map(owner_ident).collect();
+    let rules = gateway::rules_of(inputs, |kind, namespace, name| {
+        refused.contains(&(route_owner(kind), namespace.to_string(), name.to_string()))
+    });
+    for (source, refusals) in by_parent {
+        let (
+            Some(parent),
+            FrontendSource::Route {
+                kind,
+                namespace,
+                name,
+                ..
+            },
+        ) = (route_parent(routes, route_at, &source), &source)
+        else {
+            continue;
+        };
+        let Some(rules) = rules.get(&(*kind, namespace.clone(), name.clone())) else {
+            continue;
+        };
+        gateway::drop_over_budget(parent, rules, refusals);
+        let wholly_dropped = parent.dropped_rules.iter().filter(|d| d.matches.is_none());
+        if parent.accepted && wholly_dropped.count() == rules.len() {
+            parent.accepted = false;
+            parent.accepted_reason = "UnsupportedValue";
+            withdrawn.push(source);
+        }
+    }
+}
+
 /// Whether `candidate`'s material should be served rather than `current`'s
 /// when both carry the same leaf: more chain links first, then the smallest
 /// chain, key and PEM, a total order independent of input order.
@@ -4985,8 +5174,18 @@ fn served_first(candidate: &ir::Certificate, current: &ir::Certificate) -> bool 
     rank(candidate) < rank(current)
 }
 
-/// Compile all our-class Ingresses (+ resolved deps) into the IR.
+/// [`build_with`], remembering nothing from one call to the next.
 pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
+    build_with(cfg, inputs, &mut RegexCache::default())
+}
+
+/// Compile all our-class Ingresses and routes (+ resolved deps) into the IR.
+///
+/// `regexes` is what earlier builds learnt of the patterns still in use: a
+/// caller building again and again hands the same one each time, and only
+/// patterns it has not seen are compiled. The output never depends on it.
+pub fn build_with(cfg: &BuildConfig, inputs: &Inputs, regexes: &mut RegexCache) -> BuildOutput {
+    regexes.begin(cfg.max_regex_size);
     let index = Index::build(inputs, &cfg.health_check);
 
     let mut clusters: BTreeMap<String, ir::Cluster> = BTreeMap::new();
@@ -5089,7 +5288,7 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
         }
 
         // ---- Rules: clusters + backends + frontends ----
-        for rule in spec.rules.iter().flatten() {
+        for (rule_index, rule) in spec.rules.iter().flatten().enumerate() {
             let Some(http) = &rule.http else { continue };
             // A hostless rule becomes a catch-all (`*`) frontend, which Sōzu
             // routes as DomainRule::Any. `tls_covers` returns false for `*`, so
@@ -5103,11 +5302,15 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
                 }
                 continue;
             }
-            for path in &http.paths {
-                // Settled before the backend is touched: a path Sōzu would
-                // refuse programs nothing, so its Service is neither resolved
+            for (path_index, path) in http.paths.iter().enumerate() {
+                let origin = MatchIndex {
+                    rule: rule_index,
+                    matched: path_index,
+                };
+                // Settled before the backend is touched: a path that is
+                // refused programs nothing, so its Service is neither resolved
                 // nor recorded as referenced. The sibling paths still are.
-                let pm = match path_match(&path.path_type, path.path.as_deref()) {
+                let pm = match path_match(&path.path_type, path.path.as_deref(), regexes) {
                     Ok(pm) => pm,
                     Err(problem) => {
                         problems.push(problem);
@@ -5207,6 +5410,7 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
                             source: source.clone(),
                             grpc: None,
                             unavailable: None,
+                            origin,
                         });
                         if host_has_tls {
                             frontends.push(SourcedFrontend {
@@ -5226,6 +5430,7 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
                                 source: source.clone(),
                                 grpc: None,
                                 unavailable: None,
+                                origin,
                             });
                         }
                     }
@@ -5251,6 +5456,7 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
         &mut referenced,
         &mut frontends,
         &mut certificates,
+        regexes,
     );
 
     // Deterministic frontend ordering (the Translator re-canonicalises anyway)
@@ -5292,6 +5498,18 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
         .iter()
         .filter_map(|sf| Some((sf.source.clone(), sf.unavailable?)))
         .collect();
+    // What each namespace's regexes may cost, before arbitration, so that a
+    // match left out neither takes a route key nor skips another.
+    let regexes::Settled {
+        frontends,
+        refusals: over_budget,
+        reports: copies_over_budget,
+    } = regexes::settle_budget(
+        frontends,
+        &owner_claims,
+        cfg.namespace_regex_budget,
+        regexes,
+    );
     // Then the GRPCRoute order and Gateway API precedence, as far as Sōzu
     // keeps them in every order it holds frontends in (`arbitrate_frontends`).
     // A match either has to skip is reported and leaves the route's
@@ -5304,7 +5522,9 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
         folded,
         copies,
         reports,
-    } = arbitrate_frontends(frontends, &owner_claims);
+    } = arbitrate_frontends(frontends, &owner_claims, regexes);
+    // Nothing below reads a pattern.
+    regexes.end();
     // Indexed once: a skipped header match is reported per route rule, and
     // past the per-hostname cap one tenant can produce thousands of reports,
     // each of which a scan of every result would make cost the route count.
@@ -5324,7 +5544,16 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
     }
     // The parents arbitration takes `Accepted` away from.
     let mut withdrawn: Vec<FrontendSource> = Vec::new();
-    for (source, problem, downgrade) in reports {
+    report_over_budget(
+        over_budget,
+        inputs,
+        &mut results,
+        &ingress_at,
+        &mut gw.routes,
+        &route_at,
+        &mut withdrawn,
+    );
+    for (source, problem, downgrade) in copies_over_budget.into_iter().chain(reports) {
         // Dedup: the HTTP and HTTPS frontends of one host+path lose as a pair
         // to the same winner — one problem carries the same information.
         match source {
@@ -6036,7 +6265,7 @@ mod header_match_precedence {
                 false,
             ),
         ];
-        let mut regexes = HeaderRegexes::default();
+        let mut regexes = RegexCache::default();
         for (a, b, expected) in cases {
             assert_eq!(can_meet(&a, &b, &mut regexes), expected, "{a:?} and {b:?}");
             assert_eq!(can_meet(&b, &a, &mut regexes), expected, "{b:?} and {a:?}");
@@ -6072,6 +6301,10 @@ mod http_route_collisions {
             },
             grpc: None,
             unavailable: None,
+            origin: MatchIndex {
+                rule: 0,
+                matched: 0,
+            },
         }
     }
 

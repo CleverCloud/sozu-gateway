@@ -1,6 +1,7 @@
 {{- define "sozu-gateway.deployment" -}}
 {{- include "sozu-gateway.validateDrain" . }}
 {{- include "sozu-gateway.validateHealthCheck" . }}
+{{- include "sozu-gateway.validateRegexBounds" . }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -185,6 +186,10 @@ spec:
             {{- if .Values.controller.kubeReadTimeoutSecs }}
             - name: SOZU_GW_KUBE_READ_TIMEOUT_SECS
               value: {{ .Values.controller.kubeReadTimeoutSecs | quote }}
+            {{- end }}
+            {{- /* Presence, not truthiness: 0 (no bound) must render. */}}
+            {{- with include "sozu-gateway.regexBoundsEnv" . }}
+            {{- . | nindent 12 }}
             {{- end }}
             # Health-check default for Services without `sozu.io/health-check`,
             # from `sozu.healthCheck` (off unless set).
