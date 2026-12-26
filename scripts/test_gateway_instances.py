@@ -135,15 +135,16 @@ class GatewayProvisioning(RenderedChart):
             image={"controller": {"repository": "registry.example/controller", "digest": "sha256:" + "a" * 64}},
             resources={"sozu": {"requests": {"cpu": "350m"}}, "controller": {"limits": {"memory": "256Mi"}}},
             sozu={"workerCount": 4, "timeouts": {"connect": 8}, "drain": {"delaySeconds": 8, "gracePeriodSeconds": 45},
-                  "maxBuffers": 50000, "maxConnectionsPerIp": 64, "h2cPriorKnowledge": True},
+                  "bufferSize": 32786, "maxBuffers": 50000, "maxConnectionsPerIp": 64, "h2cPriorKnowledge": True},
             nodeSelector={"pool": "gateways"}, tolerations=[{"key": "gateway", "operator": "Exists"}])
         template = config(resources)
         parent = select(resources, "Deployment", "sozu")
         worker = template["deployment"]
         self.assertEqual(worker["spec"]["replicas"], 3)
         self.assertEqual(template["config_map"]["data"], select(resources, "ConfigMap", "sozu-sozu")["data"])
-        # A provisioned instance gets the release's connection ceiling, not Sōzu's own.
+        # A provisioned instance gets the release's buffers and connection ceiling, not Sōzu's own.
         lines = template["config_map"]["data"]["config.toml"].splitlines()
+        self.assertIn("buffer_size = 32786", lines)
         self.assertIn("max_buffers = 50000", lines)
         self.assertIn("max_connections_per_ip = 64", lines)
         # And the release's listener options: cleartext HTTP/2 on its HTTP listener.

@@ -101,7 +101,8 @@ Legend: ✅ supported · 🟡 planned · ❌ not supported.
 | Protocols | Cleartext HTTP/2 from clients by `Upgrade: h2c` | ❌ | unsupported upstream, with the option or without ([measured](probes/h2c-prior-knowledge_sozu-2.3.6_2026-11-23.txt) on 2.3.6): Sōzu never upgrades the offer itself, answers over HTTP/1.1 and forwards the header to an HTTP/1.1 backend (2.3.2 `lib/src/http.rs:770-772`). That was measured only with an HTTP/1.1 backend that ignores the offer; a backend that accepts it was not tried. Without the opt-in above, HTTP/2 to clients is TLS-only (ALPN h2), so gRPC over `http://` fails before routing |
 | Protocols | TCP / UDP ingress (L4) | ✅ | `TCPRoute`/`UDPRoute` only (the `tcp/udp-services` ConfigMaps are gone); one port → one route (one Service, or a weighted split), no host routing; any `(port, transport)` no other `exposure` entry advertises (with the defaults, neither `80/TCP` nor `443/TCP`), on an unprivileged bind (> 1024) — see below |
 | Operations | Exposure via `Service type=LoadBalancer` | ✅ | |
-| Operations | Connection capacity | ✅ | Sōzu's buffer pool (`sozu.maxBuffers`, default 20000 per worker) covers its 10,000-connection limit for HTTP/1 and TCP; an HTTP/2 connection needs one buffer plus two per allocated stream slot (finished slots are kept for reuse). Buffer-pool memory up to `maxBuffers × 16 KiB` per worker, committed only as connections arrive; TLS and other connection state need headroom on top, as do two Sōzu 2.3 costs outside the pool (read from the source): replay captures, up to about 16.8 MB allocated per worker, and a 16 MiB HTTP/2 connection window that lets a stalled upload hold about 6.25 MiB of kernel receive buffer at 100 streams (about 1 MiB on 2.2.1) |
+| Operations | Connection capacity | ✅ | Sōzu's buffer pool (`sozu.maxBuffers`, default 20000 per worker) covers its 10,000-connection limit for HTTP/1 and TCP; an HTTP/2 connection needs one buffer plus two per allocated stream slot (finished slots are kept for reuse). Buffer-pool memory up to `maxBuffers × bufferSize` per worker (16 KiB buffers by default), committed only as connections arrive; TLS and other connection state need headroom on top, as do two Sōzu 2.3 costs outside the pool (read from the source): replay captures, up to about 16.8 MB allocated per worker at the default `bufferSize`, and a 16 MiB HTTP/2 connection window that lets a stalled upload hold about 6.25 MiB of kernel receive buffer at 100 streams (about 1 MiB on 2.2.1) |
+| Operations | Request and response header size | ✅ | about 16 KiB per message by default, first line included; chart `sozu.bufferSize` raises it. Past it Sōzu answers a late `408` or `504`, a `502` when the backend speaks HTTP/2, or resets the client's HTTP/2 stream, never a `431` ([header size limit](#header-size-limit)) |
 | Operations | Structured logs (`tracing`) | ✅ | |
 | Operations | Prometheus `/metrics` (controller + proxy-wide Sōzu series) | ✅ | pulled over the command socket on each scrape; `metrics.enabled` |
 | Operations | Per-Service / per-backend Sōzu metrics | ✅ | opt-in only, `metrics.perCluster`: on a large gateway the per-cluster answer can outgrow Sōzu's command buffer. The merged answer outgrows it first, and the main process refuses it, so the scrape answers `503`. Then a worker's own answer does: on 2.2.1, 2.3.2 and 2.3.6 that wedged the workers ([measured](probes/metrics-no-clusters_sozu-2.3.6_2026-11-23.txt)); 2.3.7, the chart's image, ships the upstream fix, and the worker drops the answer instead, so the scrape answers `200` without its Sōzu series and nothing in `/metrics` flags it (read in the upstream changelog and source, measured once on a local binary, not recorded under [probes](probes/); the `503` read in the controller). See [Upgrading](UPGRADING.md#metrics-exports-proxy-wide-sōzu-series-only) |
@@ -393,6 +394,42 @@ protocol serves Ingress routes. Keep these entries first when adding ports.
 
 Sōzu creates these listeners at boot. Updating the table rolls the gateway Pods
 and interrupts connections that do not finish draining before termination.
+
+## Header size limit
+
+Sōzu needs the whole head of a message, its request line or status line and all
+its headers, to fit in one buffer. The chart sets that buffer with
+`sozu.bufferSize`, 16393 bytes by default, so a request or a response can carry
+about 16 KiB of headers in all. Bodies are streamed and not concerned. Sōzu does
+not answer `431` or `414` past the limit, and does not name the cause
+([measured](probes/header-size-limit_sozu-2.3.7_2026-12-26.txt)
+on 2.3.7):
+
+| Too large | What the client sees |
+| --- | --- |
+| Request headers or URL, HTTP/1.1 client | `408` once `sozu.timeouts.request` expires (Sōzu's 10 s by default) |
+| Request headers or URL, HTTP/2 client | the stream reset at once with `PROTOCOL_ERROR`, no status |
+| Response headers from an HTTP/1.1 backend, any client | `504` once `sozu.timeouts.back` expires (Sōzu's 30 s by default), although the backend answered at once |
+| Response headers from an HTTP/2 backend (a `kubernetes.io/h2c` port, any GRPCRoute), any client | `502` at once |
+
+Large session or SSO cookies are the usual cause on requests, many `Set-Cookie`
+headers or a long `Content-Security-Policy` on responses. Raise
+`sozu.bufferSize` if they are legitimate: at 32786, 32,000-byte headers pass both
+ways. Two things to know first:
+
+- The buffer pool can grow to `workerCount × maxBuffers × bufferSize`, about
+  630 MiB with the defaults and twice that at 32786. Size `resources.sozu` for
+  it, or lower `sozu.maxBuffers`.
+- On any side that speaks HTTP/2, client or backend, headers past about 64 KiB
+  fail whatever the buffer: that is Sōzu's own cap, which the chart does not
+  expose. Past it a request from an HTTP/2 client is reset and a response from an
+  HTTP/2 backend is a `502`, as above. A response from an HTTP/1.1 backend to an
+  HTTP/2 client is reset. A request from an HTTP/1.1 client to an HTTP/2 backend
+  never reaches it: the client gets a `504` at the back timeout, or an empty
+  reply if the backend closes the connection.
+
+A value below 16393, one HTTP/2 frame, is refused when the chart renders, because
+Sōzu would not start with it.
 
 ## L4 (TCP/UDP)
 

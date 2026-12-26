@@ -83,6 +83,11 @@ chart-lint:
     helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml | grep -qx '    max_buffers = 20000'
     helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml --set sozu.maxBuffers=null | grep -qx '    max_buffers = 20000'
     helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml --set-json sozu.maxBuffers=1000000 | grep -qx '    max_buffers = 1000000'
+    # So is the size of one buffer, which bounds a request's or a response's
+    # headers; a removed key gets the chart default the same way.
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml | grep -qx '    buffer_size = 16393'
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml --set sozu.bufferSize=null | grep -qx '    buffer_size = 16393'
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml --set-json sozu.bufferSize=1048576 | grep -qx '    buffer_size = 1048576'
     # The per-IP default keeps Sōzu's unlimited 0, is rendered on presence, and
     # an override reaches the file.
     helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml | grep -qx '    max_connections_per_ip = 0'
@@ -94,6 +99,13 @@ chart-lint:
     ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.maxBuffers=20k > /dev/null 2>&1
     ! helm template {{HELM_RELEASE}} {{CHART}} --set-json sozu.maxBuffers=1.5 > /dev/null 2>&1
     ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.maxConnectionsPerIp=-1 > /dev/null 2>&1
+    # Below one HTTP/2 frame Sōzu refuses its config; a pool past the address
+    # space panics every worker at startup, also when each value alone passes.
+    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.bufferSize=16392 2>&1 | grep -q 'sozu.bufferSize must be at least 16393'
+    ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.bufferSize=32k > /dev/null 2>&1
+    ! helm template {{HELM_RELEASE}} {{CHART}} --set-json sozu.bufferSize=16393.5 > /dev/null 2>&1
+    helm template {{HELM_RELEASE}} {{CHART}} --set-json sozu.maxBuffers=4294967295 > /dev/null
+    helm template {{HELM_RELEASE}} {{CHART}} --set-json sozu.maxBuffers=4294967295 --set sozu.bufferSize=32786 2>&1 | grep -q 'more address space than a worker can map'
     # A string must fail on its type: coerced, "abc" would become 0 and pass
     # the lower bound as "unlimited". The upper bound is the chart's sanity
     # ceiling, well below what Sōzu's u64 fields could parse.
