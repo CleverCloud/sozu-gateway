@@ -774,7 +774,7 @@ pub enum Problem {
     RetryUnsupported {
         gap: RetryGap,
     },
-    /// An HTTPRoute match with `queryParams`. Sōzu 2.3.6 has no query
+    /// An HTTPRoute match with `queryParams`. Sōzu 2.3.8 has no query
     /// predicate, and a path regex cannot express the Gateway API semantics
     /// (first value only, an order-independent AND), so the match is skipped
     /// rather than widened to ignore the parameters.
@@ -2039,7 +2039,7 @@ pub(crate) fn path_only(path: &ir::PathMatch, gateway_regex: bool) -> bool {
 /// the `regex` crate refuses a compiled program above its 10 MiB size limit —
 /// reached by a literal path of a few hundred kilobytes, which Kubernetes
 /// accepts on an Ingress (no length bound on `path`). The rule reaches Sōzu
-/// verbatim and Sōzu 2.3.6 compiles it with `regex::bytes::Regex::new` —
+/// verbatim and Sōzu 2.3.8 compiles it with `regex::bytes::Regex::new` —
 /// default flags, no `RegexBuilder` limits — twice, bare and anchored (below),
 /// in the main process before the frontend is dispatched, failing the whole
 /// request on error and, since translation is all-or-nothing, every reconcile
@@ -2069,7 +2069,7 @@ pub(crate) fn admit_path(path: ir::PathMatch) -> Result<ir::PathMatch, Problem> 
 /// Why Sōzu would refuse to compile `pattern` — a `Regex` path rule or a
 /// `regex` header predicate value, which share one grammar — if it would.
 ///
-/// Sōzu 2.3.6 compiles both with its `anchored_regex` (`lib/src/router/mod.rs`):
+/// Sōzu 2.3.8 compiles both with its `anchored_regex` (`lib/src/router/mod.rs`):
 /// as written, then wrapped in `\A(?:…)\z`, with `regex::bytes::Regex::new`,
 /// and refuses the frontend if either fails. The wrapper alone can fail: an
 /// `(?x)` comment swallows the closing group, the wrapper's two extra nesting
@@ -2265,7 +2265,7 @@ fn validate_inferred_certificate_names(names: &[String]) -> Result<Vec<String>, 
 /// corrupt key would make Sōzu reject the `AddCertificate` at apply time —
 /// certificates tier before frontends, so that blocks every frontend add.
 /// The key is therefore parsed and loaded exactly as Sōzu loads it, and then
-/// paired with the leaf exactly as Sōzu 2.3.6 pairs it before committing the
+/// paired with the leaf exactly as Sōzu 2.3.8 pairs it before committing the
 /// certificate (2.2.x did not check the pair at all: a key that belonged to
 /// another certificate loaded fine and failed every handshake).
 pub(crate) fn extract_cert(
@@ -2318,27 +2318,32 @@ pub(crate) fn extract_cert(
     }
     // The key, the way Sōzu loads it when the AddCertificate is applied:
     // `PrivateKeyDer::from_pem_slice` (PKCS#8, PKCS#1 or SEC1 — any other PEM
-    // label is "no key found"), then the ring provider's `load_private_key`
-    // (RSA, ECDSA P-256/P-384, Ed25519). A well-framed block whose body is
-    // not one of those was measured to pass a label check and be rejected by
-    // Sōzu with "failed to parse private key as RSA, ECDSA, or EdDSA".
+    // label is "no key found"), then `load_private_key` of the AWS-LC provider,
+    // the one the official image is built with since 2.3.8 (RSA of 2048 to 8192
+    // bits, ECDSA P-256/P-384/P-521, Ed25519, ML-DSA). A well-framed block whose
+    // body is not one of those was measured to pass a label check and be
+    // rejected by Sōzu with "failed to parse private key as RSA, ECDSA, or
+    // EdDSA". The provider decides the verdict: ring, which Sōzu's images used
+    // up to 2.3.7, loads a 2047-bit RSA key or one failing `RSA_check_key`,
+    // which AWS-LC refuses, and refuses P-521, which AWS-LC loads (measured on
+    // both, `docs/probes/certificate-keys_*`).
     //
-    // Loading an ECDSA key draws from OS randomness (ring seeds the signer).
-    // That is not socket or kube I/O: it stays within this crate's purity
-    // boundary, and the outcome is a pure function of the input.
+    // Loading a key may draw from OS randomness. That is not socket or kube
+    // I/O: it stays within this crate's purity boundary, and the outcome is a
+    // pure function of the input.
     let key_der = PrivateKeyDer::from_pem_slice(key.as_bytes())
         .map_err(|e| format!("invalid private key in tls.key: {e}"))?;
-    let signing_key = rustls::crypto::ring::default_provider()
+    let signing_key = rustls::crypto::aws_lc_rs::default_provider()
         .key_provider
         .load_private_key(key_der)
         .map_err(|e| format!("invalid private key in tls.key: {e}"))?;
-    // Sōzu 2.3.6 refuses the pair before committing it
+    // Sōzu 2.3.8 refuses the pair before committing it
     // (`tls::build_validated_certificate`) with `CertifiedKey::keys_match`:
     // webpki parses the leaf, and the SubjectPublicKeyInfo the provider
     // derives from the key must equal the leaf's byte for byte. Only
     // `InconsistentKeys::Unknown` (a provider that cannot expose the public
-    // key; ring always can) is let through. Same call on the same rustls,
-    // webpki and ring (pinned, see `tests/sozu_lock_pins.rs`).
+    // key; AWS-LC always can) is let through. Same call on the same rustls,
+    // webpki and AWS-LC (pinned, see `tests/sozu_lock_pins.rs`).
     let certified = rustls::sign::CertifiedKey::new(
         vec![rustls::pki_types::CertificateDer::from(
             leaf_pem.contents.clone(),
@@ -2554,7 +2559,7 @@ pub(crate) enum HttpBackendProtocol {
     /// then reach the backend as HTTP/2 — measured, see
     /// `docs/probes/h2c-backend_sozu-2.3.2_2026-10-19.txt`.
     H2c,
-    /// `kubernetes.io/wss`: WebSocket over TLS. Sōzu 2.3.6 has no TLS towards
+    /// `kubernetes.io/wss`: WebSocket over TLS. Sōzu 2.3.8 has no TLS towards
     /// a backend (`AddBackend` carries an address, never a TLS setting), so
     /// the route cannot speak the declared protocol.
     ///

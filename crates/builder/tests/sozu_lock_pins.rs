@@ -2,13 +2,19 @@
 //! Sōzu makes: `regex::bytes::Regex::new` for path rules,
 //! `idna::domain_to_ascii` for hostnames, and for certificates Sōzu's own
 //! PEM/X.509 parsing followed by `rustls::sign::CertifiedKey::keys_match`
-//! (webpki parses the leaf, ring derives the key's public half). That only
-//! holds while those crates, and the Unicode data behind IDNA, resolve to the
-//! versions Sōzu 2.3.7 builds against. Most of them are held by `Cargo.lock`
+//! (webpki parses the leaf, AWS-LC loads the key and derives its public half).
+//! That only holds while those crates, and the Unicode data behind IDNA, resolve to the
+//! versions Sōzu 2.3.8 builds against. Most of them are held by `Cargo.lock`
 //! alone, which a routine `cargo update` moves: a newer grammar, Unicode table
-//! or certificate parser could then admit input Sōzu 2.3.7 still refuses, and
+//! or certificate parser could then admit input Sōzu 2.3.8 still refuses, and
 //! one such object fails every reconcile of the shared instance. This test
 //! reads the lock and fails on that drift.
+//!
+//! The crypto provider is checked with them: rustls's providers do not load the
+//! same private keys, so equal versions under another provider still judge
+//! keys unlike Sōzu. The lock lists an optional dependency only where a
+//! feature turns it on, so rustls's own entry names the provider it is built
+//! with.
 //!
 //! Only the versions the builder itself links are checked: the lock's
 //! dependency edges are followed from the builder's own `regex`, `idna`,
@@ -23,10 +29,10 @@ const BUILDER: &str = "sozu-gw-builder";
 /// The builder's direct dependencies that carry Sōzu's validation calls.
 const ROOTS: &[&str] = &["regex", "idna", "rustls", "sozu-command-lib"];
 
-/// `(crate, version)` as resolved by Sōzu 2.3.7's own `Cargo.lock`. Move an
+/// `(crate, version)` as resolved by Sōzu 2.3.8's own `Cargo.lock`. Move an
 /// entry only together with the Sōzu version the chart deploys, and re-verify
 /// the builder's refusals against that release.
-const SOZU_2_3_7: &[(&str, &str)] = &[
+const SOZU_2_3_8: &[(&str, &str)] = &[
     // Path rules (`admit_path`).
     ("regex", "1.13.2"),
     ("regex-syntax", "0.8.12"),
@@ -40,15 +46,25 @@ const SOZU_2_3_7: &[(&str, &str)] = &[
     ("icu_properties_data", "2.4.0"),
     ("icu_collections", "2.4.0"),
     // Certificates (`extract_cert`): the leaf parsed as Sōzu parses it, and
-    // paired with its key by `CertifiedKey::keys_match` (webpki + ring).
-    ("rustls", "0.23.46"),
+    // paired with its key by `CertifiedKey::keys_match` (webpki + AWS-LC).
+    ("rustls", "0.23.48"),
     ("rustls-webpki", "0.103.17"),
     ("rustls-pki-types", "1.16.0"),
-    ("ring", "0.17.14"),
+    ("aws-lc-rs", "1.19.0"),
+    ("aws-lc-sys", "0.47.0"),
     ("x509-parser", "0.18.1"),
     ("der-parser", "10.0.0"),
     ("asn1-rs", "0.7.2"),
 ];
+
+/// The crate behind the rustls provider the official Sōzu 2.3.8 image is built
+/// with (`+crypto-aws-lc-rs` in `sozu --version`; `CRYPTO_PROVIDER` in its
+/// Dockerfile). It must be the only one: with two in the binary rustls chooses
+/// none, and a `ClientConfig::builder()` nobody installed a provider for panics.
+const PROVIDER: &str = "aws-lc-rs";
+
+/// Every crate a rustls feature can bring in as its provider.
+const PROVIDERS: &[&str] = &["aws-lc-rs", "ring"];
 
 /// One `[[package]]` of the lock: its version and its dependency entries, as
 /// written (`"name"`, or `"name version"` / `"name version (source)"` when the
@@ -153,13 +169,26 @@ fn drift(lock: &str) -> Vec<String> {
             .insert(packages[idx].version);
     }
 
-    problems.extend(SOZU_2_3_7.iter().filter_map(|&(name, want)| {
+    problems.extend(SOZU_2_3_8.iter().filter_map(|&(name, want)| {
         let got: Vec<&str> = reached
             .get(name)
             .map(|v| v.iter().copied().collect())
             .unwrap_or_default();
-        (got != [want]).then(|| format!("{name}: builder links {got:?}, Sōzu 2.3.7 uses {want}"))
+        (got != [want]).then(|| format!("{name}: builder links {got:?}, Sōzu 2.3.8 uses {want}"))
     }));
+    for &idx in seen.iter().filter(|&&idx| packages[idx].name == "rustls") {
+        let got: Vec<&str> = packages[idx]
+            .deps
+            .iter()
+            .filter_map(|d| d.split_whitespace().next())
+            .filter(|d| PROVIDERS.contains(d))
+            .collect();
+        if got != [PROVIDER] {
+            problems.push(format!(
+                "rustls: built with the providers {got:?}, the Sōzu 2.3.8 image with {PROVIDER}"
+            ));
+        }
+    }
     problems
 }
 
@@ -171,8 +200,9 @@ fn validation_crates_resolve_to_the_versions_sozu_builds_against() {
     let drift = drift(&lock);
     assert!(
         drift.is_empty(),
-        "the builder would no longer judge input the way Sōzu 2.3.7 does; \
-         restore with `cargo update -p <crate> --precise <version>`:\n{}",
+        "the builder would no longer judge input the way Sōzu 2.3.8 does; \
+         restore a version with `cargo update -p <crate> --precise <version>`, a \
+         provider with the rustls and kube features of the manifests:\n{}",
         drift.join("\n")
     );
 }
@@ -260,9 +290,9 @@ version = "2.4.0"
 
 [[package]]
 name = "rustls"
-version = "0.23.46"
+version = "0.23.48"
 dependencies = [
- "ring",
+ "aws-lc-rs",
  "rustls-pki-types",
  "rustls-webpki",
 ]
@@ -271,7 +301,7 @@ dependencies = [
 name = "rustls-webpki"
 version = "0.103.17"
 dependencies = [
- "ring",
+ "aws-lc-rs",
  "rustls-pki-types",
 ]
 
@@ -280,12 +310,19 @@ name = "rustls-pki-types"
 version = "1.16.0"
 
 [[package]]
-name = "ring"
-version = "0.17.14"
+name = "aws-lc-rs"
+version = "1.19.0"
+dependencies = [
+ "aws-lc-sys",
+]
+
+[[package]]
+name = "aws-lc-sys"
+version = "0.47.0"
 
 [[package]]
 name = "sozu-command-lib"
-version = "2.3.7"
+version = "2.3.8"
 dependencies = [
  "rustls",
  "x509-parser",
@@ -358,7 +395,7 @@ dependencies = [
 "#;
     assert_eq!(
         drift(&lock),
-        ["regex-syntax: builder links [\"0.8.13\"], Sōzu 2.3.7 uses 0.8.12"]
+        ["regex-syntax: builder links [\"0.8.13\"], Sōzu 2.3.8 uses 0.8.12"]
     );
 }
 
@@ -374,7 +411,32 @@ fn a_crate_that_leaves_the_builder_chain_fails() {
     assert!(
         drift
             .iter()
-            .any(|d| d == "idna_adapter: builder links [], Sōzu 2.3.7 uses 1.2.2"),
+            .any(|d| d == "idna_adapter: builder links [], Sōzu 2.3.8 uses 1.2.2"),
         "{drift:?}"
     );
+}
+
+#[test]
+fn another_or_a_second_provider_fails() {
+    let lock = fixture("regex-syntax", "")
+        + r#"
+[[package]]
+name = "ring"
+version = "0.17.14"
+"#;
+    let rustls = "name = \"rustls\"\nversion = \"0.23.48\"\ndependencies = [\n";
+    let provider = " \"aws-lc-rs\",\n";
+    for (deps, got) in [
+        (" \"ring\",\n", "[\"ring\"]"),
+        (" \"aws-lc-rs\",\n \"ring\",\n", "[\"aws-lc-rs\", \"ring\"]"),
+        ("", "[]"),
+    ] {
+        let lock = lock.replace(&format!("{rustls}{provider}"), &format!("{rustls}{deps}"));
+        assert_eq!(
+            drift(&lock),
+            [format!(
+                "rustls: built with the providers {got}, the Sōzu 2.3.8 image with aws-lc-rs"
+            )]
+        );
+    }
 }

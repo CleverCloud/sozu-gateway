@@ -355,30 +355,39 @@ value in a values file is a mistake worth a message, as for
 {{- end -}}
 
 {{/*
-The oldest Sōzu this chart's controller can drive. It sends every `Exact`
-path, every `Prefix` path but the root `/`, and every HTTPRoute
-`RegularExpression` path as `REGEX_PATH`, a rule kind Sōzu added in 2.3.4;
-only an Ingress `ImplementationSpecific` regex and a literal holding a `?` stay
+The oldest Sōzu this chart's controller can drive, for two reasons.
+
+Certificate keys, since 2.3.8. The controller admits a `tls.key` when it loads
+as Sōzu loads it, and the 2.3.8 image loads keys with AWS-LC where every earlier
+one used ring. Ring refuses keys AWS-LC loads (ECDSA P-521, an RSA key with a
+public exponent of 3 or of 8192 bits: measured on 2.3.7,
+docs/probes/certificate-keys_sozu-2.3.8_2026-12-26.txt), so an older data plane
+refuses the certificate of a Secret this controller admits, and one such Secret,
+in any namespace, fails every reconcile.
+
+Path rules, since 2.3.4. It sends every `Exact` path, every `Prefix` path but
+the root `/`, and every HTTPRoute `RegularExpression` path as `REGEX_PATH`, a
+rule kind Sōzu added in 2.3.4; only an Ingress `ImplementationSpecific` regex and a literal holding a `?` stay
 `REGEX` (`path_only` in the builder). The main process of 2.3.0–2.3.3 refuses
 each `REGEX_PATH` frontend (measured on 2.3.2,
 docs/probes/regex-path_sozu-2.3.2_2026-11-23.txt), and a 2.2.x worker does not
 know the kind either (`InvalidPathRule`, read in the 2.2.1 source).
-`sozu.h2cPriorKnowledge` needs the same release: an older one exits at startup
+`sozu.h2cPriorKnowledge` needs 2.3.4 too: an older one exits at startup
 on its key, as its listener table denies unknown fields (measured on 2.3.2,
 docs/probes/h2c-prior-knowledge_sozu-2.3.2_2026-11-23.txt; 2.3.3 has the same
 table, read in the upstream source).
 */}}
-{{- define "sozu-gateway.sozuFloor" -}}2.3.4{{- end -}}
+{{- define "sozu-gateway.sozuFloor" -}}2.3.8{{- end -}}
 
 {{/*
 The release `image.sozu.tag` names, as MAJOR.MINOR.PATCH, or nothing.
 
 The image renders as `repository:tag`, so a tag carrying a digest
-(`2.3.7@sha256:…`) is the only way to pin Sōzu by digest here: the digest is
+(`2.3.8@sha256:…`) is the only way to pin Sōzu by digest here: the digest is
 dropped, and the version in front of it is the operator's own statement of what
 the digest holds. A leading `v` is dropped too, and whatever follows the three
 numbers (`-debug`, `-rc.1`) is ignored: the release a tag starts with decides,
-so `2.3.4-rc.1` reads as 2.3.4 although SemVer orders it before (Sōzu's release
+so `2.3.8-rc.1` reads as 2.3.8 although SemVer orders it before (Sōzu's release
 workflow pushes no image for a release candidate). A number too large for SemVer
 fails the render with SemVer's own error. A tag that does not start with one —
 `latest`, a commit SHA, a floating `2.3`, a build of your own — yields nothing
@@ -397,10 +406,10 @@ else is set.
 The trap this closes: `helm upgrade --reuse-values` replays the previous
 release's values in place of this chart's, `image.sozu.tag` included, and the
 charts released up to v0.5.0 defaulted to Sōzu 2.1 or 2.2. The new controller
-then drives an old data plane that refuses its routes: once one is a
-`REGEX_PATH` rule (above), every reconcile fails, so new gateway Pods never
-turn Ready and the rollout stalls, or, if none was then, the first one added
-later fails every reconcile. `--reset-then-reuse-values` takes this
+then drives an old data plane that refuses some of its commands (above): once
+one is sent, every reconcile fails, so new gateway Pods never turn Ready and
+the rollout stalls, or, if none was then, the first one sent later fails every
+reconcile. `--reset-then-reuse-values` takes this
 chart's default instead, unless the operator's own values pin the tag, which
 earlier upgrade notes told `--reuse-values` users to do: hence both in the
 message. It cannot name the release this chart ships: under `--reuse-values`
@@ -418,11 +427,14 @@ replace the flag, not add one. A tag that names no version is let through
 {{- if $version -}}
   {{- if semverCompare (printf "<%s" $floor) $version -}}
     {{- $tag := toString .Values.image.sozu.tag -}}
-    {{- $h2c := "" -}}
-    {{- if eq (include "sozu-gateway.h2cPriorKnowledge" .) "true" -}}
-      {{- $h2c = " With sozu.h2cPriorKnowledge on, an older Sōzu does not even start: it refuses that key in its config." -}}
+    {{- $older := "" -}}
+    {{- if semverCompare "<2.3.4" $version -}}
+      {{- $older = " Before 2.3.4 it also refuses the REGEX_PATH rules sent for Exact paths, Prefix paths other than the root / and HTTPRoute RegularExpression paths." -}}
+      {{- if eq (include "sozu-gateway.h2cPriorKnowledge" .) "true" -}}
+        {{- $older = printf "%s With sozu.h2cPriorKnowledge on, such a Sōzu does not even start: it refuses that key in its config." $older -}}
+      {{- end -}}
     {{- end -}}
-    {{- fail (printf "image.sozu.tag is %q, but this chart needs Sōzu %s or later. Its controller sends Exact paths, Prefix paths other than the root / and HTTPRoute RegularExpression paths as REGEX_PATH rules, which an older Sōzu refuses, so from the first such path on every reconcile fails and new gateway Pods never turn Ready.%s If this is a helm upgrade --reuse-values, that flag replayed the previous release's tag over this chart's default: upgrade with --reset-then-reuse-values (Helm 3.14+) in its place, as Helm ignores it beside --reuse-values. If your own values pin image.sozu.tag, drop the pin or move it to the release this chart ships (image.sozu.tag in helm show values for this chart version), never below %s" $tag $floor $h2c $floor) -}}
+    {{- fail (printf "image.sozu.tag is %q, but this chart needs Sōzu %s or later. Its controller admits the certificate keys Sōzu %s loads, some of which (ECDSA P-521, for one) an older Sōzu refuses, so from the first such TLS Secret on every reconcile fails and new gateway Pods never turn Ready.%s If this is a helm upgrade --reuse-values, that flag replayed the previous release's tag over this chart's default: upgrade with --reset-then-reuse-values (Helm 3.14+) in its place, as Helm ignores it beside --reuse-values. If your own values pin image.sozu.tag, drop the pin or move it to the release this chart ships (image.sozu.tag in helm show values for this chart version), never below %s" $tag $floor $floor $older $floor) -}}
   {{- end -}}
 {{- end -}}
 {{- end -}}

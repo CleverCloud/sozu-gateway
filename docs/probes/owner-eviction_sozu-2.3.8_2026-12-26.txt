@@ -1,0 +1,21 @@
+# owner_eviction_probe against a local Sōzu 2.3.8, 2026-12-26
+# Same answers as the 2.3.6 record, line for line but for the ports.
+# Sōzu: the 2.3.8 release binary, `sozu 2.3.8 () +jemallocator -crypto-ring +crypto-aws-lc-rs`, sha256
+#   f24460cfcf3c7bddd5750a27289b21f22f51baa3b562746810a03a63776f7090, run locally as `sozu start -c <dir>/config.toml` (no container),
+#   a fresh process and socket directory per run.
+# Config: deploy/sozu/config.toml (2 workers, worker_automatic_restart, connect_timeout 2, max_command_buffer_size
+#   1_638_400) with command_socket and pid_file_path moved under <dir> and the two static listeners moved: http
+#   0.0.0.0:8080 -> 0.0.0.0:28580, https 0.0.0.0:8443 -> 0.0.0.0:28543.
+# Probe: crates/sozu-agent/examples/owner_eviction_probe.rs, unchanged in what it asks, built on the change that moves this
+#   repository to 2.3.8 (sozu-command-lib =2.3.8, `cargo build -p sozu-gw-agent --example owner_eviction_probe`, dev profile, rustc 1.97.0).
+# Env: SOZU_SOCK=<dir>/sozu.sock PROBE_HTTP=0.0.0.0:28580 PROBE_L4_BASE=28501
+
+== owner eviction probe ==
+before: http add.probe/ -> stale, http ghost.probe/ -> stale, http remove.probe/ -> stale, tcp :28501 -> stale, tcp :28503 -> stale, udp :28502 -> stale
+http add for another cluster: applied
+http removal naming the shadow's cluster: applied
+http removal naming a cluster sozu never held: applied
+tcp add for another cluster: applied
+udp add for another cluster: applied
+tcp removal naming the shadow's cluster: applied
+after: http add.probe/ -> wanted, tcp :28501 -> wanted, udp :28502 -> wanted

@@ -6,6 +6,10 @@ FROM rust:1-bookworm AS builder
 RUN apt-get update \
     && apt-get install -y --no-install-recommends protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*
+# Build the AWS-LC of the locked aws-lc-sys, as Sōzu's own image does: without
+# this its build script links a system AWS-LC when it finds one, and which keys
+# load would no longer be what the lock says.
+ENV AWS_LC_SYS_USE_SYSTEM=0
 WORKDIR /src
 COPY . .
 RUN cargo build --release -p sozu-gw-controller \

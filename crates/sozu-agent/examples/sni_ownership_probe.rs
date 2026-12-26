@@ -300,7 +300,7 @@ fn main() -> Result<()> {
     let sock = env_or("SOZU_SOCK", "./sozu.sock");
     let https: SocketAddr = env_or("PROBE_HTTPS", "0.0.0.0:8443").parse()?;
     let connect: SocketAddr = env_or("PROBE_CONNECT", "127.0.0.1:8443").parse()?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()?
         .dangerous()

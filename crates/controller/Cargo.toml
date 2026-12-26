@@ -37,9 +37,16 @@ tokio = { workspace = true, features = ["test-util"] }
 sozu-command-lib = { workspace = true }
 mio = { workspace = true }
 
+# kube's defaults but for the rustls provider, `ring` there: the builder needs
+# aws-lc-rs (it loads tenant keys as Sōzu does) and cargo builds one rustls for
+# the whole binary. With both compiled in rustls picks neither, and kube names
+# one only under its `aws-lc-rs` feature: on its defaults the first client
+# panics. crates/gateway-api drops them too, and
+# crates/builder/tests/sozu_lock_pins.rs refuses a second provider.
 [dependencies.kube]
 version = "4"
-features = ["runtime", "derive", "client"]
+default-features = false
+features = ["runtime", "derive", "client", "rustls-tls", "aws-lc-rs"]
 
 [dependencies.k8s-openapi]
 version = "0.28"

@@ -50,7 +50,9 @@ that put one to use, `deep-sni` a limit a change had to keep within, `redirect-r
 combination the controller then stopped programming, `redirect-status-only` a controller change that relies on what
 Sōzu already did, and `framing-headers` what the builder now refuses. The
 `idna-hostnames` record drives Sōzu's own CLI, and the `host-underscore` record that CLI, curl and small raw
-HTTP/1.1 and HTTP/2 Python clients; each header holds the method.
+HTTP/1.1 and HTTP/2 Python clients; each header holds the method. The ad hoc records of the 2.3.8 bump
+(`regex-path`, `certificate-keys`, `unsolicited-upgrade`, `command-size-limit`, `tcp-half-close`,
+`worker-and-soft-stop`) drive a local binary the same way, through its CLI and Python clients.
 
 | Probe | Question |
 | ----- | -------- |
@@ -106,3 +108,20 @@ run.
 | A `Host` or `:authority` holding `_` on the stock image, built without `tolerant-http1-parser`: HTTP/1.1, cleartext HTTP/2 by prior knowledge and HTTPS (with and without a certificate naming the SNI), against a catch-all, a named host and a `*.` host; a byte above `0x7F` in an HTTP/1.1 target and in an HTTP/2 `:path` as controls (Sōzu's own CLI, curl, raw Python clients) | 2.3.7 | [host-underscore_sozu-2.3.7_2026-12-03.txt](host-underscore_sozu-2.3.7_2026-12-03.txt) |
 | GRPCRoute through the real builder, translator and agent, as the change that added it first compiled it, before review (its header says what changed since), with grpc-go over cleartext HTTP/2 by prior knowledge and TLS: method matches, a header match on a `RegularExpression` method match (since refused), a header edit, the `.h2c` cluster (ad hoc) | 2.3.7 | [grpcroute_sozu-2.3.7_2026-12-03.txt](grpcroute_sozu-2.3.7_2026-12-03.txt) |
 | An Exact GRPCRoute method named `POST` against a service-wide match, in both insertion orders and after a worker re-fork, and without the method; a refused rule's cluster without backends read by grpc-go (ad hoc) | 2.3.7 | [grpcroute-order_sozu-2.3.7_2026-12-03.txt](grpcroute-order_sozu-2.3.7_2026-12-03.txt) |
+| The 2.3.8 bump, against a local release binary: `owner_eviction_probe` | 2.3.8 | [owner-eviction_sozu-2.3.8_2026-12-26.txt](owner-eviction_sozu-2.3.8_2026-12-26.txt) |
+| `partial_apply_probe` | 2.3.8 | [partial-apply_sozu-2.3.8_2026-12-26.txt](partial-apply_sozu-2.3.8_2026-12-26.txt) |
+| `replace_certificate_fallback_probe` | 2.3.8 | [replace-certificate-fallback_sozu-2.3.8_2026-12-26.txt](replace-certificate-fallback_sozu-2.3.8_2026-12-26.txt) |
+| `sni_ownership_probe`, 40 rounds | 2.3.8 | [sni-ownership_sozu-2.3.8_2026-12-26.txt](sni-ownership_sozu-2.3.8_2026-12-26.txt) |
+| `sni_ownership_probe`, 200 rounds | 2.3.8 | [sni-ownership-race_sozu-2.3.8_2026-12-26.txt](sni-ownership-race_sozu-2.3.8_2026-12-26.txt) |
+| `header_match_probe` | 2.3.8 | [header-matches_sozu-2.3.8_2026-12-26.txt](header-matches_sozu-2.3.8_2026-12-26.txt) |
+| `health_check_probe`, one run at the default timing | 2.3.8 | [health-check_sozu-2.3.8_2026-12-26.txt](health-check_sozu-2.3.8_2026-12-26.txt) |
+| `metrics_probe`, the chart's buffers and lowered ones, with a 2.3.7 run: no worker wedges | 2.3.8 | [metrics-no-clusters_sozu-2.3.8_2026-12-26.txt](metrics-no-clusters_sozu-2.3.8_2026-12-26.txt) |
+| `h2c_backend_probe` | 2.3.8 | [h2c-backend_sozu-2.3.8_2026-12-26.txt](h2c-backend_sozu-2.3.8_2026-12-26.txt) |
+| `rewrite_redirect_probe` | 2.3.8 | [rewrite-redirect_sozu-2.3.8_2026-12-26.txt](rewrite-redirect_sozu-2.3.8_2026-12-26.txt) |
+| `REGEX_PATH` rules as the controller writes them, with a 2.3.7 control (ad hoc, Sōzu's own CLI) | 2.3.8 | [regex-path_sozu-2.3.8_2026-12-26.txt](regex-path_sozu-2.3.8_2026-12-26.txt) |
+| Hostname IDNA verdicts, with a 2.3.7 control (Sōzu's own CLI) | 2.3.8 | [idna-hostnames_sozu-2.3.8_2026-12-26.txt](idna-hostnames_sozu-2.3.8_2026-12-26.txt) |
+| Which certificate keys the ring build of 2.3.7 and the AWS-LC build of 2.3.8 load, and the builder's verdict on each (ad hoc, Sōzu's own CLI and `openssl s_client`) | 2.3.8 | [certificate-keys_sozu-2.3.8_2026-12-26.txt](certificate-keys_sozu-2.3.8_2026-12-26.txt) |
+| Whether a backend's unasked-for `101`, or an accepted h2c offer, turns a shared client connection into a tunnel, with a 2.3.7 control (ad hoc) | 2.3.8 | [unsolicited-upgrade_sozu-2.3.8_2026-12-26.txt](unsolicited-upgrade_sozu-2.3.8_2026-12-26.txt) |
+| What a command of exactly `max_command_buffer_size` does to the workers, with a 2.3.7 control (ad hoc) | 2.3.8 | [command-size-limit_sozu-2.3.8_2026-12-26.txt](command-size-limit_sozu-2.3.8_2026-12-26.txt) |
+| TCP half-close, with a 2.3.7 control (ad hoc) | 2.3.8 | [tcp-half-close_sozu-2.3.8_2026-12-26.txt](tcp-half-close_sozu-2.3.8_2026-12-26.txt) |
+| A killed worker, and frontend changes during a soft stop, with a 2.3.7 control (ad hoc) | 2.3.8 | [worker-and-soft-stop_sozu-2.3.8_2026-12-26.txt](worker-and-soft-stop_sozu-2.3.8_2026-12-26.txt) |

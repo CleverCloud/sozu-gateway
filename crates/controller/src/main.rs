@@ -2072,6 +2072,22 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
 
+    /// rustls picks a crypto provider by itself only while exactly one is
+    /// compiled in, and panics otherwise unless one was installed. The
+    /// builder's (the one Sōzu loads certificate keys with) and kube's share
+    /// this binary, so kube on its default features, `ring`, would take the
+    /// controller down on its first apiserver client.
+    #[tokio::test]
+    async fn an_apiserver_client_over_tls_finds_its_crypto_provider() {
+        let ca = sozu_command_lib::certificate::parse_pem(include_bytes!(
+            "../../builder/tests/fixtures/cert_a.pem"
+        ))
+        .expect("a PEM certificate");
+        let mut cfg = kube::Config::new("https://127.0.0.1:1".parse().expect("a URL"));
+        cfg.root_cert = Some(vec![ca.contents]);
+        Client::try_from(cfg).expect("a TLS client");
+    }
+
     #[test]
     fn provisioning_and_worker_modes_cannot_be_combined() {
         for arguments in [

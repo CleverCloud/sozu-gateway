@@ -240,7 +240,7 @@ its cascade then only meets what is already removed; see the reconcile-loop bull
 Frontend *removes* are tiered **before** frontend *adds*: Sōzu keys a route by
 `address;hostname;path[;method]` (*not* `cluster_id`), so re-pointing a host+path at a different
 cluster is a `Remove`+`Add` on the same route key, and adding first would be rejected as a
-duplicate (`StateError::Exists`) — there is still no atomic frontend replace in 2.3.6. Since 2.3.0
+duplicate (`StateError::Exists`) — there is still no atomic frontend replace in 2.3.8. Since 2.3.0
 `RemoveCluster` cascades to the cluster's frontends and backends (c2cad338) and
 `ConfigState::diff` relies on it, emitting no removal for what the cascade takes; tiered after the
 adds, a moved route would then be added while its old frontend still held the key. `reconcile`
@@ -264,7 +264,7 @@ order among themselves, so one name on it can still fall back for that moment. T
 the HashSet-ordered routing diff deterministic for golden snapshots. In debug builds
 `ConfigState::diff` replays its own output and checks the result; through 2.3.2 the check compared
 TCP frontends in `Vec` order and panicked when a cluster gained one sorting before one it already
-held, and since 2.3.3 it compares them as sets (upstream 6064279a), so the linked 2.3.6 accepts
+held, and since 2.3.3 it compares them as sets (upstream 6064279a), so the linked 2.3.8 accepts
 that shape.
 
 ### Gateway API (Phase 2)
@@ -760,24 +760,27 @@ changes.
   loaded certificate is a same-fingerprint `ReplaceCertificate`, which only Sōzu ≥ 2.3.2 applies.
   Wildcard-vs-exact overlap is not arbitrated.
 - **Tenant input Sōzu would reject is refused in the builder, with the calls Sōzu makes.** A
-  `tls.key` is parsed and loaded the way Sōzu loads it (`rustls-pki-types` + the ring provider)
-  and paired with the leaf exactly as Sōzu 2.3.6 pairs it (`tls::build_validated_certificate`):
+  `tls.key` is parsed and loaded the way Sōzu loads it (`rustls-pki-types` + the AWS-LC provider,
+  the one its image is built with since 2.3.8: ring, used before, loads a 2047-bit RSA key or one
+  failing `RSA_check_key` that AWS-LC refuses, and refuses P-521, a 3 exponent, 8192 bits and ML-DSA,
+  measured, `certificate-keys_*`)
+  and paired with the leaf exactly as Sōzu 2.3.8 pairs it (`tls::build_validated_certificate`):
   `rustls::sign::CertifiedKey::keys_match` on the leaf DER from
   `sozu_command_lib::certificate::parse_pem`, accepting only `Ok` or `InconsistentKeys::Unknown`.
   Any leaf rustls-webpki cannot parse as an end-entity cert, or whose SubjectPublicKeyInfo differs
-  byte-wise from the one ring derives from the key, is therefore refused — measured refused by
+  byte-wise from the one the provider derives from the key, is therefore refused — measured refused by
   2.3.2 and served by 2.2.1: X509v1, a compressed EC point, an RSA SPKI with absent instead of
   `NULL` parameters, an outer/TBS signatureAlgorithm mismatch, an unknown critical extension, a
   leaf over 64 KiB of DER. Its hosts lose their HTTPS frontend and HTTP→HTTPS redirect; plain
   HTTP keeps routing. **Every path rule that compiles to a
   regex** — a user `ImplementationSpecific`/`RegularExpression` pattern, and the anchored regex a
   non-root `Prefix` or an `Exact` becomes — is compiled with `regex::bytes::Regex::new` on the
-  `regex` version Sōzu 2.3.6 builds against, **twice**, bare and wrapped in `\A(?:…)\z`, as the
-  2.3.6 main process does before dispatch: the crate refuses a compiled program past 10 MiB (a
+  `regex` version Sōzu 2.3.8 builds against, **twice**, bare and wrapped in `\A(?:…)\z`, as the
+  2.3.8 main process does before dispatch: the crate refuses a compiled program past 10 MiB (a
   literal path of a few hundred kilobytes, which Kubernetes accepts, reaches it), and the wrapper
   alone can fail (`/a(?x)#comment`, nesting 248–249 deep); and **every frontend hostname** goes
-  through `idna::domain_to_ascii` on the `idna` version and Unicode data Sōzu 2.3.6 builds
-  against (`admit_hostname`; parity re-measured on 2.3.6, whose ICU4X 2.4 / Unicode 18 data
+  through `idna::domain_to_ascii` on the `idna` version and Unicode data Sōzu 2.3.8 builds
+  against (`admit_hostname`; parity re-measured on 2.3.6 and 2.3.8, whose ICU4X 2.4 / Unicode 18 data
   admits names 2.3.2 refuses and the reverse, pinned by canaries in the hostname tests),
   because Kubernetes checks only the RFC 1123 grammar and an A-label such as
   `xn--a.example.com` fails IDNA. It is checked on the name actually emitted, not per label:
@@ -790,9 +793,12 @@ changes.
   its own `regex`, `idna`, `rustls` and `sozu-command-lib`, so an unrelated second copy is not
   drift), are held by the lock and checked against Sōzu's by `builder/tests/sozu_lock_pins.rs`:
   regex, idna/ICU and the x509-parser/der-parser/asn1-rs trio are dependabot-ignored and move only
-  with Sōzu; rustls, rustls-webpki, rustls-pki-types and ring are pinned but not ignored (they are
+  with Sōzu; rustls, rustls-webpki, rustls-pki-types and aws-lc-rs/-sys are pinned but not ignored (they are
   the controller's own TLS stack too), so an update turns that test red and waits for the Sōzu
-  release that ships it.
+  release that ships it. The same test holds rustls's **provider** to aws-lc-rs alone, for parity and
+  because with `ring` compiled in beside it rustls picks neither and kube's first client panics (measured):
+  hence kube on its `aws-lc-rs` feature, without its default ones, in `controller` and `gateway-api`.
+  The builder's `ring` is the sticky-id HMAC only.
 - **Health checks are TCP-connect only, opt-in, and admitted by the builder.**
   `ir::Cluster::health_check` comes from the `sozu.io/health-check*` Service annotations or the
   controller default (`--default-health-check`, chart `sozu.healthCheck`, off). The builder
@@ -813,12 +819,11 @@ changes.
   socket on each scrape — **`no_clusters` unless `--metrics-per-cluster`** (chart
   `metrics.perCluster`), because a worker whose per-cluster answer exceeds
   `max_command_buffer_size` requeues it forever and stops serving (measured on 2.2.1 and still
-  on 2.3.2 and 2.3.6, whose message is about 12% larger, [docs/probes/](docs/probes/); the
-  upstream fix, #1931, ships in 2.3.7, where the worker drops the oversized answer and the scrape
+  on 2.3.2 and 2.3.6, whose message is about 12% larger, [docs/probes/](docs/probes/); since
+  2.3.7, upstream #1931, the worker drops the oversized answer, measured on 2.3.7 and 2.3.8, and the scrape
   answers `200` without that worker's series, which nothing in `/metrics` flags; at a smaller
-  size the main process already refuses the merged answer and the scrape answers `503` — read in
-  its changelog and source, measured once on a local 2.3.7 binary, no record under docs/probes/
-  yet) —
+  size the main process already refuses the merged answer and the scrape answers `503`, read in
+  its source) —
   and rendering the returned `AggregatedMetrics` with the pure
   [`prometheus` crate](crates/prometheus), prefixed by the controller's own health signals
   (`sozu_gw_controller_*`, incl. the last-successful-reconcile timestamp — the staleness alert).
@@ -837,16 +842,18 @@ changes.
 
 ### Version pins (verified, do not bump casually)
 
-`sozu-command-lib` **2.3.7** (LGPL-3.0, pinned exactly) against Sōzu **2.3.7**, `kube` **4**, `k8s-openapi`
+`sozu-command-lib` **2.3.8** (LGPL-3.0, pinned exactly) against Sōzu **2.3.8**, `kube` **4**, `k8s-openapi`
 **0.28** with feature `v1_36` (the e2e cluster's version). Gateway API types are generated from the
 **v1.7.0** standard-channel CRDs (`BackendTLSPolicy` at `v1`, the version it serves) with `kopium`
 **0.24** (the published `gateway-api` crate targets
 `kube` 3 / `k8s-openapi` 0.27, so it can't be used here). Workspace is edition 2021,
 rust-version 1.95.0 — a floor the dependency tree sets, not our own code.
 
-The library and data-plane image are aligned at 2.3.7 and move together (an `image.sozu.tag`
-naming a release below 2.3.4 **fails the chart's render**, `validateSozuImage`, whatever else is
-set: 2.3.0–2.3.3 predate `REGEX_PATH` and refuse every frontend using it (which paths do: the
+The library and data-plane image are aligned at 2.3.8 and move together (an `image.sozu.tag`
+naming a release below 2.3.8 **fails the chart's render**, `validateSozuImage`, whatever else is
+set: up to 2.3.7 the image loads keys with ring, which refuses keys the builder now admits (P-521;
+measured, `certificate-keys_*`), so one such Secret fails every reconcile; 2.3.0–2.3.3 also
+predate `REGEX_PATH` and refuse every frontend using it (which paths do: the
 pathType bullet; an `Exact` `/` does), so one such path fails every reconcile, and a fresh Pod
 never turns ready (refusal measured on 2.3.2,
 [docs/probes/](docs/probes/) `regex-path_sozu-2.3.2_*`; a 2.2.x worker refuses the kind too, read in
@@ -854,12 +861,13 @@ its source); they also parse hostnames with Unicode 17 data, so the builder woul
 refuse (measured, `idna-hostnames_*`). It is what `helm upgrade --reuse-values` from a chart up to
 v0.5.0 replays: their default was 2.1 or 2.2. The tag is read before a `@sha256:` digest, without a
 leading `v` and up to its third number; one that names no version, `latest` or a commit SHA, is
-taken on trust). The ICU4X data (2.4.0, Unicode 18), rustls 0.23.46, rustls-webpki 0.103.17 and
-rustls-pki-types 1.16.0 are held at Sōzu 2.3.7's versions by the lock (see the tenant-input bullet).
+taken on trust). The ICU4X data (2.4.0, Unicode 18), rustls 0.23.48, rustls-webpki 0.103.17,
+rustls-pki-types 1.16.0, aws-lc-rs 1.19.0 and aws-lc-sys 0.47.0 are held at Sōzu 2.3.8's
+versions by the lock (see the tenant-input bullet).
 The library redacts certificate and key material from `Debug`. The proto adds fields we
 leave unset (listener `interface`, `HttpListenerConfig.h2c_prior_knowledge` (2.3.4; its TOML key
 is chart-rendered, never sent over the socket), `AddBackend.unix_path`, `Cluster` fields 17–23)
-and verbs 60–75 we never send, but for frontend `header_predicates` and their verbs 66–69
+and verbs 60–76 we never send, but for frontend `header_predicates` and their verbs 66–69
 (HTTPRoute header matches, above), and the `REGEX_PATH` path rule kind (2.3.4), which every rule
 but the root prefix, Ingress `ImplementationSpecific` regexes and literals holding `?` now uses
 (the pathType bullet);
@@ -897,8 +905,8 @@ What 2.3.3–2.3.6 changed (the bump needed no source change): the debug-build r
 `ConfigState::diff` compares TCP frontends as sets (6064279a, 2.3.3), retiring the order panic
 above; `QueryClusters*`/`QueryCertificatesFromWorkers` answer `Failure` unless every worker
 answered (same commit; not sent here); hostnames are parsed with ICU4X 2.4 / Unicode 18 data
-(b3c946c6, 2.3.4), which the lock and the builder's canaries follow — hence the 2.3.4 floor
-above; `rewrite_host` and a request edit of `Host` reach an HTTP/1.1 backend as one `Host`, the
+(b3c946c6, 2.3.4), which the lock and the builder's canaries follow; `rewrite_host`
+and a request edit of `Host` reach an HTTP/1.1 backend as one `Host`, the
 edit replacing the authority (`:authority` on HTTP/2) unless `rewrite_host` is set, while
 deleting `Host` still removes nothing (026a1fb8, 2.3.4: what blocked `URLRewrite.hostname`); the
 `REGEX_PATH` rule kind (660ce27e, 2.3.4, used, see the pathType bullet) and the
@@ -915,13 +923,30 @@ replay, the certificate fallback and in-place name change, the SNI races, header
 h2c backends and TCP health checks; unchanged by reading: one-label wildcards (#82), no rule
 priority (#80), no native 500 (#78), per-connection backend selection (#79).
 
+What 2.3.8 changed: its binary and image are built with **AWS-LC instead of ring** (8883af25), the one
+change that needed code here (the tenant-input bullet, and the floor above), and offer the
+`X25519MLKEM768` key exchange that `DEFAULT_GROUPS_LIST` already named (read); two security fixes with no
+controller side, both measured (`unsolicited-upgrade_*`) — a backend's `101` opens a tunnel only when
+the forwarded request asked for an upgrade, where up to 2.3.7 it turned a client connection shared
+between hosts into a tunnel to that backend (cc2a6c1a), and `Upgrade: h2c` is never forwarded nor
+tunnelled (d537c9d4), each refusal a `502` counted in `http.backend.unsolicited_upgrade`; a command
+that fits the main process's channel but, once wrapped, no worker's gets the same `Failure`
+without the workers being closed and forked again (measured, `command-size-limit_*`); listener slots
+leave the accept budget (75537c05); a forked worker whose initial state fails to replay no longer
+starts (read); worker upgrades hand listeners over in batches (verb 76, `ListenerHandoff`, internal,
+never sent), and Basic-auth hashes are stored salted (never set here). `ConfigState`, the router and the
+error texts the agent reads are unchanged between the tags. Measured unchanged on 2.3.8 (records dated
+2026-12-26): everything listed for 2.3.6 above but the metrics wedge, gone since 2.3.7, plus
+`REGEX_PATH`, the hostname verdicts, a killed worker's replacement and frontend changes during a soft
+stop. The e2e and conformance suites have no recorded run on it.
+
 ## Deployment model
 
 Control plane (this repo) and data plane (Sōzu) are **separate processes/containers in one Pod**,
 sharing the command socket via an `emptyDir` volume. Both run as the **same unprivileged uid
 (1000)** so they can share that socket. The Helm chart ([charts/sozu-gateway](charts/sozu-gateway))
 ships both containers, an `IngressClass`, RBAC, and Sōzu's `ConfigMap`. The Sōzu image is used
-as-is (`clevercloud/sozu:2.3.7`) because the release binary is musl-linked.
+as-is (`clevercloud/sozu:2.3.8`) because the release binary is musl-linked.
 
 Releases (`v*` tags) publish the controller image (`ghcr.io/clevercloud/sozu-gateway-controller`)
 and the Helm chart (`oci://ghcr.io/clevercloud/sozu-gateway`) via

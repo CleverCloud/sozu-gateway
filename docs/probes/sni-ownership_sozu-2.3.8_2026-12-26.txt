@@ -1,0 +1,39 @@
+# sni_ownership_probe against a local Sōzu 2.3.8, 2026-12-26
+# Same steps, same certificates served as in the 2.3.6 record; only the handshake totals of the races differ, which
+# depend on the host's load: compare which labels appear. `default(...)`, a handshake the name fell back on, appears
+# in the reversed orders only, never in the translator's.
+# Sōzu: the 2.3.8 release binary, `sozu 2.3.8 () +jemallocator -crypto-ring +crypto-aws-lc-rs`, sha256
+#   f24460cfcf3c7bddd5750a27289b21f22f51baa3b562746810a03a63776f7090, run locally as `sozu start -c <dir>/config.toml` (no container),
+#   a fresh process and socket directory per run.
+# Config: deploy/sozu/config.toml (2 workers, worker_automatic_restart, connect_timeout 2, max_command_buffer_size
+#   1_638_400) with command_socket and pid_file_path moved under <dir> and the two static listeners moved: http
+#   0.0.0.0:8080 -> 0.0.0.0:28580, https 0.0.0.0:8443 -> 0.0.0.0:28543.
+# Probe: crates/sozu-agent/examples/sni_ownership_probe.rs, its client moved to the aws-lc-rs provider, built on the change that moves this
+#   repository to 2.3.8 (sozu-command-lib =2.3.8, `cargo build -p sozu-gw-agent --example sni_ownership_probe`, dev profile, rustc 1.97.0).
+# Env: SOZU_SOCK=<dir>/sozu.sock PROBE_HTTPS=0.0.0.0:28543 PROBE_CONNECT=127.0.0.1:28543, PROBE_ROUNDS unset (40)
+
+== sni ownership probe ==
+victim 2e6f2ec7 (notAfter 2036-06-19), attacker dd3f3e70 (notAfter 2036-09-18)
+-- both claim the name: AddCertificate(victim, ["api.probe"]); AddCertificate(attacker, ["api.probe", "attacker.probe"])
+   applied
+   api.probe: attacker: 6 | attacker.probe: attacker: 6
+-- strip it from the attacker: ReplaceCertificate(same fingerprint -> attacker, ["attacker.probe"])
+   applied
+   api.probe: victim: 6 | attacker.probe: attacker: 6
+-- victim deleted: ReplaceCertificate(same fingerprint -> attacker, ["api.probe", "attacker.probe"]); RemoveCertificate(2e6f2ec7)
+   applied
+   api.probe: attacker: 6 | attacker.probe: attacker: 6
+-- victim back, older: AddCertificate(victim, ["api.probe"]); ReplaceCertificate(same fingerprint -> attacker, ["attacker.probe"])
+   applied
+   api.probe: victim: 6 | attacker.probe: attacker: 6
+-- back to the attacker: applied
+-- only the loser's request: ReplaceCertificate(same fingerprint -> attacker, ["attacker.probe"])
+   applied
+   api.probe: default(1017a1ad): 6
+-- then the winner's: applied
+   api.probe: victim: 6
+-- back to the attacker: applied
+-- race, translator order, 40 rounds: give: AddCertificate(victim, ["api.probe"]); ReplaceCertificate(same fingerprint -> attacker, ["attacker.probe"]); take: ReplaceCertificate(same fingerprint -> attacker, ["api.probe", "attacker.probe"]); RemoveCertificate(2e6f2ec7); 0 batches failed; api.probe served: attacker: 607, victim: 746
+-- race, give reversed, 40 rounds: give: ReplaceCertificate(same fingerprint -> attacker, ["attacker.probe"]); AddCertificate(victim, ["api.probe"]); take: ReplaceCertificate(same fingerprint -> attacker, ["api.probe", "attacker.probe"]); RemoveCertificate(2e6f2ec7); 0 batches failed; api.probe served: attacker: 657, default(1017a1ad): 35, victim: 845
+-- race, take reversed, 40 rounds: give: AddCertificate(victim, ["api.probe"]); ReplaceCertificate(same fingerprint -> attacker, ["attacker.probe"]); take: RemoveCertificate(2e6f2ec7); ReplaceCertificate(same fingerprint -> attacker, ["api.probe", "attacker.probe"]); 0 batches failed; api.probe served: attacker: 661, default(1017a1ad): 35, victim: 882
+-- race, both reversed, 40 rounds: give: ReplaceCertificate(same fingerprint -> attacker, ["attacker.probe"]); AddCertificate(victim, ["api.probe"]); take: RemoveCertificate(2e6f2ec7); ReplaceCertificate(same fingerprint -> attacker, ["api.probe", "attacker.probe"]); 0 batches failed; api.probe served: attacker: 635, default(1017a1ad): 75, victim: 902

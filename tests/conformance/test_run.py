@@ -78,14 +78,14 @@ FAIL
     def test_release_version_replaces_only_the_reported_version(self):
         def pod(*controllers):
             return {"metadata": {"name": "gateway-1"},
-                    "spec": {"containers": [{"name": "sozu", "image": "clevercloud/sozu:2.3.7"}]
+                    "spec": {"containers": [{"name": "sozu", "image": "clevercloud/sozu:2.3.8"}]
                              + [{"name": "controller", "image": image} for image in controllers]}}
         released = "ghcr.io/clevercloud/sozu-gateway-controller:v0.6.0"
         for version in ["v0.6.0", "0.6.0"]:
             identity = run.implementation_identity("a" * 40, [pod(released)], version)
             self.assertEqual(identity["implementation_version"], version)
             self.assertEqual(identity["controller_revision"], "a" * 40)
-            self.assertEqual(identity["sozu_image"], "clevercloud/sozu:2.3.7")
+            self.assertEqual(identity["sozu_image"], "clevercloud/sozu:2.3.8")
         # The version must be the deployed controller's tag, on every Pod.
         for pods in [[pod()], [pod("ghcr.io/clevercloud/sozu-gateway-controller:v0.5.0")],
                      [pod("registry:5000/controller@sha256:" + "c" * 64)], [pod("controller")],

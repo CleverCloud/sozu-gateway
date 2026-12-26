@@ -1,0 +1,67 @@
+# h2c_backend_probe against a local Sōzu 2.3.8, 2026-12-26
+# Same answers as the 2.3.6 record, line for line but for the ports.
+# Sōzu: the 2.3.8 release binary, `sozu 2.3.8 () +jemallocator -crypto-ring +crypto-aws-lc-rs`, sha256
+#   f24460cfcf3c7bddd5750a27289b21f22f51baa3b562746810a03a63776f7090, run locally as `sozu start -c <dir>/config.toml` (no container),
+#   a fresh process and socket directory per run.
+# Config: deploy/sozu/config.toml (2 workers, worker_automatic_restart, connect_timeout 2, max_command_buffer_size
+#   1_638_400) with command_socket and pid_file_path moved under <dir> and the two static listeners moved: http
+#   0.0.0.0:8080 -> 0.0.0.0:28580, https 0.0.0.0:8443 -> 0.0.0.0:28543.
+# Probe: crates/sozu-agent/examples/h2c_backend_probe.rs, unchanged in what it asks, built on the change that moves this
+#   repository to 2.3.8 (sozu-command-lib =2.3.8, `cargo build -p sozu-gw-agent --example h2c_backend_probe`, dev profile, rustc 1.97.0).
+# Env: SOZU_SOCK=<dir>/sozu.sock PROBE_HTTP=0.0.0.0:28580 PROBE_HTTPS=0.0.0.0:28543 PROBE_DIAL_HTTP=127.0.0.1:28580
+#   PROBE_DIAL_HTTPS=127.0.0.1:28543 PROBE_BACKEND_H2C=127.0.0.1:28591 PROBE_BACKEND_DUAL=127.0.0.1:28592
+#   PROBE_BACKEND_H1=127.0.0.1:28593. Client: curl 8.5.0.
+
+== h2c backend probe ==
+
+## http2 unset: what every cluster got before appProtocol was read
+emitted: ADD_CLUSTER probe.app.80 http2=None, ADD_CLUSTER probe.h1.80 http2=None, ADD_CLUSTER probe.ws.80 http2=None, ADD_BACKEND, ADD_BACKEND, ADD_BACKEND, ADD_CERTIFICATE, ADD_HTTPS_FRONTEND, ADD_HTTP_FRONTEND, ADD_HTTP_FRONTEND, ADD_HTTP_FRONTEND
+  HTTPS listener, HTTP/1.1 client: http_version=1.1 status=502 | 502 Bad Gateway
+    backend: h2c-only backend conn 1: not HTTP/2, closed: "GET /unset/https-h1 HTTP/1.1"
+  HTTPS listener, HTTP/2 client (ALPN h2): http_version=2 status=502 | 502 Bad Gateway
+    backend: h2c-only backend conn 2: not HTTP/2, closed: "GET /unset/https-h2 HTTP/1.1"
+  HTTP listener, HTTP/1.1 client: http_version=1.1 status=502 | 502 Bad Gateway
+    backend: h2c-only backend conn 3: not HTTP/2, closed: "GET /unset/http-h1 HTTP/1.1"
+  HTTP listener, HTTP/2 prior knowledge (h2c): http_version=0 status=000 curl_exit=56 (curl: (56) Remote peer returned unexpected data while we expected SETTINGS frame.  Perhaps, peer does not support HTTP/2 properly.)
+  HTTP listener, HTTP/1.1 client to an HTTP/1.1-only backend: http_version=1.1 status=200 | http1-only backend answered over HTTP/1.1
+    backend: http1-only backend conn 1: HTTP/1.1 "GET /unset/h1-only HTTP/1.1" -> 200
+  HTTP listener, WebSocket upgrade (ws.example.com): "HTTP/1.1 101 Switching Protocols", tunnel echoed "ping-through-tunnel"
+    backend: h2c+upgrade backend conn 1: HTTP/1.1 "GET /ws HTTP/1.1" with Upgrade: websocket -> 101, echo
+
+## http2 = true: a Service port declaring kubernetes.io/h2c
+emitted: ADD_CLUSTER probe.app.80 http2=Some(true), ADD_CLUSTER probe.h1.80 http2=Some(true), ADD_CLUSTER probe.ws.80 http2=Some(true)
+  HTTPS listener, HTTP/1.1 client: http_version=1.1 status=200 | h2c-only backend answered over HTTP/2.0: GET /set/https-h1
+    backend: h2c-only backend conn 4: HTTP/2 connection preface
+    backend: h2c-only backend conn 4 stream 1: HTTP/2.0 GET /set/https-h1 :scheme=https :authority=app.example.com:28543 upgrade/connection headers: none
+  HTTPS listener, HTTP/2 client (ALPN h2): http_version=2 status=200 | h2c-only backend answered over HTTP/2.0: GET /set/https-h2
+    backend: h2c-only backend conn 5: HTTP/2 connection preface
+    backend: h2c-only backend conn 5 stream 1: HTTP/2.0 GET /set/https-h2 :scheme=https :authority=app.example.com:28543 upgrade/connection headers: none
+  HTTP listener, HTTP/1.1 client: http_version=1.1 status=200 | h2c-only backend answered over HTTP/2.0: GET /set/http-h1
+    backend: h2c-only backend conn 6: HTTP/2 connection preface
+    backend: h2c-only backend conn 6 stream 1: HTTP/2.0 GET /set/http-h1 :scheme=http :authority=app.example.com:28580 upgrade/connection headers: none
+  HTTP listener, HTTP/2 prior knowledge (h2c): http_version=0 status=000 curl_exit=56 (curl: (56) Remote peer returned unexpected data while we expected SETTINGS frame.  Perhaps, peer does not support HTTP/2 properly.)
+  HTTP listener, HTTP/1.1 client to an HTTP/1.1-only backend: http_version=1.1 status=503 | 503 Service Unavailable
+    backend: http1-only backend conn 2: HTTP/2 preface, closed (speaks HTTP/1.1 only)
+    backend: http1-only backend conn 3: HTTP/2 preface, closed (speaks HTTP/1.1 only)
+    backend: http1-only backend conn 4: HTTP/2 preface, closed (speaks HTTP/1.1 only)
+    backend: http1-only backend conn 5: HTTP/2 preface, closed (speaks HTTP/1.1 only)
+    backend: http1-only backend conn 6: HTTP/2 preface, closed (speaks HTTP/1.1 only)
+  HTTP listener, WebSocket upgrade (ws.example.com): "HTTP/1.1 200 FromH2", no tunnel
+    backend: h2c+upgrade backend conn 2: HTTP/2 connection preface
+    backend: h2c+upgrade backend conn 2 stream 1: HTTP/2.0 GET /ws :scheme=http :authority=ws.example.com upgrade/connection headers: none
+
+## http2 unset again: the appProtocol removed from the Service port
+emitted: ADD_CLUSTER probe.app.80 http2=None, ADD_CLUSTER probe.h1.80 http2=None, ADD_CLUSTER probe.ws.80 http2=None
+  HTTPS listener, HTTP/1.1 client: http_version=1.1 status=502 | 502 Bad Gateway
+    backend: h2c-only backend conn 7: not HTTP/2, closed: "GET /unset-again/https-h1 HTTP/1.1"
+  HTTPS listener, HTTP/2 client (ALPN h2): http_version=2 status=502 | 502 Bad Gateway
+    backend: h2c-only backend conn 8: not HTTP/2, closed: "GET /unset-again/https-h2 HTTP/1.1"
+  HTTP listener, HTTP/1.1 client: http_version=1.1 status=502 | 502 Bad Gateway
+    backend: h2c-only backend conn 9: not HTTP/2, closed: "GET /unset-again/http-h1 HTTP/1.1"
+  HTTP listener, HTTP/2 prior knowledge (h2c): http_version=0 status=000 curl_exit=56 (curl: (56) Remote peer returned unexpected data while we expected SETTINGS frame.  Perhaps, peer does not support HTTP/2 properly.)
+  HTTP listener, HTTP/1.1 client to an HTTP/1.1-only backend: http_version=1.1 status=200 | http1-only backend answered over HTTP/1.1
+    backend: http1-only backend conn 7: HTTP/1.1 "GET /unset-again/h1-only HTTP/1.1" -> 200
+  HTTP listener, WebSocket upgrade (ws.example.com): "HTTP/1.1 101 Switching Protocols", tunnel echoed "ping-through-tunnel"
+    backend: h2c+upgrade backend conn 3: HTTP/1.1 "GET /ws HTTP/1.1" with Upgrade: websocket -> 101, echo
+
+cleanup: 11 requests applied

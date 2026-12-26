@@ -4,6 +4,103 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## Sōzu 2.3.8
+
+The controller now links `sozu-command-lib` 2.3.8 and the chart defaults to
+`clevercloud/sozu:2.3.8` (was 2.3.7). The IR and the persisted shadow format
+are unchanged. Changing the image rolls the gateway Pods, each of which starts
+both containers afresh; keep at least two replicas.
+
+**Upgrade for the security fixes.** Up to 2.3.7 a backend that answers `101
+Switching Protocols` to a request that never asked for an upgrade turns the
+client connection into a tunnel to itself: where a CDN, a load balancer or a
+corporate proxy in front of the gateway sends several hosts' or users' requests
+over one HTTP/1.1 connection, that backend receives the ones that follow,
+whatever their host. An `Upgrade: h2c` accepted by a backend opens the same
+tunnel, past every path rule and header edit. 2.3.8 refuses both with a `502`
+([measured](probes/unsolicited-upgrade_sozu-2.3.8_2026-12-26.txt)), counts them
+in `sozu_http_backend_unsolicited_upgrade`, and leaves WebSocket upgrades as
+they were. Nothing in the controller or the chart protects a gateway kept on an
+older image.
+
+### Before upgrading: check the RSA keys
+
+Sōzu's image is built with AWS-LC as of 2.3.8, where it used ring, and the two
+do not load the same private keys. AWS-LC refuses an RSA key whose modulus is 2047 bits
+long (two 1024-bit primes whose product falls one bit short), and one whose
+private values are inconsistent (`RSA_check_key`); ring does not check them all,
+so 2.3.7 can be serving either kind today (measured with a wrong private
+exponent). **A host served with such a key loses HTTPS**: the controller loads
+keys with AWS-LC too, so it reports the Secret (`InvalidCertificate`) and
+programs neither the certificate nor the host's HTTPS frontend and HTTP→HTTPS
+redirect, while plain HTTP and every other host keep working. Reissue those
+certificates before upgrading. This lists the RSA keys that `openssl` finds
+inconsistent or shorter than 2048 bits, by name and size:
+
+```sh
+kubectl get secret -A --field-selector type=kubernetes.io/tls -o json \
+  | jq -r '.items[] | "\(.metadata.namespace)/\(.metadata.name) \(.data["tls.key"])"' \
+  | while read -r name key; do
+      pem=$(printf %s "$key" | base64 -d)
+      bits=$(printf '%s\n' "$pem" | openssl rsa -noout -text 2>/dev/null \
+        | sed -n 's/^.*Private-Key: (\([0-9]*\) bit.*/\1/p')
+      [ -n "$bits" ] || continue   # not an RSA key
+      if [ "$bits" -lt 2048 ] || ! printf '%s\n' "$pem" | openssl rsa -noout -check 2>&1 | grep -q 'key ok'
+      then echo "$name $bits"; fi
+    done
+```
+
+In exchange ECDSA P-521 keys, RSA keys with a public exponent below 65537 or of
+any size from 2048 to 8192 bits, and ML-DSA keys now load; a Secret reported
+until now for such a key gets its HTTPS frontend on the first reconcile
+([both providers measured](probes/certificate-keys_sozu-2.3.8_2026-12-26.txt)).
+
+### Both containers move together
+
+- **An older Sōzu under this controller**: the controller admits the keys above,
+  ring refuses them, and since translation is all-or-nothing one such Secret,
+  in any namespace, fails every reconcile of the instance. The chart therefore
+  [refuses an image older than 2.3.8](#the-chart-refuses-a-sōzu-image-older-than-238),
+  where its floor was 2.3.4. `helm upgrade --reuse-values`, or a values file
+  that pins `image.sozu.tag`, keeps the old tag and now fails before anything
+  is applied: use `--reset-then-reuse-values` in its place and drop the pin, or
+  move it with `--set-string image.sozu.tag=2.3.8`.
+- **Sōzu 2.3.8 under an older controller** fails the same way on the keys
+  AWS-LC refuses: do not move the image alone.
+- **A Sōzu you build yourself** must use the same provider: `sozu --version`
+  shows `+crypto-aws-lc-rs` and `-crypto-ring`. The chart cannot check it.
+- To downgrade, move both images back together, [as for any
+  downgrade](#downgrading-the-controller).
+
+### What else changes
+
+- **The controller's own TLS client** (to the apiserver) uses AWS-LC as well,
+  the one provider the controller is now built with. Nothing to configure.
+- **Building from source** compiles AWS-LC and needs a C compiler, as ring did,
+  and still `protoc`.
+- **HTTPS listeners offer the post-quantum key exchange `X25519MLKEM768`**
+  besides the groups they had (upstream changelog); the client's order decides,
+  so one that does not offer it sees no difference.
+- **A backend's response head reaches an HTTP/1.1 client only once Sōzu has all
+  of it** (upstream changelog).
+- **A command at the exact size limit no longer restarts the workers.** One
+  that fits the main process's channel but not a worker's still fails, but
+  through 2.3.7 Sōzu also closed and forked every worker, again at each retry
+  ([measured](probes/command-size-limit_sozu-2.3.8_2026-12-26.txt)).
+
+### What does not change
+
+Re-measured on 2.3.8 with a local binary (records
+`docs/probes/*_sozu-2.3.8_2026-12-26.txt`): owner eviction, the failed-batch
+replay, the certificate rotation fallback and in-place name changes, the SNI
+ownership races, header predicates, `REGEX_PATH` rules, hostname verdicts,
+rewrites and redirects, h2c backends, TCP health checks, the per-cluster metrics
+limits, TCP half-close, a killed worker's replacement and a soft stop. The e2e
+and conformance suites have not been run on 2.3.8 yet; the results in
+[E2E-RESULTS](E2E-RESULTS.md) are those of earlier versions.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The
@@ -899,14 +996,17 @@ binding are deleted.
 Nothing is persisted differently: downgrading the controller needs no Sōzu restart, and the older
 build ignores `retry` again.
 
-## The chart refuses a Sōzu image older than 2.3.4
+## The chart refuses a Sōzu image older than 2.3.8
 
 The render now fails, whatever else is set, when `image.sozu.tag` names a
-Sōzu release below 2.3.4. It used to fail only with `sozu.h2cPriorKnowledge`
+Sōzu release below 2.3.8. It used to fail only with `sozu.h2cPriorKnowledge`
 on, and an older image was otherwise deployed under a controller that cannot
 drive it.
 
-**Why.** Since [path rules match the path without its query
+**Why.** The controller admits the certificate keys Sōzu 2.3.8 loads, some of
+which an older data plane refuses, so one such TLS Secret fails every reconcile
+([Sōzu 2.3.8](#sōzu-238)). Below 2.3.4 the
+first compiled path does too: since [path rules match the path without its query
 string](#path-rules-match-the-path-without-its-query-string), the controller
 sends every `Exact` path, every `Prefix` path but the root `/`, and every
 HTTPRoute `RegularExpression` path as a `REGEX_PATH` rule, which Sōzu added in
@@ -924,11 +1024,11 @@ values in place of the new chart's, `image.sozu.tag` included, and every chart
 released up to v0.5.0 defaulted to Sōzu 2.1 or 2.2 (2.2.0 for v0.3.x, 2.2.1 for
 v0.4.0 and v0.5.0). Such an upgrade would keep that image and stall; it now
 fails before anything is applied, with a message that names the flag. So does an
-upgrade whose own values pin the tag below 2.3.4, which earlier notes here told
+upgrade whose own values pin the tag below 2.3.8, which earlier notes here told
 `--reuse-values` users to do.
 
 **What to do.** If the upgrade fails with `image.sozu.tag is "2.2.1", but this
-chart needs Sōzu 2.3.4 or later`, nothing was applied. Upgrade again with
+chart needs Sōzu 2.3.8 or later`, nothing was applied. Upgrade again with
 `--reset-then-reuse-values` (Helm 3.14+): it starts from the new chart's values
 and puts only the values you set yourself on top. Use it in place of
 `--reuse-values`, not beside it: Helm ignores it when `--reuse-values` is given
@@ -944,14 +1044,14 @@ If what you set yourself pins `image.sozu.tag`, move it to the release the new
 chart names (`--set-string image.sozu.tag=…`) or drop the pin.
 
 **What is checked.** The tag is read without a leading `v` and before an
-`@sha256:…` digest (`2.3.7@sha256:…` is how this chart pins Sōzu by digest),
-and only up to its third number: `v2.3.3`, `2.3.3-rc.1` and `2.2.1@sha256:…`
-are refused, `2.3.4`, `2.3.7@sha256:…` and `2.10.0` accepted. What follows that
-number is not weighed, so a suffix on 2.3.4 itself passes (`2.3.4-rc.1` reads
-as 2.3.4; Sōzu's release workflow pushes no image for a release candidate). A
+`@sha256:…` digest (`2.3.8@sha256:…` is how this chart pins Sōzu by digest),
+and only up to its third number: `v2.3.7`, `2.3.7-rc.1` and `2.2.1@sha256:…`
+are refused, `2.3.8`, `2.3.8@sha256:…` and `2.10.0` accepted. What follows that
+number is not weighed, so a suffix on 2.3.8 itself passes (`2.3.8-rc.1` reads
+as 2.3.8; Sōzu's release workflow pushes no image for a release candidate). A
 tag that names no version (`latest`, a commit SHA such as the ones
 `clevercloud/sozu` publishes for branch builds, a build of your own) is taken
-on trust: the chart cannot tell what it holds, so make sure it is 2.3.4 or
+on trust: the chart cannot tell what it holds, so make sure it is 2.3.8 or
 later. There is no switch to turn the check off: the controller cannot drive an
 older Sōzu.
 
@@ -1318,8 +1418,8 @@ those routes' frontends again on its first reconcile.
 
 ## Sōzu 2.3.7
 
-The chart deploys Sōzu 2.3.7 and the controller links the matching command library.
-If you pin the image or use Helm’s `--reuse-values`, set `--set-string image.sozu.tag=2.3.7` when upgrading. Building the controller from source requires Rust 1.95.0. The upstream command protobuf schema is identical to 2.3.6.
+The chart deployed Sōzu 2.3.7 and the controller linked the matching command library, until
+[Sōzu 2.3.8](#sōzu-238). Building the controller from source requires Rust 1.95.0. The upstream command protobuf schema is identical to 2.3.6.
 
 ## Path rules match the path without its query string
 
@@ -1589,9 +1689,9 @@ What it costs:
   source). The new gateway Pods would crash-loop: a rolling upgrade stalls on
   the first one while the old ones keep serving (one whose Sōzu restarts reads
   the same ConfigMap and fails too), and a fresh install never gets one Ready.
-  The render fails when `image.sozu.tag` is a version below 2.3.4, one pinned
+  The render fails when `image.sozu.tag` is a version below 2.3.8, one pinned
   by digest (`2.3.2@sha256:…`) included, and since the [chart-wide
-  floor](#the-chart-refuses-a-sōzu-image-older-than-234) whatever this value. A
+  floor](#the-chart-refuses-a-sōzu-image-older-than-238) whatever this value. A
   tag that names no version (`latest`) is not checked: do not combine one that
   may point below 2.3.4 with this value.
 - Sōzu wants a `buffer_size` of at least 16 393 bytes on such a listener (read
@@ -2348,10 +2448,10 @@ which `sozu top` switches on at runtime, one cluster grows with its backends.
 Scrapes now ask for process-level metrics only
 ([measured](probes/metrics-no-clusters_sozu-2.2.1_2026-09-23.txt)).
 
-**On Sōzu 2.3.7**, the image the chart now ships, a worker no longer wedges: it
-logs one error, drops an answer larger than the buffer and keeps serving (read
-in the 2.3.7 changelog and source, measured once on a local binary with the
-2.3.6 record's settings, not recorded under [probes](probes/)). The per-cluster
+**Since Sōzu 2.3.7** a worker no longer wedges: it logs one error, drops an
+answer larger than the buffer and keeps serving
+([measured](probes/metrics-no-clusters_sozu-2.3.8_2026-12-26.txt) on 2.3.7 and
+2.3.8 with the 2.3.6 record's settings). The per-cluster
 scrape still breaks as the gateway grows, in two steps. First the merged answer
 of every worker outgrows the buffer: the main process refuses to send it and
 the scrape answers `503` (the refusal measured, the `503` read in the
@@ -2921,7 +3021,7 @@ Two known limits, neither of which the chart can fix on its own:
   (1 638 400 bytes) is rejected by Sōzu, which closes the connection instead of
   answering. Large clusters will see scrapes fail deterministically. (Worse,
   through Sōzu 2.3.6 a single worker's share over that limit wedged the worker;
-  on 2.3.7 the worker drops it and the scrape silently lacks that worker's
+  since 2.3.7 the worker drops it and the scrape silently lacks that worker's
   series — see [the entry above](#metrics-exports-proxy-wide-sōzu-series-only),
   which made the per-cluster query opt-in.)
 
@@ -2932,10 +3032,9 @@ status codes. Note what it was *not* good for on Sōzu 2.2.x:
 Sōzu's passive circuit breaker trips, and 2.2.x arms it only on a *refused*
 connection, so a backend that has gone silent is still counted available. From
 2.3.0 an HTTP connect timeout counts as a failure too, and repeated timeouts
-mark a silent backend down. Behind a TCPRoute that holds only from 2.3.7, the
-chart's image, which charges a TCP connect timeout to the backend the same way
-(read in the upstream changelog, measured once on a local binary, not recorded
-under [probes](probes/)); through 2.3.6 a silent TCPRoute backend was never
+mark a silent backend down. Behind a TCPRoute that holds only from 2.3.7,
+which charges a TCP connect timeout to the backend the same way
+([measured](probes/health-check_sozu-2.3.8_2026-12-26.txt) on 2.3.8); through 2.3.6 a silent TCPRoute backend was never
 marked down.
 ## The backend connect timeout drops to 2 seconds
 
