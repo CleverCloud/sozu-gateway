@@ -470,6 +470,20 @@ where
     });
 }
 
+/// Exit when the thread that owns the command socket ends. It only ever ends by
+/// a panic, and nothing restarts it: every apply and probe would fail for the
+/// rest of the process's life while `/healthz` and the latched `/readyz` stay
+/// green, the routes frozen as pods move. Fail fast, as for a watch stream. A
+/// task of its own rather than an arm of the main loop, so that neither the
+/// startup waits nor a reconcile in progress delays it.
+fn exit_when_worker_ends(agent: SozuAgentHandle) {
+    tokio::spawn(async move {
+        agent.worker_ended().await;
+        error!("sozu-agent worker thread ended unexpectedly; exiting for restart");
+        std::process::exit(1);
+    });
+}
+
 /// Should an EndpointSlice event wake the reconcile loop? Only when its
 /// Service (`kubernetes.io/service-name` label + namespace) is one the last
 /// build referenced — resolved or not. Endpoint churn from unrelated
@@ -1467,6 +1481,7 @@ async fn main() -> Result<()> {
         return run_provisioner(&args, path, client, ops_client, ready).await;
     }
     let agent = SozuAgentHandle::spawn(&args.socket).context("spawn sozu-agent")?;
+    exit_when_worker_ends(agent.clone());
 
     // Optional Prometheus `/metrics`: each scrape pulls Sōzu's aggregated
     // metrics over the same command socket and renders them. Best-effort and
