@@ -20,8 +20,8 @@ end-to-end checks have no recorded run yet.
 Tasks are run with [`just`](https://github.com/casey/just) (`just` with no args lists them):
 
 ```bash
-just build          # cargo build --workspace
-just test           # cargo test --workspace (unit + golden/snapshot tests)
+just build          # cargo build --locked --workspace
+just test           # cargo test --locked --workspace (unit + golden/snapshot tests)
 just lint           # cargo fmt --check + clippy -D warnings (the CI gate)
 just fmt            # cargo fmt (write)
 just image          # docker build the controller image

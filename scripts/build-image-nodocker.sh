@@ -7,7 +7,7 @@
 # the same path, entrypoint and uid, so what runs on the cluster is what the
 # Dockerfile would have produced.
 #
-#   cargo build --release -p sozu-gw-controller
+#   cargo build --locked --release -p sozu-gw-controller
 #   eval "$(bash scripts/build-image-nodocker.sh | tail -2)"   # exports IMAGE + DIGEST
 #   bash scripts/e2e.sh                                        # ensure_image skips docker
 #

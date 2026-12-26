@@ -19,13 +19,18 @@ default:
 # Build + test.
 all: build test
 
+# `--locked` here and below: Cargo.lock holds the crate versions Sōzu validates
+# tenant input with, so a lock that no longer matches the manifests fails the
+# recipe instead of being re-resolved silently. After editing a Cargo.toml, run
+# `cargo check` and commit the updated lock with it.
+
 # Build the whole workspace.
 build:
-    cargo build --workspace
+    cargo build --locked --workspace
 
 # Unit + golden/snapshot tests.
 test:
-    cargo test --workspace
+    cargo test --locked --workspace
 
 # CI gate: fmt check + clippy -D warnings.
 lint: fmt-check clippy
@@ -40,7 +45,7 @@ fmt-check:
 
 # Clippy with warnings denied.
 clippy:
-    cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy --locked --workspace --all-targets -- -D warnings
 
 # Build the controller container image ({{IMAGE}}:{{TAG}}).
 image:

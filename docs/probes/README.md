@@ -19,8 +19,8 @@ it. Build an image carrying both the controller and the probe, install the chart
 with it, and exec:
 
 ```sh
-cargo build --release -p sozu-gw-controller
-cargo build --release -p sozu-gw-agent --example rewrite_redirect_probe
+cargo build --locked --release -p sozu-gw-controller
+cargo build --locked --release -p sozu-gw-agent --example rewrite_redirect_probe
 
 # any image build that lands both binaries in /usr/local/bin works;
 # scripts/build-image-nodocker.sh does the controller half without docker

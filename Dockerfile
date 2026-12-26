@@ -8,7 +8,10 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
-RUN cargo build --release -p sozu-gw-controller \
+# --locked: the builder checks tenant input with the crate versions Sōzu uses,
+# which Cargo.lock holds. Fail on a stale lock rather than ship another
+# resolution.
+RUN cargo build --locked --release -p sozu-gw-controller \
     && strip target/release/sozu-gw-controller
 
 FROM debian:bookworm-slim
