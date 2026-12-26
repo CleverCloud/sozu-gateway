@@ -30,8 +30,8 @@
 //! API defines are ours, and one we no longer want is removed. Every write
 //! carries the `resourceVersion` it was merged against, so it cannot land on a
 //! newer version and drop what that version added; a conflict is merged again
-//! from a fresh read (by the route and GatewayClass writers at once, by the
-//! next pass for the Gateway).
+//! from a fresh read, at most three attempts in all (by the next pass for a
+//! ListenerSet).
 //!
 //! The route writer is generic over the route kind. Every Gateway API route
 //! carries the same `status.parents[]` shape, but kopium generates a separate
@@ -1106,93 +1106,110 @@ async fn write_gateway(
 ) -> Result<(), kube::Error> {
     let addresses = status_addresses(&gw.requested_addresses, published.addresses());
     let api = raw_api::<Gateway>(client, Some(&gw.namespace));
-    let current = api.get(&gw.name).await?;
-    if current.metadata.uid != gw.uid {
-        // A Gateway recreated after the build belongs to a different worker.
-        // Its name alone must not inherit the previous instance's addresses.
-        return Ok(());
+    let mut conflicts = 0;
+    loop {
+        let current = api.get(&gw.name).await?;
+        if current.metadata.uid != gw.uid {
+            // A Gateway recreated after the build belongs to a different worker.
+            // Its name alone must not inherit the previous instance's addresses.
+            return Ok(());
+        }
+        if current.metadata.generation != gw.generation {
+            // The spec moved on after the build. Stamping this result with the
+            // live generation would declare a spec observed (and programmed) that
+            // no build has seen; the watch event for that change brings the
+            // reconcile that reports it. `status.addresses` waits with the
+            // conditions: it is published by that same reconcile, so a reflector
+            // lagging the apiserver holds it back until its watch catches up. The
+            // `resourceVersion` precondition below closes the same window between
+            // this read and the patch.
+            debug!(
+                namespace = %gw.namespace,
+                name = %gw.name,
+                built = ?gw.generation,
+                live = ?current.metadata.generation,
+                "Gateway status deferred: its spec changed since the build"
+            );
+            return Ok(());
+        }
+        let status = current.data.get("status");
+        let cur = raw_list(status, "conditions");
+        let desired = build_gateway_conditions(gw, &current, published);
+        let listeners = build_listeners_status(gw, &current);
+        // Publish the LoadBalancer address into the Gateway's status (what
+        // external-dns's gateway-httproute source reads), at most the sixteen the
+        // CRD admits (`status_addresses`). Skipped when there is no address yet.
+        // Scope alone cannot attribute an old address to a previous instance;
+        // preserve it while Programmed=False signals the pending state.
+        let addresses_unchanged =
+            addresses.is_empty() || list_unchanged(raw_list(status, "addresses"), &addresses);
+        let listeners_unchanged = list_unchanged(raw_list(status, "listeners"), &listeners);
+        // Both condition lists, the Gateway's and each listener's, are merged ones
+        // that carry other controllers' conditions as read: only ours can differ,
+        // so a foreign write alone never makes this pass patch.
+        let conditions_unchanged = cur == Some(desired.as_slice());
+        // Absent reads as 0, which is what it means (the conformance suite reads it
+        // so too). Comparing it with `None` instead would re-patch on every pass
+        // against a Gateway CRD older than the field, which prunes it: the count
+        // goes out with the next write that has a reason of its own.
+        let attached_unchanged = attached_listener_sets.is_none_or(|count| {
+            status
+                .and_then(|s| s.get("attachedListenerSets"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                == i64::from(count)
+        });
+        if conditions_unchanged && addresses_unchanged && listeners_unchanged && attached_unchanged
+        {
+            return Ok(());
+        }
+        crowded_out(GATEWAY_CONDITIONS, &desired, "status.conditions")?;
+        for listener in &listeners {
+            crowded_out(
+                LISTENER_CONDITIONS,
+                &listener.conditions,
+                &format!("the conditions of listener {}", listener.name),
+            )?;
+        }
+        let mut status = serde_json::Map::new();
+        status.insert("conditions".to_string(), json!(desired));
+        status.insert("listeners".to_string(), json!(listeners));
+        if !addresses.is_empty() {
+            status.insert("addresses".to_string(), json!(addresses));
+        }
+        if let Some(count) = attached_listener_sets {
+            status.insert("attachedListenerSets".to_string(), json!(count));
+        }
+        let uid = current.metadata.uid.as_ref().ok_or_else(|| {
+            kube::Error::Service(Box::new(std::io::Error::other("Gateway has no UID")))
+        })?;
+        let version = current.metadata.resource_version.as_ref().ok_or_else(|| {
+            kube::Error::Service(Box::new(std::io::Error::other(
+                "Gateway has no resourceVersion",
+            )))
+        })?;
+        let patch = json!({
+            "metadata": { "uid": uid, "resourceVersion": version },
+            "status": status,
+        });
+        match api
+            .patch_status(&gw.name, &PatchParams::default(), &Patch::Merge(&patch))
+            .await
+        {
+            Err(kube::Error::Api(error)) if error.code == 409 && conflicts < 2 => {
+                conflicts += 1;
+                // Someone wrote between GET and PATCH — most often another
+                // replica, writing this same status. Re-read, check again that
+                // the build still describes this Gateway, and merge again,
+                // with at most three attempts in all.
+            }
+            Err(error) => return Err(error),
+            Ok(_) => {
+                debug!(namespace = %gw.namespace, name = %gw.name, "Gateway status updated");
+                return Ok(());
+            }
+        }
     }
-    if current.metadata.generation != gw.generation {
-        // The spec moved on after the build. Stamping this result with the
-        // live generation would declare a spec observed (and programmed) that
-        // no build has seen; the watch event for that change brings the
-        // reconcile that reports it. `status.addresses` waits with the
-        // conditions: it is published by that same reconcile, so a reflector
-        // lagging the apiserver holds it back until its watch catches up. The
-        // `resourceVersion` precondition below closes the same window between
-        // this read and the patch.
-        debug!(
-            namespace = %gw.namespace,
-            name = %gw.name,
-            built = ?gw.generation,
-            live = ?current.metadata.generation,
-            "Gateway status deferred: its spec changed since the build"
-        );
-        return Ok(());
-    }
-    let status = current.data.get("status");
-    let cur = raw_list(status, "conditions");
-    let desired = build_gateway_conditions(gw, &current, published);
-    let listeners = build_listeners_status(gw, &current);
-    // Publish the LoadBalancer address into the Gateway's status (what
-    // external-dns's gateway-httproute source reads), at most the sixteen the
-    // CRD admits (`status_addresses`). Skipped when there is no address yet.
-    // Scope alone cannot attribute an old address to a previous instance;
-    // preserve it while Programmed=False signals the pending state.
-    let addresses_unchanged =
-        addresses.is_empty() || list_unchanged(raw_list(status, "addresses"), &addresses);
-    let listeners_unchanged = list_unchanged(raw_list(status, "listeners"), &listeners);
-    // Both condition lists, the Gateway's and each listener's, are merged ones
-    // that carry other controllers' conditions as read: only ours can differ,
-    // so a foreign write alone never makes this pass patch.
-    let conditions_unchanged = cur == Some(desired.as_slice());
-    // Absent reads as 0, which is what it means (the conformance suite reads it
-    // so too). Comparing it with `None` instead would re-patch on every pass
-    // against a Gateway CRD older than the field, which prunes it: the count
-    // goes out with the next write that has a reason of its own.
-    let attached_unchanged = attached_listener_sets.is_none_or(|count| {
-        status
-            .and_then(|s| s.get("attachedListenerSets"))
-            .and_then(Value::as_i64)
-            .unwrap_or(0)
-            == i64::from(count)
-    });
-    if conditions_unchanged && addresses_unchanged && listeners_unchanged && attached_unchanged {
-        return Ok(());
-    }
-    crowded_out(GATEWAY_CONDITIONS, &desired, "status.conditions")?;
-    for listener in &listeners {
-        crowded_out(
-            LISTENER_CONDITIONS,
-            &listener.conditions,
-            &format!("the conditions of listener {}", listener.name),
-        )?;
-    }
-    let mut status = serde_json::Map::new();
-    status.insert("conditions".to_string(), json!(desired));
-    status.insert("listeners".to_string(), json!(listeners));
-    if !addresses.is_empty() {
-        status.insert("addresses".to_string(), json!(addresses));
-    }
-    if let Some(count) = attached_listener_sets {
-        status.insert("attachedListenerSets".to_string(), json!(count));
-    }
-    let uid = current.metadata.uid.as_ref().ok_or_else(|| {
-        kube::Error::Service(Box::new(std::io::Error::other("Gateway has no UID")))
-    })?;
-    let version = current.metadata.resource_version.as_ref().ok_or_else(|| {
-        kube::Error::Service(Box::new(std::io::Error::other(
-            "Gateway has no resourceVersion",
-        )))
-    })?;
-    let patch = json!({
-        "metadata": { "uid": uid, "resourceVersion": version },
-        "status": status,
-    });
-    api.patch_status(&gw.name, &PatchParams::default(), &Patch::Merge(&patch))
-        .await?;
-    debug!(namespace = %gw.namespace, name = %gw.name, "Gateway status updated");
-    Ok(())
 }
 
 /// What the publish Service can contribute to `status.addresses` right now.
@@ -4654,11 +4671,57 @@ mod tests {
         assert_eq!(state.object, replacement);
     }
 
+    /// Every replica of an instance writes the same Gateway status: the one that
+    /// loses the race reads what the other wrote, finds it is what it wants, and
+    /// ends there, with nothing to warn about.
+    #[tokio::test]
+    async fn concurrent_gateway_status_writers_settle_on_one_write() {
+        let (client, state) = mock_client(current_gateway(), true, false);
+        let (gateway, published) = (gateway_result(), pending());
+        let (x, y) = tokio::join!(
+            write_gateway(&client, &gateway, &published, None),
+            write_gateway(&client, &gateway, &published, None),
+        );
+        x.unwrap();
+        y.unwrap();
+        let state = state.lock().unwrap();
+        assert_eq!((state.gets, state.patches, state.conflicts), (3, 2, 1));
+    }
+
+    /// A conflict with another writer merges again from a fresh read, so what
+    /// that writer added is kept.
+    #[tokio::test]
+    async fn a_gateway_status_conflict_merges_what_the_other_writer_added() {
+        let mut newer = current_gateway();
+        newer["metadata"]["resourceVersion"] = json!("2");
+        newer["status"]["conditions"] = json!([foreign_condition("example.net/Policy", 1)]);
+        let (client, state) = mock_client(current_gateway(), false, false);
+        state.lock().unwrap().replace_before_patch = Some(newer);
+        write_gateway(&client, &gateway_result(), &pending(), None)
+            .await
+            .unwrap();
+        let state = state.lock().unwrap();
+        assert_eq!((state.gets, state.patches, state.conflicts), (2, 2, 1));
+        let conditions = state.object["status"]["conditions"].as_array().unwrap();
+        assert!(conditions.contains(&foreign_condition("example.net/Policy", 1)));
+        assert!(conditions.iter().any(|c| c["type"] == "Programmed"));
+    }
+
+    #[tokio::test]
+    async fn gateway_status_conflicts_are_bounded() {
+        let (client, state) = mock_client(current_gateway(), false, true);
+        let result = write_gateway(&client, &gateway_result(), &pending(), None).await;
+        assert!(matches!(result, Err(kube::Error::Api(error)) if error.code == 409));
+        let state = state.lock().unwrap();
+        assert_eq!((state.gets, state.patches), (3, 3));
+    }
+
     #[tokio::test]
     async fn gateway_status_patch_cannot_overwrite_a_replacement_or_concurrent_update() {
         for next_uid in ["gateway-replacement", "gateway-original"] {
             // A replacement or a spec change landing between the read and the
-            // patch: the precondition, not the read-time checks, refuses it.
+            // patch: the precondition refuses the write, and the read that
+            // follows the conflict leaves the object to the build that saw it.
             let mut newer = current_gateway();
             newer["metadata"]["uid"] = json!(next_uid);
             newer["metadata"]["generation"] = json!(2);
@@ -4667,11 +4730,12 @@ mod tests {
             let (client, state) = mock_client(current_gateway(), false, false);
             state.lock().unwrap().replace_before_patch = Some(newer.clone());
 
-            let result = write_gateway(&client, &gateway_result(), &pending(), None).await;
-            assert!(matches!(result, Err(kube::Error::Api(error)) if error.code == 409));
+            write_gateway(&client, &gateway_result(), &pending(), None)
+                .await
+                .unwrap();
             let state = state.lock().unwrap();
-            assert_eq!(state.gets, 1);
-            assert_eq!(state.patches, 1, "the next reconcile refreshes a conflict");
+            assert_eq!(state.gets, 2);
+            assert_eq!(state.patches, 1, "a stale result is not written again");
             assert_eq!(state.conflicts, 1);
             assert_eq!(state.object, newer);
             assert_eq!(

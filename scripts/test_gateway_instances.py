@@ -97,6 +97,10 @@ class GatewayProvisioning(RenderedChart):
         self.assertEqual(env(template["deployment"])["SOZU_GW_INGRESS_ONLY"], "true")
         for key in ("SOZU_GW_GATEWAY_SCOPE", "SOZU_GW_GATEWAY_UID", "SOZU_GW_PUBLISH_SERVICE"):
             self.assertNotIn(key, env(template["deployment"]))
+        # Each instance's replicas name themselves in their Events too.
+        self.assertIn({"name": "SOZU_GW_POD_NAME", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}},
+                      next(c for c in template["deployment"]["spec"]["template"]["spec"]["containers"]
+                           if c["name"] == "controller")["env"])
 
     def test_default_gateway_and_provisioner_selectors_do_not_overlap(self):
         resources = self.render(gatewayProvisioning={"enabled": True})

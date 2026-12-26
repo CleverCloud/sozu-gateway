@@ -165,6 +165,12 @@ spec:
             - name: SOZU_GW_SOZU_H2C_PRIOR_KNOWLEDGE
               value: "true"
             {{- end }}
+            # The reporting instance of the Events this Pod publishes: every
+            # replica publishes its own.
+            - name: SOZU_GW_POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
             - name: SOZU_GW_DEBOUNCE_MS
               value: {{ .Values.controller.debounceMs | quote }}
             - name: SOZU_GW_RESYNC_SECS
