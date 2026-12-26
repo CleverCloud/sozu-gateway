@@ -1,8 +1,9 @@
 //! The gateway is never programmed as its own backend, for every route kind:
 //! its Pod's IPs and the endpoints of the Service it is published behind on the
-//! ports Sōzu binds, that Service's addresses on the ports it advertises. The
-//! same addresses on any other port, and the other endpoints of a Service
-//! listing one, keep serving, and the route's owner is told.
+//! ports Sōzu binds, that Service's addresses on the ports it advertises, and
+//! the addresses of any other Service leading to one of these. The same
+//! addresses on any other port, and the other endpoints of a Service listing
+//! one, keep serving, and the route's owner is told.
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
@@ -574,4 +575,347 @@ fn the_message_names_the_service_and_a_few_addresses_within_the_event_budget() {
     let message = many.to_string();
     assert!(message.contains("10.0.0.1, 10.0.0.2, 10.0.0.3 and 197 more"));
     assert!(message.len() <= 900 && !message.ends_with('…'), "{message}");
+}
+
+/// `inputs` with Service `demo/<name>` added, at `ip`, its slices listing
+/// `endpoints` on the ports given.
+fn with_hop(mut inputs: Inputs, name: &str, ip: &str, endpoints: &[(&str, (u16, u16))]) -> Inputs {
+    let mut hop = service(name);
+    hop.spec.as_mut().unwrap().cluster_ip = Some(ip.to_string());
+    inputs.services.push(Arc::new(hop));
+    for (endpoint, ports) in endpoints {
+        inputs
+            .endpointslices
+            .push(Arc::new(slice_on("demo", name, endpoint, *ports, true)));
+    }
+    inputs
+}
+
+/// `demo/app` behind an Ingress, its one endpoint `ip` on the ports
+/// [`service`] exposes.
+fn routed_to(ip: &str) -> Inputs {
+    Inputs {
+        ingresses: ingress(),
+        ..world_on(ip, (80, 53))
+    }
+}
+
+const HOP: &str = "10.96.0.21";
+const HOP_V6: &str = "fd00:96::21";
+const HOP_2: &str = "10.96.0.22";
+/// The ports Sōzu binds, see [`served_ports`].
+const BOUND: (u16, u16) = (8080, 5300);
+/// The ports [`service`] exposes.
+const EXPOSED: (u16, u16) = (80, 53);
+
+/// The cluster network takes a connection to another Service's address to that
+/// Service's endpoints, the gateway here.
+#[test]
+fn no_route_kind_reaches_the_gateway_through_another_service() {
+    for (kind, mut inputs) in route_kinds(&[APP]) {
+        inputs
+            .endpointslices
+            .push(Arc::new(slice_on("demo", "app", HOP, EXPOSED, true)));
+        let out = build(&config(), &with_hop(inputs, "hop", HOP, &[(POD, BOUND)]));
+        assert_eq!(backend_ips(&out), ips(&[APP]), "{kind}");
+        assert_eq!(problems(&out), [refusal(&[HOP])], "{kind}");
+    }
+}
+
+#[test]
+fn every_address_of_a_service_leading_to_the_gateway_is_refused() {
+    let hop: Service = from_json(json!({
+        "metadata": { "name": "hop", "namespace": "demo" },
+        "spec": {
+            "clusterIP": HOP,
+            "clusterIPs": [HOP, HOP_V6],
+            "externalIPs": ["198.51.100.4", "2001:db8:1::4"],
+            "ports": [{ "name": "tcp", "port": 80 }, { "name": "other", "port": 81 }]
+        },
+        "status": { "loadBalancer": { "ingress": [
+            { "ip": "198.51.100.5" }, { "ip": "2001:db8:1::5" }
+        ] } }
+    }));
+    for to in [POD, POD_V6, REPLICA, DRAINING_REPLICA_V6, CLUSTER_IP, LB_IP] {
+        for ip in [
+            HOP,
+            HOP_V6,
+            "198.51.100.4",
+            "2001:db8:1::4",
+            "198.51.100.5",
+            "2001:db8:1::5",
+        ] {
+            // Port 81 of the Service has no endpoint, and 9000 is no port of it.
+            for (port, programmed) in [(80, false), (81, true), (9000, true)] {
+                let mut inputs = Inputs {
+                    ingresses: ingress(),
+                    ..world_on(ip, (port, 1))
+                };
+                inputs.services.push(Arc::new(hop.clone()));
+                // Not ready: a readiness that flips must not open the loop.
+                inputs
+                    .endpointslices
+                    .push(Arc::new(slice("demo", "hop", to, false)));
+                let out = build(&config(), &inputs);
+                if programmed {
+                    assert_eq!(backend_ips(&out), ips(&[ip]), "{ip}:{port} to {to}");
+                    assert!(problems(&out).is_empty(), "{ip}:{port} to {to}");
+                } else {
+                    assert!(out.ir.backends.is_empty(), "{ip}:{port} to {to}");
+                    assert_eq!(problems(&out)[0], refusal(&[ip]), "{ip}:{port} to {to}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_chain_of_services_leading_to_the_gateway_is_refused() {
+    let chain = |end| {
+        let inputs = with_hop(routed_to(HOP_2), "hop2", HOP_2, &[(HOP, EXPOSED)]);
+        let inputs = with_hop(inputs, "hop", HOP, &[("10.96.0.20", EXPOSED)]);
+        with_hop(inputs, "last", "10.96.0.20", &[(end, BOUND)])
+    };
+    let out = build(&config(), &chain(POD));
+    assert!(out.ir.backends.is_empty());
+    assert_eq!(problems(&out)[0], refusal(&[HOP_2]));
+    // The same chain to an application.
+    let out = build(&config(), &chain(APP));
+    assert_eq!(backend_ips(&out), ips(&[HOP_2]));
+    assert!(problems(&out).is_empty());
+}
+
+#[test]
+fn a_cycle_of_services_is_the_gateway_only_when_one_of_them_reaches_it() {
+    for reaches in [false, true] {
+        let mut second = vec![(HOP, EXPOSED)];
+        if reaches {
+            second.push((POD, BOUND));
+        }
+        let inputs = with_hop(routed_to(HOP), "hop", HOP, &[(HOP_2, EXPOSED)]);
+        let out = build(&config(), &with_hop(inputs, "hop2", HOP_2, &second));
+        assert_eq!(out.ir.backends.is_empty(), reaches);
+        assert_eq!(problems(&out).contains(&refusal(&[HOP])), reaches);
+    }
+}
+
+#[test]
+fn the_address_of_a_service_that_does_not_lead_to_the_gateway_stays_a_backend() {
+    // An application, and the gateway's own metrics endpoint.
+    for endpoint in [(APP, BOUND), (POD, (9090, 1))] {
+        let out = build(
+            &config(),
+            &with_hop(routed_to(HOP), "hop", HOP, &[endpoint]),
+        );
+        assert_eq!(backend_ips(&out), ips(&[HOP]), "{endpoint:?}");
+        assert!(problems(&out).is_empty(), "{endpoint:?}");
+    }
+}
+
+/// Which slice port feeds a Service port when one of them has no name is the
+/// cluster network's choice.
+#[test]
+fn a_port_without_a_name_leads_wherever_the_slice_does() {
+    let port = |name: Option<&str>, port: u16| match name {
+        Some(name) => json!({ "name": name, "port": port }),
+        None => json!({ "port": port }),
+    };
+    for (service_port, slice_port, programmed) in [
+        (None, None, false),
+        (None, Some("web"), false),
+        (Some("web"), None, false),
+        (Some("web"), Some("web"), false),
+        (Some("web"), Some("admin"), true),
+    ] {
+        let mut inputs = routed_to(HOP);
+        inputs.services.push(Arc::new(from_json(json!({
+            "metadata": { "name": "hop", "namespace": "demo" },
+            "spec": { "clusterIP": HOP, "ports": [port(service_port, 80)] }
+        }))));
+        inputs.endpointslices.push(Arc::new(from_json(json!({
+            "metadata": { "name": "hop", "namespace": "demo",
+                "labels": { "kubernetes.io/service-name": "hop" } },
+            "addressType": "IPv4",
+            "ports": [port(slice_port, 8080)],
+            "endpoints": [{ "addresses": [POD] }]
+        }))));
+        let out = build(&config(), &inputs);
+        assert_eq!(
+            !out.ir.backends.is_empty(),
+            programmed,
+            "{service_port:?} {slice_port:?}"
+        );
+    }
+}
+
+/// What a Service passed through leads to is read from its slices, which no
+/// route names: a change of them must reach the controller, one that has none
+/// yet included, and no other Service's.
+#[test]
+fn the_slices_of_every_service_passed_through_wake_the_controller() {
+    let inputs = with_hop(routed_to(HOP_2), "hop2", HOP_2, &[(HOP, EXPOSED)]);
+    let inputs = with_hop(inputs, "hop", HOP, &[]);
+    let inputs = with_hop(inputs, "unrelated", "10.96.0.23", &[(HOP, EXPOSED)]);
+    let out = build(&config(), &inputs);
+    assert_eq!(backend_ips(&out), ips(&[HOP_2]));
+    assert_eq!(
+        out.referenced_services.iter().collect::<Vec<_>>(),
+        ["demo/app", "demo/hop", "demo/hop2", "sozu-system/gw"]
+    );
+}
+
+/// `inputs` with Service `demo/<name>` added, holding the external IP `ip` and
+/// `ports`, all of them led to the gateway by a slice port without a name.
+fn with_leading(mut inputs: Inputs, name: &str, ip: &str, ports: &[u16]) -> Inputs {
+    let ports: Vec<Value> = ports
+        .iter()
+        .map(|port| json!({ "name": format!("p{port}"), "port": port }))
+        .collect();
+    inputs.services.push(Arc::new(from_json(json!({
+        "metadata": { "name": name, "namespace": "demo" },
+        "spec": { "externalIPs": [ip], "ports": ports }
+    }))));
+    inputs.endpointslices.push(Arc::new(from_json(json!({
+        "metadata": { "name": name, "namespace": "demo",
+            "labels": { "kubernetes.io/service-name": name } },
+        "addressType": "IPv4", "ports": [{ "port": BOUND.0 }],
+        "endpoints": [{ "addresses": [POD] }]
+    }))));
+    inputs
+}
+
+/// Ports are told apart up to 64 more than the gateway advertises, four here;
+/// past that the whole address is refused, whichever Services hold it.
+#[test]
+fn an_address_leading_to_the_gateway_on_too_many_ports_is_refused_on_all() {
+    const SHARED: &str = "198.51.100.9";
+    for (leading, programmed) in [(68, true), (69, false)] {
+        let ports: Vec<u16> = (1000..1000 + leading).collect();
+        for services in [1, 3] {
+            let mut inputs = Inputs {
+                ingresses: ingress(),
+                ..world_on(SHARED, (9000, 1))
+            };
+            for (i, ports) in ports.chunks(ports.len().div_ceil(services)).enumerate() {
+                inputs = with_leading(inputs, &format!("s{i}"), SHARED, ports);
+            }
+            let out = build(&config(), &inputs);
+            assert_eq!(
+                !out.ir.backends.is_empty(),
+                programmed,
+                "{leading} ports of {services} Services"
+            );
+            inputs.services.reverse();
+            inputs.endpointslices.reverse();
+            assert_eq!(build(&config(), &inputs), out);
+        }
+    }
+}
+
+/// Every tenant sets how many Services and endpoints there are, and how they
+/// name each other: a chain of thousands, all of them naming one address, and
+/// slices with thousands of ports are followed in linear time, in whatever
+/// order the caches list them.
+#[test]
+fn following_services_is_linear_and_independent_of_their_order() {
+    const N: usize = 5000;
+    let ip = |i: usize| format!("10.97.{}.{}", i / 250, i % 250 + 1);
+    let mut inputs = routed_to(&ip(N - 1));
+    for i in 0..N {
+        let next = if i == 0 { POD.to_string() } else { ip(i - 1) };
+        let ports = if i == 0 { BOUND } else { EXPOSED };
+        let star = ip(0);
+        inputs = with_hop(
+            inputs,
+            &format!("s{i}"),
+            &ip(i),
+            &[(&next, ports), (&star, EXPOSED)],
+        );
+    }
+    // One Service and one slice of 5,000 ports, listing 1,000 Services.
+    let ports: Vec<Value> = (0..N)
+        .map(|i| json!({ "name": format!("p{i}"), "port": i + 1 }))
+        .collect();
+    let same: Vec<Value> = (0..N)
+        .map(|i| json!({ "name": format!("p{i}"), "port": 80 }))
+        .collect();
+    let endpoints: Vec<Value> = (0..1000).map(|i| json!({ "addresses": [ip(i)] })).collect();
+    inputs.services.push(Arc::new(from_json(json!({
+        "metadata": { "name": "wide", "namespace": "demo" },
+        "spec": { "clusterIP": "10.96.0.24", "ports": ports }
+    }))));
+    inputs.endpointslices.push(Arc::new(from_json(json!({
+        "metadata": { "name": "wide", "namespace": "demo",
+            "labels": { "kubernetes.io/service-name": "wide" } },
+        "addressType": "IPv4", "ports": same, "endpoints": endpoints
+    }))));
+
+    let started = std::time::Instant::now();
+    let out = build(&config(), &inputs);
+    let took = started.elapsed();
+    assert!(out.ir.backends.is_empty());
+    assert_eq!(problems(&out)[0], refusal(&[&ip(N - 1)]));
+    // A quarter of a second unoptimised, on an idle machine.
+    assert!(took.as_secs() < 10, "{took:?}");
+
+    inputs.services.reverse();
+    inputs.endpointslices.reverse();
+    assert_eq!(build(&config(), &inputs), out);
+}
+
+/// The same, once thousands of ports lead to the gateway at an address that
+/// thousands of slices name: of one Service, of many sharing it, and of one
+/// whose ports lead there one after the other.
+#[test]
+fn many_ports_leading_to_the_gateway_are_followed_in_linear_time() {
+    const SHARED: &str = "198.51.100.9";
+    let ports: Vec<u16> = (1..=5000).collect();
+    let named = |mut inputs: Inputs| {
+        let mut naming = service("naming");
+        naming.spec.as_mut().unwrap().cluster_ip = Some(HOP_2.to_string());
+        inputs.services.push(Arc::new(naming));
+        for i in 0..5000 {
+            let mut slice = slice_on("demo", "naming", SHARED, (65000, 65001), true);
+            slice.metadata.name = Some(format!("naming-{i}"));
+            inputs.endpointslices.push(Arc::new(slice));
+        }
+        inputs
+    };
+
+    let one = with_leading(routed_to(SHARED), "one", SHARED, &ports);
+
+    let mut many = routed_to(SHARED);
+    for i in 0..40 {
+        many = with_leading(many, &format!("s{i}"), SHARED, &ports);
+    }
+
+    // Port 1 leads to the gateway, and each port to the one before.
+    let mut stairs = with_leading(routed_to(SHARED), "stairs", SHARED, &ports);
+    stairs.endpointslices.pop();
+    let previous: Vec<Value> = ports[1..]
+        .iter()
+        .map(|port| json!({ "name": format!("p{port}"), "port": port - 1 }))
+        .collect();
+    for (ip, ports) in [
+        (POD, json!([{ "name": "p1", "port": BOUND.0 }])),
+        (SHARED, json!(previous)),
+    ] {
+        stairs.endpointslices.push(Arc::new(from_json(json!({
+            "metadata": { "name": format!("stairs-{ip}"), "namespace": "demo",
+                "labels": { "kubernetes.io/service-name": "stairs" } },
+            "addressType": "IPv4", "ports": ports,
+            "endpoints": [{ "addresses": [ip] }]
+        }))));
+    }
+
+    for (what, inputs) in [("one", one), ("many", many), ("stairs", stairs)] {
+        let inputs = named(inputs);
+        let started = std::time::Instant::now();
+        let out = build(&config(), &inputs);
+        let took = started.elapsed();
+        println!("{what}: {took:?}");
+        assert_eq!(problems(&out)[0], refusal(&[SHARED]), "{what}");
+        // Well under a second unoptimised, on an idle machine.
+        assert!(took.as_secs() < 10, "{what}: {took:?}");
+    }
 }

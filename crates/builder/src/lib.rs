@@ -24,12 +24,14 @@ use sozu_gw_gateway_api::{
 use sozu_gw_ir as ir;
 
 mod backend_tls;
+mod detours;
 mod gateway;
 mod listenerset;
 mod selector;
 pub use backend_tls::{
     policy_names_config_map, BackendTlsPolicyResult, PolicyAncestorResult, CA_CERTIFICATE_KEY,
 };
+use detours::Detours;
 pub use gateway::grpc::MAX_GRPC_REGEX_MATCHES_PER_HOSTNAME;
 pub use gateway::{
     AddressType, DroppedRule, GatewayClassResult, GatewayResult, ListenerStatus, RequestedAddress,
@@ -524,13 +526,13 @@ pub enum Problem {
     },
     /// Ready endpoints of this Service are the gateway itself: its own Pod,
     /// another replica, or an address of the Service it is published behind,
-    /// on a port the gateway serves there ([`OwnAddresses`]). Forwarding to
-    /// one would bring the request back to the listener it came from, matched
-    /// by the same route and forwarded again, each hop holding connections
-    /// every tenant shares, and Sōzu does not detect the loop. They are left
-    /// out, and the Service's other endpoints keep serving; with none left it
-    /// is a Service without ready endpoints ([`Problem::NoReadyEndpoints`],
-    /// reported beside it).
+    /// on a port the gateway serves there, or an address of a Service leading
+    /// to one of these ([`OwnAddresses`]). Forwarding to one would bring the
+    /// request back to the listener it came from, matched by the same route
+    /// and forwarded again, each hop holding connections every tenant shares,
+    /// and Sōzu does not detect the loop. They are left out, and the Service's
+    /// other endpoints keep serving; with none left it is a Service without
+    /// ready endpoints ([`Problem::NoReadyEndpoints`], reported beside it).
     ///
     /// One report per Service, whatever the number of addresses: a gateway has
     /// as many as it has replicas.
@@ -1952,7 +1954,9 @@ pub struct BuildOutput {
     /// relevant. The controller uses this set to ignore EndpointSlice churn
     /// from workloads no route cares about. The Service the gateway is
     /// published behind ([`BuildConfig::publish_service`]) is always among
-    /// them: its endpoints are the gateway's replicas, refused as backends.
+    /// them: its endpoints are the gateway's replicas, refused as backends. So
+    /// is every Service an endpoint of these names an address of, and so on:
+    /// its own endpoints tell whether it leads to the gateway.
     pub referenced_services: BTreeSet<String>,
 }
 
@@ -2454,6 +2458,8 @@ struct OwnAddresses {
     bound: BTreeSet<(ir::L4Protocol, u16)>,
     /// The ports the Service advertises for them, served at `service`.
     advertised: BTreeSet<(ir::L4Protocol, u16)>,
+    /// The other Services whose addresses lead to any of these.
+    detours: Detours,
 }
 
 impl OwnAddresses {
@@ -2480,47 +2486,27 @@ impl OwnAddresses {
         let Some(published) = &cfg.publish_service else {
             return own;
         };
-        // A headless Service's cluster IP is the word "None", and an FQDN
-        // slice's addresses are hostnames.
-        let canonical = |address: &String| Some(address.parse::<IpAddr>().ok()?.to_canonical());
         own.pods.extend(
             slices
                 .get(published)
                 .into_iter()
                 .flatten()
-                .flat_map(|slice| slice.endpoints.iter().flatten())
-                .flat_map(|endpoint| &endpoint.addresses)
-                .filter_map(canonical),
+                .flat_map(|slice| detours::slice_addresses(slice)),
         );
-        let service = services.get(published);
-        if let Some(spec) = service.and_then(|s| s.spec.as_ref()) {
-            own.service.extend(
-                spec.cluster_ip
-                    .iter()
-                    .chain(spec.cluster_ips.iter().flatten())
-                    .chain(spec.external_ips.iter().flatten())
-                    .filter_map(canonical),
-            );
+        if let Some(service) = services.get(published) {
+            own.service = detours::service_addresses(service);
         }
-        own.service.extend(
-            service
-                .and_then(|s| s.status.as_ref())
-                .and_then(|s| s.load_balancer.as_ref())
-                .and_then(|lb| lb.ingress.as_ref())
-                .into_iter()
-                .flatten()
-                .filter_map(|ingress| ingress.ip.as_ref())
-                .filter_map(canonical),
-        );
         own
     }
 
-    /// Whether dialling `address` over `transport` reaches the gateway itself.
+    /// Whether dialling `address` over `transport` reaches the gateway itself,
+    /// directly or through other Services.
     fn serves(&self, address: SocketAddr, transport: ir::L4Protocol) -> bool {
         let ip = address.ip().to_canonical();
         let port = (transport, address.port());
         (self.pods.contains(&ip) && self.bound.contains(&port))
             || (self.service.contains(&ip) && self.advertised.contains(&port))
+            || self.detours.lead_back(&ip, port)
     }
 }
 
@@ -2552,7 +2538,8 @@ impl<'a> Index<'a> {
                 slices.entry(key).or_default().push(slice.as_ref());
             }
         }
-        let own_addresses = OwnAddresses::new(cfg, &services, &slices);
+        let mut own_addresses = OwnAddresses::new(cfg, &services, &slices);
+        own_addresses.detours = Detours::new(&own_addresses, &services, &slices);
         Self {
             services,
             namespace_labels,
@@ -5771,6 +5758,11 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
     certificates.sort_by(|a, b| {
         (&a.listener, &a.names, &a.certificate).cmp(&(&b.listener, &b.names, &b.certificate))
     });
+
+    index
+        .own_addresses
+        .detours
+        .reference_passed_through(&index, &mut referenced);
 
     BuildOutput {
         ir: ir::Ir {

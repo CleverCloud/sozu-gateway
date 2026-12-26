@@ -23,12 +23,29 @@ gateway itself when both its address and its port are:
   the other replicas;
 - an address of that Service, on a port it advertises (the `port` of an
   `exposure` entry): its cluster IPs, its `externalIPs` and its load-balancer
-  IPs.
+  IPs;
+- one of those same addresses of any other Service, on a port of it that leads
+  to the gateway: one of its endpoints for that port, ready or not, is the
+  gateway itself, or the address of a further Service that leads there. The
+  cluster network takes the connection to those endpoints, so it is the same
+  loop. A chain of Services is followed whatever its length. An address that
+  leads to the gateway on more than 64 ports beyond the number `exposure`
+  advertises is refused on every port: telling them all apart would cost too
+  much.
 
 The port counts for the transport the route uses, TCP for all but a UDPRoute.
 Any other port of these addresses is programmed as before: the `-metrics`
 Service, or an application in the host network of a node whose IP the load
-balancer publishes.
+balancer publishes. So is the address of a Service that does not lead to the
+gateway.
+
+A Service holds whatever its `externalIPs` name, a neighbour's Pod IP included,
+in any namespace: if it leads to the gateway on that Pod's port, the
+neighbour's endpoint is refused as well, whether or not the cluster network
+honours that external IP. Where tenants can write both Services and
+EndpointSlices, restrict who may set `externalIPs` (the
+`DenyServiceExternalIPs` admission plugin, or a policy); the Event on the
+neighbour's route names the address.
 
 The other endpoints of the Service keep serving. Every object routing to it
 gets a `GatewayAsBackend` Warning Event naming the Service and the addresses.
@@ -44,10 +61,11 @@ refused.
 
 What is not covered: a load balancer known only by a hostname (the controller
 resolves no name), a node's IP reached on the gateway's `NodePort`, an address
-translated to the gateway's outside the cluster, and a loop through another
-gateway, another instance of `gatewayProvisioning` included, since each
-instance knows its own addresses only. Without a publish Service, only the Pod
-IPs are known, not the other replicas.
+translated to the gateway's outside the cluster, a Pod running a proxy of its
+own that forwards to the gateway, and a loop through another gateway, another
+instance of `gatewayProvisioning` included, since each instance knows its own
+addresses only. Without a publish Service, only the Pod IPs are known, not the
+other replicas.
 
 The chart now sets `SOZU_GW_PUBLISH_SERVICE` on the release's instance whatever
 the status switches say; it used to be left out when nothing was to be written.

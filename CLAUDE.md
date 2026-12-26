@@ -74,8 +74,11 @@ Gateway API CRDs are present, GatewayClass, Gateway, HTTPRoute, ReferenceGrant (
 TCPRoute, UDPRoute, GRPCRoute, ListenerSet, BackendTLSPolicy, with ConfigMaps trimmed to `ca.crt`
 beside the last; BackendTLSPolicy alone is watched without the rest too) — each
 ping a single mpsc channel on any change (EndpointSlice pings are pre-filtered to services some
-route actually references and to the gateway's own Service, which the builder never programs as a
-backend on the ports the gateway serves; ConfigMap pings to those a policy names); a debounced
+route actually references, to the gateway's own Service, which the builder never programs as a
+backend on the ports the gateway serves, and to every Service an endpoint of these names an address
+of, refused the same way on the ports where its own endpoints lead to the gateway, however many
+Services away, and on every port of an address past `MAX_LEADING_PORTS` of them, which keeps that
+pass linear; ConfigMap pings to those a policy names); a debounced
 (`SOZU_GW_DEBOUNCE_MS`) reconcile rebuilds the *entire* desired IR from the caches, diffs it
 against an in-memory **shadow** (the last successfully-applied `Ir`), and applies only the delta.
 A periodic resync (`SOZU_GW_RESYNC_SECS`) re-runs that rebuild, so it heals drift between the
