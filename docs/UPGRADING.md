@@ -4,6 +4,22 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## An interrupted apply resumes where it stopped
+
+The controller applies each change to Sōzu as one batch of requests, for at
+most 60 s. A batch cut short by that deadline used to be forgotten: the next
+pass sent it again from its first request, against a Sōzu that already held
+part of it, which is slower, and a gateway with enough routes never became
+ready. The controller now records what Sōzu acknowledged before the deadline
+and goes on from there, so such a batch lands over several passes. Each cut
+pass still counts in `sozu_gw_controller_reconcile_failures_total` and still
+logs `timed out applying requests to sozu`, followed by how far it got; on a
+very large gateway a few of them at startup are now progress rather than a
+loop. The controller may wait up to 15 s past the deadline for the request in
+flight, so a pass can last 75 s.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The

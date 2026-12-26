@@ -50,8 +50,8 @@ const DEFAULT_MAX_BUFFER_SIZE: u64 = 16 * 1024 * 1024;
 /// Sized so that one request's usual worst case — a read timeout, the
 /// reconnect backoff, and a second read timeout on the retry — stays under the
 /// controller's 60 s apply deadline: the controller must see the agent's own
-/// error, not its timeout, or the real cause is lost and the job runs on
-/// after the caller gave up. A Sōzu ack is normally milliseconds.
+/// error, not its timeout, or the real cause and the count of what landed are
+/// lost. A Sōzu ack is normally milliseconds.
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(20);
 /// `SO_SNDTIMEO` on the command socket, so a Sōzu that keeps the socket open
 /// but stops reading can't block the worker thread in the kernel forever once
@@ -531,8 +531,14 @@ pub enum SozuError {
     UnexpectedResponse,
     #[error("sozu-agent worker thread is gone")]
     WorkerGone,
-    #[error("apply abandoned by its caller after {applied} of {total} requests")]
+    /// The batch stopped between two requests, at its deadline or because its
+    /// caller was gone.
+    #[error("apply abandoned after {applied} of {total} requests")]
     Abandoned { applied: usize, total: usize },
+    /// The batch did not even stop at its deadline: one request is still
+    /// unanswered, and how far the batch got is not known.
+    #[error("sozu left a request unanswered for {0:?} past the apply deadline")]
+    Unsettled(Duration),
 }
 
 /// A batch that stopped part-way: how many requests at its head Sōzu
@@ -819,11 +825,11 @@ impl SozuAgent {
     }
 
     /// [`Self::apply_counted`], stopping between two requests once
-    /// `abandoned()` turns true. The caller that bounds an apply with a
-    /// deadline drops its side of the reply channel when it gives up; the
-    /// batch must not keep landing on the socket after that, or Sōzu drifts
-    /// from a shadow the caller already declared not applied and the next
-    /// batch queues behind the orphan.
+    /// `abandoned()` turns true: past the batch's deadline, or once the caller
+    /// dropped its side of the reply channel. A batch must not keep landing
+    /// on the socket after its caller gave up, or Sōzu drifts from a shadow
+    /// the caller already declared not applied and the next batch queues
+    /// behind the orphan.
     fn apply_unless(
         &mut self,
         requests: &[Request],
@@ -855,7 +861,7 @@ impl SozuAgent {
                 warn!(
                     applied,
                     total = requests.len(),
-                    "apply abandoned by its caller; stopping before the next request"
+                    "apply past its deadline or abandoned by its caller; stopping before the next request"
                 );
                 return Err(SozuError::Abandoned {
                     applied,
@@ -1177,7 +1183,12 @@ impl SozuAgent {
 // ----------------------------------------------------------------------------
 
 enum Job {
-    Apply(Vec<Request>, oneshot::Sender<Result<(), ApplyError>>),
+    /// The batch, and the instant after which no further request is sent.
+    Apply(
+        Vec<Request>,
+        Option<Instant>,
+        oneshot::Sender<Result<(), ApplyError>>,
+    ),
     SaveState(String, oneshot::Sender<Result<(), SozuError>>),
     QueryMetrics(
         QueryMetricsOptions,
@@ -1193,7 +1204,7 @@ impl Job {
     /// skips such jobs entirely instead of running them against the socket.
     fn is_abandoned(&self) -> bool {
         match self {
-            Job::Apply(_, reply) => reply.is_closed(),
+            Job::Apply(_, _, reply) => reply.is_closed(),
             Job::SaveState(_, reply) => reply.is_closed(),
             Job::QueryMetrics(_, reply) => reply.is_closed(),
             Job::WorkerPids(reply) => reply.is_closed(),
@@ -1236,8 +1247,10 @@ impl SozuAgentHandle {
                         continue;
                     }
                     match job {
-                        Job::Apply(requests, reply) => {
-                            let result = agent.apply_unless(&requests, || reply.is_closed());
+                        Job::Apply(requests, deadline, reply) => {
+                            let result = agent.apply_unless(&requests, || {
+                                reply.is_closed() || deadline.is_some_and(|at| Instant::now() >= at)
+                            });
                             let _ = reply.send(result);
                         }
                         Job::SaveState(path, reply) => {
@@ -1276,6 +1289,36 @@ impl SozuAgentHandle {
     /// [`ApplyError`]); none when the worker thread is gone, since nothing
     /// then says how far it got.
     pub async fn apply(&self, requests: Vec<Request>) -> Result<(), ApplyError> {
+        self.submit(requests, None).await
+    }
+
+    /// [`Self::apply`], bounded: no request is sent once `limit` has elapsed,
+    /// time spent queued behind other jobs included. The batch then fails
+    /// with [`SozuError::Abandoned`] and the exact count of what Sōzu
+    /// acknowledged, the request in flight at the deadline included when it
+    /// is answered within `grace`. Past that the caller is released with
+    /// [`SozuError::Unsettled`] and no count: that request may still land.
+    pub async fn apply_within(
+        &self,
+        requests: Vec<Request>,
+        limit: Duration,
+        grace: Duration,
+    ) -> Result<(), ApplyError> {
+        let apply = self.submit(requests, Some(Instant::now() + limit));
+        tokio::time::timeout(limit + grace, apply)
+            .await
+            .unwrap_or(Err(ApplyError {
+                applied: 0,
+                replayable: 0,
+                cause: SozuError::Unsettled(grace),
+            }))
+    }
+
+    async fn submit(
+        &self,
+        requests: Vec<Request>,
+        deadline: Option<Instant>,
+    ) -> Result<(), ApplyError> {
         let worker_gone = || ApplyError {
             applied: 0,
             replayable: 0,
@@ -1283,7 +1326,7 @@ impl SozuAgentHandle {
         };
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
-            .send(Job::Apply(requests, reply_tx))
+            .send(Job::Apply(requests, deadline, reply_tx))
             .map_err(|_| worker_gone())?;
         reply_rx.await.map_err(|_| worker_gone())?
     }
@@ -2151,6 +2194,90 @@ mod tests {
         assert_eq!(received, 1, "only the first request may reach the wire");
         drop(handle);
         server.join().expect("fake sozu thread");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A fake Sōzu answering `Ok` to every request, each after `delay`; the
+    /// requests it received come back once the client hangs up.
+    fn spawn_slow_fake_sozu(path: &Path, delay: Duration) -> thread::JoinHandle<Vec<Request>> {
+        let listener = std::os::unix::net::UnixListener::bind(path).expect("bind fake sozu");
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            stream.set_nonblocking(true).expect("set nonblocking");
+            let mut channel: Channel<Response, Request> =
+                Channel::new(mio::net::UnixStream::from_std(stream), 16_384, 65_536);
+            channel.blocking().expect("set blocking");
+            let mut received = Vec::new();
+            while let Ok(request) =
+                channel.read_message_blocking_timeout(Some(Duration::from_secs(5)))
+            {
+                received.push(request);
+                thread::sleep(delay);
+                let _ = channel.write_message(&ok_response());
+            }
+            received
+        })
+    }
+
+    /// At its deadline a batch stops before the next request and reports
+    /// exactly what was sent and acknowledged, the request in flight at that
+    /// moment included.
+    #[tokio::test]
+    async fn a_batch_past_its_deadline_reports_what_sozu_acknowledged() {
+        let path = temp_socket_path("deadline-count");
+        let server = spawn_slow_fake_sozu(&path, Duration::from_millis(500));
+        let handle = SozuAgentHandle::spawn(path.to_str().expect("utf-8 path")).expect("spawn");
+        let batch: Vec<Request> = (0..50)
+            .map(|n| RequestType::RemoveCluster(format!("c{n}")).into())
+            .collect();
+        let err = handle
+            .apply_within(
+                batch.clone(),
+                Duration::from_secs(3),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err.cause, SozuError::Abandoned { total: 50, .. }),
+            "got {err:?}"
+        );
+        drop(handle);
+        let received = server.join().expect("fake sozu thread");
+        assert!(!received.is_empty() && received.len() < batch.len());
+        assert_eq!(err.applied, received.len());
+        assert_eq!(err.replayable, received.len());
+        assert_eq!(received, batch[..received.len()]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A request left unanswered past the grace releases the caller without a
+    /// count, and nothing more of the batch is sent.
+    #[tokio::test]
+    async fn a_batch_that_does_not_stop_in_time_reports_no_count() {
+        let path = temp_socket_path("deadline-unsettled");
+        let server = spawn_slow_fake_sozu(&path, Duration::from_secs(4));
+        let handle = SozuAgentHandle::spawn(path.to_str().expect("utf-8 path")).expect("spawn");
+        let batch: Vec<Request> = (0..3)
+            .map(|n| RequestType::RemoveCluster(format!("c{n}")).into())
+            .collect();
+        let err = handle
+            .apply_within(batch, Duration::from_secs(2), Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ApplyError {
+                    applied: 0,
+                    replayable: 0,
+                    cause: SozuError::Unsettled(_)
+                }
+            ),
+            "got {err:?}"
+        );
+        drop(handle);
+        assert_eq!(server.join().expect("fake sozu thread").len(), 1);
         let _ = std::fs::remove_file(&path);
     }
 

@@ -100,8 +100,10 @@ then a no-op that still counts as a successful reconcile.
   to nothing: a route re-pointed to another live cluster keeps serving it once deleted (both
   measured, `docs/probes/partial-apply_*`). The request the batch stopped on never counts, since
   its effects are not reliably established (2.2.1 can refuse a `ReplaceCertificate` after dropping
-  the old certificate; a lost reply says nothing), and the 60 s apply timeout replays nothing,
-  since the count never reaches the controller. **The replayed head also stops before the first
+  the old certificate; a lost reply says nothing), and a batch cut short by the 60 s apply
+  deadline is such a failure: the agent stops itself between two requests and still reports the
+  count, unless the request in flight stays unanswered for another 15 s (`APPLY_BOUNDS`), which
+  replays nothing. **The replayed head also stops before the first
   teardown the agent settled without proof** that the main process dropped the object: only the
   main process's own refusal, or a worker answering `OK`, proves it. When every worker refuses a
   frontend removal, 2.3's main process reverts it in its own state (`should_rollback_fanout`,

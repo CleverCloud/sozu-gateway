@@ -19,6 +19,9 @@
 //! job: with the static HTTP/HTTPS listeners of this deployment a fresh Sōzu
 //! already dumps four listener records, so such a probe never reads "empty".
 
+use std::time::Duration;
+
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use sozu_gw_agent::{Request, SozuAgentHandle, SozuError, SozuGeneration};
 use sozu_gw_ir::Ir;
@@ -207,6 +210,90 @@ fn should_reset(
         Some(known) => known.socket != generation.socket,
         None => true,
     }
+}
+
+/// How long one batch may take (see [`push`]).
+#[derive(Debug, Clone, Copy)]
+pub struct ApplyBounds {
+    /// No request is sent past this, so a slow Sōzu surfaces as a retryable
+    /// error instead of stalling the reconcile loop indefinitely.
+    pub limit: Duration,
+    /// How long the request in flight at the limit may still take to be
+    /// answered, so that what the batch landed is known exactly.
+    pub grace: Duration,
+}
+
+/// The grace covers the 10 s Sōzu's main process gives a silent worker before
+/// it answers for it (`worker_timeout`, which the chart leaves at its default).
+pub const APPLY_BOUNDS: ApplyBounds = ApplyBounds {
+    limit: Duration::from_secs(60),
+    grace: Duration::from_secs(15),
+};
+
+/// Bring Sōzu from the shadow to `desired`: diff, apply, record.
+///
+/// The shadow advances to `desired`, and is persisted, the moment the socket
+/// apply succeeds, which narrows the window in which a controller restart
+/// finds a file that predates the apply. On a failure, the deadline included,
+/// it becomes the previous applied IR with the requests Sōzu acknowledged
+/// replayed onto it, when that describes what Sōzu holds, and stays put
+/// otherwise (see [`replay_acknowledged`]). A batch too long for one deadline
+/// therefore goes on from where it stopped instead of starting over.
+///
+/// The emitted requests are not all idempotent, so a retry of the same desired
+/// state converges from either baseline thanks to Sōzu's upsert semantics for
+/// clusters/backends plus the agent's handling of the rest: already-gone
+/// teardowns are tolerated, duplicate frontend adds repaired (remove + re-add
+/// on the same route key).
+pub async fn push(
+    agent: &SozuAgentHandle,
+    shadow_file: &str,
+    shadow: &mut Shadow,
+    desired: &Ir,
+    bounds: ApplyBounds,
+) -> anyhow::Result<()> {
+    let requests =
+        sozu_gw_translator::reconcile(&shadow.ir, desired).context("translate IR to commands")?;
+    if requests.is_empty() {
+        debug!("reconcile: no socket changes");
+        return Ok(());
+    }
+    info!(
+        clusters = desired.clusters.len(),
+        backends = desired.backends.len(),
+        frontends = desired.frontends.len(),
+        certificates = desired.certificates.len(),
+        requests = requests.len(),
+        "applying changes to sozu"
+    );
+    let applied = agent
+        .apply_within(requests.clone(), bounds.limit, bounds.grace)
+        .await;
+    if let Err(failure) = applied {
+        // Sōzu holds what it acknowledged before the batch stopped: the
+        // shadow must record it, removals and adds alike, or a desired
+        // state that wants a removed object again, or drops an added one,
+        // diffs to nothing for it. It does when the IR can describe the
+        // result; otherwise it stays put.
+        if replay_acknowledged(shadow_file, shadow, desired, &requests, failure.replayable) {
+            warn!(
+                acknowledged = failure.applied,
+                recorded = failure.replayable,
+                requests = requests.len(),
+                "sozu applied part of the batch; the shadow now records what it acknowledged"
+            );
+        }
+        let context = match failure.cause {
+            SozuError::Abandoned { .. } | SozuError::Unsettled(_) => {
+                "timed out applying requests to sozu"
+            }
+            _ => "apply requests to sozu",
+        };
+        return Err(anyhow::Error::new(failure).context(context));
+    }
+    shadow.ir = desired.clone();
+    persist(shadow_file, shadow);
+    Ok(())
 }
 
 /// After a batch failed part-way, replay onto the shadow the first
@@ -966,5 +1053,252 @@ mod tests {
         ));
         assert_eq!(shadow.ir, desired);
         let _ = std::fs::remove_file(&path);
+    }
+
+    use sozu_command_lib::proto::command::{
+        request::RequestType, response_content::ContentType, Response, ResponseContent,
+        ResponseStatus,
+    };
+    use sozu_command_lib::state::ConfigState;
+    use std::sync::{Arc, Mutex};
+
+    /// What a [`FakeSozu`] holds and does.
+    #[derive(Default)]
+    struct FakeState {
+        config: ConfigState,
+        /// Every request that is not a `ListFrontends`.
+        received: Vec<Request>,
+        /// How long each answer takes.
+        delay: Duration,
+    }
+
+    /// A Sōzu main process on a unix socket: it dispatches each request onto
+    /// the `ConfigState` Sōzu itself keeps, and answers as Sōzu would.
+    struct FakeSozu {
+        state: Arc<Mutex<FakeState>>,
+        socket: std::path::PathBuf,
+    }
+
+    impl FakeSozu {
+        fn spawn(name: &str) -> Self {
+            use sozu_command_lib::channel::Channel;
+            let socket =
+                std::env::temp_dir().join(format!("sozu-gw-{name}-{}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&socket);
+            let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind fake sozu");
+            let state = Arc::new(Mutex::new(FakeState::default()));
+            let served = state.clone();
+            // One client at a time: a restarted controller connects once the
+            // previous one has hung up.
+            std::thread::spawn(move || {
+                while let Ok((stream, _)) = listener.accept() {
+                    stream.set_nonblocking(true).expect("set nonblocking");
+                    let mut channel: Channel<Response, Request> =
+                        Channel::new(mio::net::UnixStream::from_std(stream), 16_384, 1_048_576);
+                    channel.blocking().expect("set blocking");
+                    while let Ok(request) =
+                        channel.read_message_blocking_timeout(Some(Duration::from_secs(30)))
+                    {
+                        let (response, delay) = {
+                            let mut state = served.lock().unwrap();
+                            (state.answer(request), state.delay)
+                        };
+                        std::thread::sleep(delay);
+                        let _ = channel.write_message(&response);
+                    }
+                }
+            });
+            Self { state, socket }
+        }
+
+        fn agent(&self) -> SozuAgentHandle {
+            SozuAgentHandle::spawn(self.socket.to_str().expect("utf-8 path")).expect("spawn agent")
+        }
+
+        fn received(&self) -> usize {
+            self.state.lock().unwrap().received.len()
+        }
+
+        /// Fails unless this Sōzu holds exactly what a fresh one would after
+        /// `desired` was applied to it.
+        fn assert_holds(&self, desired: &Ir, context: &str) {
+            let mut fresh = ConfigState::default();
+            for request in sozu_gw_translator::ir_to_requests(desired) {
+                fresh.dispatch(&request).expect("a fresh apply");
+            }
+            let held = &self.state.lock().unwrap().config;
+            let certificates = |state: &ConfigState| {
+                let mut all: Vec<_> = state
+                    .certificates
+                    .iter()
+                    .flat_map(|(address, held)| {
+                        held.iter()
+                            .map(move |(fp, c)| (*address, fp.to_string(), c.names.clone()))
+                    })
+                    .collect();
+                all.sort();
+                all
+            };
+            assert_eq!(certificates(held), certificates(&fresh), "{context}");
+            // Certificates apart: the diff would also compare their order.
+            let routes = |state: &ConfigState| {
+                let mut state = state.clone();
+                state.certificates.clear();
+                state.certificate_metadata.clear();
+                state
+            };
+            let left = routes(held).diff(&routes(&fresh));
+            assert!(left.is_empty(), "{context}: {left:?}");
+        }
+    }
+
+    impl Drop for FakeSozu {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.socket);
+        }
+    }
+
+    impl FakeState {
+        fn answer(&mut self, request: Request) -> Response {
+            if let Some(RequestType::ListFrontends(filters)) = request.request_type {
+                return Response {
+                    status: ResponseStatus::Ok as i32,
+                    message: String::new(),
+                    content: Some(ResponseContent {
+                        content_type: Some(ContentType::FrontendList(
+                            self.config.list_frontends(filters),
+                        )),
+                    }),
+                };
+            }
+            let outcome = self
+                .config
+                .dispatch(&request)
+                .map_err(|e| format!("could not apply request on the main process state: {e}"));
+            self.received.push(request);
+            Response {
+                status: match outcome {
+                    Ok(()) => ResponseStatus::Ok,
+                    Err(_) => ResponseStatus::Failure,
+                } as i32,
+                message: outcome.err().unwrap_or_default(),
+                content: None,
+            }
+        }
+    }
+
+    /// `hosts`, each routed to a cluster of its own with one backend.
+    fn routes_ir(hosts: &[&str]) -> Ir {
+        let mut ir = Ir::default();
+        for (n, host) in hosts.iter().enumerate() {
+            let id = format!("demo.{host}.80");
+            ir.clusters.push(sozu_gw_ir::Cluster {
+                id: id.clone(),
+                ..applied_ir().clusters[0].clone()
+            });
+            ir.backends.push(sozu_gw_ir::Backend {
+                cluster_id: id.clone(),
+                backend_id: format!("{id}-{n}"),
+                address: std::net::SocketAddr::from(([10, 0, 0, n as u8 + 1], 80)),
+                weight: None,
+                sticky_id: None,
+            });
+            ir.frontends.push(sozu_gw_ir::Frontend {
+                hostname: format!("{host}.example.com"),
+                path: sozu_gw_ir::PathMatch::Prefix("/".into()),
+                method: None,
+                cluster_id: Some(id),
+                tls: false,
+                listener: "0.0.0.0:8080".parse().expect("listener"),
+                filters: Default::default(),
+                header_matches: vec![],
+                path_only: false,
+            });
+        }
+        ir
+    }
+
+    const UNHURRIED: ApplyBounds = ApplyBounds {
+        limit: Duration::from_secs(30),
+        grace: Duration::from_secs(30),
+    };
+
+    /// A batch that needs several deadlines gets further on each pass: what
+    /// landed before a deadline is recorded, in memory and on disk, and never
+    /// sent again.
+    #[tokio::test]
+    async fn a_batch_longer_than_the_deadline_converges_without_resending() {
+        let path = temp_shadow_path("deadline");
+        let _ = std::fs::remove_file(&path);
+        let sozu = FakeSozu::spawn("deadline");
+        sozu.state.lock().unwrap().delay = Duration::from_millis(300);
+        let agent = sozu.agent();
+        let desired = routes_ir(&["a", "b", "c", "d", "e"]);
+        let batch = sozu_gw_translator::reconcile(&Ir::default(), &desired).expect("translate");
+        let bounds = ApplyBounds {
+            limit: Duration::from_secs(2),
+            grace: Duration::from_secs(30),
+        };
+        let mut shadow = Shadow::empty(Some(generation_fixture([7, 8])));
+
+        let error = push(&agent, &path, &mut shadow, &desired, bounds)
+            .await
+            .expect_err("the batch outlasts the deadline");
+        assert!(
+            error.to_string().contains("timed out"),
+            "the deadline is named: {error:?}"
+        );
+        let landed = sozu.received();
+        assert!(landed > 0 && landed < batch.len(), "{landed}");
+        assert_eq!(
+            Some(&shadow.ir),
+            sozu_gw_translator::replay_if_exact(&Ir::default(), &desired, &batch[..landed])
+                .as_ref(),
+            "the shadow records exactly what landed"
+        );
+        let raw = std::fs::read_to_string(&path).expect("shadow file present");
+        assert_eq!(serde_json::from_str::<Shadow>(&raw).unwrap(), shadow);
+
+        let mut passes = 1;
+        while push(&agent, &path, &mut shadow, &desired, bounds)
+            .await
+            .is_err()
+        {
+            passes += 1;
+            assert!(passes < 50, "no convergence");
+        }
+        assert_eq!(shadow.ir, desired);
+        assert_eq!(sozu.received(), batch.len(), "nothing was sent twice");
+        sozu.assert_holds(&desired, "after the last pass");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A route that landed before the deadline and is dropped before the
+    /// retry is removed.
+    #[tokio::test]
+    async fn what_landed_before_the_deadline_is_removed_when_no_longer_wanted() {
+        let sozu = FakeSozu::spawn("deadline-dropped");
+        sozu.state.lock().unwrap().delay = Duration::from_millis(300);
+        let agent = sozu.agent();
+        let mut shadow = Shadow::empty(None);
+        let bounds = ApplyBounds {
+            limit: Duration::from_secs(2),
+            grace: Duration::from_secs(30),
+        };
+        push(
+            &agent,
+            "",
+            &mut shadow,
+            &routes_ir(&["a", "b", "c", "d", "e"]),
+            bounds,
+        )
+        .await
+        .expect_err("the batch outlasts the deadline");
+        sozu.state.lock().unwrap().delay = Duration::ZERO;
+        let desired = routes_ir(&["a"]);
+        push(&agent, "", &mut shadow, &desired, UNHURRIED)
+            .await
+            .expect("apply");
+        sozu.assert_holds(&desired, "after the retry");
     }
 }

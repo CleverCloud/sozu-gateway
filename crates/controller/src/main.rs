@@ -44,7 +44,6 @@ use sozu_gw_gateway_api::{
     BackendTlsPolicy, Gateway, GatewayClass, GrpcRoute, HttpRoute, ListenerSet, ReferenceGrant,
     TcpRoute, UdpRoute,
 };
-use sozu_gw_translator as tr;
 
 mod changes;
 mod events;
@@ -1232,67 +1231,19 @@ async fn reconcile(
         .publish_new(&out, &listener_sets.refusals)
         .await;
 
-    let requests = tr::reconcile(&shadow.ir, &out.ir).context("translate IR to commands")?;
-    if requests.is_empty() {
-        debug!("reconcile: no socket changes");
-    } else {
-        info!(
-            clusters = out.ir.clusters.len(),
-            backends = out.ir.backends.len(),
-            frontends = out.ir.frontends.len(),
-            certificates = out.ir.certificates.len(),
-            requests = requests.len(),
-            "applying changes to sozu"
-        );
-        // Bound the apply so a wedged Sōzu socket surfaces as a retryable error
-        // instead of stalling the reconcile loop indefinitely. On that timeout
-        // the agent stops between two requests but the count of what landed
-        // never reaches us, so the shadow stays where it is, as before.
-        let applied = tokio::time::timeout(Duration::from_secs(60), agent.apply(requests.clone()))
-            .await
-            .context("timed out applying requests to sozu")?;
-        if let Err(failure) = applied {
-            // Sōzu holds what it acknowledged before the batch stopped: the
-            // shadow must record it, removals and adds alike, or a desired
-            // state that wants a removed object again, or drops an added one,
-            // diffs to nothing for it. It does when the IR can describe the
-            // result; otherwise it stays put (see `replay_acknowledged`).
-            if shadow::replay_acknowledged(
-                &args.shadow_file,
-                shadow,
-                &out.ir,
-                &requests,
-                failure.replayable,
-            ) {
-                warn!(
-                    acknowledged = failure.applied,
-                    recorded = failure.replayable,
-                    requests = requests.len(),
-                    "sozu applied part of the batch; the shadow now records what it acknowledged"
-                );
-            }
-            return Err(anyhow::Error::new(failure).context("apply requests to sozu"));
-        }
-        // The shadow advances the moment the socket apply succeeds, before any
-        // apiserver call below can fail: Sōzu now holds `out.ir`, and a
-        // baseline that lags behind it would re-emit the same delta next pass —
-        // every frontend add answered `Exists` and "repaired" with a remove +
-        // re-add, a routing gap per route, for as long as the apiserver is
-        // unhappy. Persisting here also narrows the window in which a
-        // controller restart finds a file that predates the apply.
-        //
-        // Only a successful apply advances it. On failure it becomes the
-        // previous applied IR with the requests Sōzu acknowledged replayed
-        // onto it, when that describes what Sōzu holds, and stays put
-        // otherwise (see `replay_acknowledged`). The emitted requests are not
-        // all idempotent, so a retry of the same desired state converges from
-        // either thanks to Sōzu's upsert semantics for clusters/backends plus
-        // the agent's handling of the rest: already-gone teardowns are
-        // tolerated, duplicate frontend adds repaired (remove + re-add on the
-        // same route key).
-        shadow.ir = out.ir.clone();
-        shadow::persist(&args.shadow_file, shadow);
-    }
+    // Before any apiserver call below can fail: Sōzu then holds `out.ir`, and
+    // a baseline that lags behind it would re-emit the same delta next pass —
+    // every frontend add answered `Exists` and "repaired" with a remove +
+    // re-add, a routing gap per route, for as long as the apiserver is
+    // unhappy.
+    shadow::push(
+        agent,
+        &args.shadow_file,
+        shadow,
+        &out.ir,
+        shadow::APPLY_BOUNDS,
+    )
+    .await?;
 
     // Fence every pass, including one that applied nothing: `publish_new` above
     // makes apiserver calls, so the pre-build check is not "a moment ago", and
