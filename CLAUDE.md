@@ -282,9 +282,11 @@ refs are gated on ReferenceGrant. Anything Sōzu can't represent (a weighted HTT
 query matches, TLS passthrough) is reported as a `Problem` and skipped, never approximated. A
 weighted `TCPRoute`/`UDPRoute` rule is programmed, as one route-owned cluster drawn by Sōzu's
 weighted `random` policy; a reference with a positive weight it cannot serve fails the whole rule
-closed. The one backend kept as it was is a `kubernetes.io/wss` port: reported, but still
-programmed (see Conventions), because skipping it would hand its requests to another rule — unless
-a `BackendTLSPolicy` targets the port, which keeps the rule and closes the port (below).
+closed. Two backends are kept as they were, reported but still programmed, because skipping them
+would hand their requests to another rule: a port an `ExternalName` Service declares (its name is
+never resolved, so Sōzu answers `503`; `ExternalNameServiceUnsupported`), and a `kubernetes.io/wss`
+port (see Conventions) — unless a `BackendTLSPolicy` targets the port, which keeps the rule and
+closes the port (below).
 
 **HTTPRoute `retry` (v1.7.0) is read, never honoured.** Sōzu retries on every route the same
 way — at once, a failed backend connection only (and an idempotent request on a closed idle
@@ -577,7 +579,8 @@ the whole route the same way, its field saying so too (`DroppedRule::rejects_rou
 reference resolves to is **never** a dropped rule (the filters of a rule's only backendRef are
 the rule's, above): an invalid one the API keeps (it answers `500`) with the route accepted, which
 conformance checks, so it stays a `ResolvedRefs` matter even though Sōzu, with no native `500`
-(#78), programs nothing for it; a weighted split or a `weight: 0` is no invalid reference (the
+(#78), programs nothing for it (but a port an `ExternalName` Service declares keeps its rule,
+answered `503`); a weighted split or a `weight: 0` is no invalid reference (the
 API wants `ResolvedRefs: True` and the split or the `500`), and its `ResolvedRefs: False` /
 `BackendNotFound` is this controller's own deviation, kept as it was. Cross-object outcomes are
 not dropped rules either: a lost route key keeps its `RouteCollision` (`Accepted: False`, and uncounted from
@@ -678,7 +681,8 @@ changes.
   Ingress get a Warning Event, but the rule is **still programmed as before** (cleartext
   HTTP/1.1) — dropping its match would let
   another rule answer it (`/ws` falling to `/`). No empty-cluster `503` either: every other invalid
-  HTTPRoute or Ingress backendRef drops its match today (a GRPCRoute's is answered from the
+  HTTPRoute or Ingress backendRef drops its match today, but for a port an `ExternalName` Service
+  declares (a GRPCRoute's is answered from the
   backend-less `sozu-gateway.unavailable`, Gateway API section), and #78 tracks a native error answer — except a port a
   `BackendTLSPolicy` targets, which keeps its match and is programmed with no backends, so Sōzu
   answers `503` (the policy forbids cleartext; Gateway API section). Every other value keeps

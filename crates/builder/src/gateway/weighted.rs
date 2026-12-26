@@ -54,7 +54,8 @@ use std::net::SocketAddr;
 use sozu_gw_ir as ir;
 
 use super::{
-    fail_ref, reference_granted, BackendRefView, L4RouteView, RouteKind, RouteResult, GW_GROUP,
+    fail_ref, reference_granted, unresolved_reason, BackendRefView, L4RouteView, RouteKind,
+    RouteResult, GW_GROUP,
 };
 use crate::{
     cluster_settings, resolve_backends, service_asks_for_health_check, Index, Inputs, PortRef,
@@ -76,6 +77,14 @@ const INVALID: &str = "is invalid, and Sōzu cannot reject only its share of the
 const NOT_READY: &str = "has no ready endpoint, and Sōzu cannot reject only its share of the \
                          traffic: the rule's port turns away every new connection (UDP flow) \
                          until it has one";
+
+/// [`Problem::WeightedRuleNotServed`]'s cause for a reference to an
+/// `ExternalName` Service without endpoints: closed as [`NOT_READY`] is, but
+/// waiting for an endpoint would not open it.
+const EXTERNAL_NAME: &str = "names a Service of type ExternalName, which has no backend here, and \
+                             Sōzu cannot reject only its share of the traffic: the rule's port \
+                             turns away every new connection (UDP flow) until the reference \
+                             names another Service, or its weight is 0";
 
 /// The id of a weighted rule's cluster: `tcproute/<namespace>/<name>`, or
 /// `udproute/…`.
@@ -128,7 +137,8 @@ fn push_once(problems: &mut Vec<Problem>, problem: Problem) {
 ///  - one whose Service has no ready endpoint leaves the rule's cluster with
 ///    no backend: it still claims its socket, as a single reference to such a
 ///    Service does, and Sōzu turns away every new connection there until the
-///    endpoint is ready.
+///    endpoint is ready. An `ExternalName` Service, which Kubernetes gives
+///    no endpoints, closes the rule the same way ([`EXTERNAL_NAME`]).
 ///
 /// Otherwise the rule claims its socket as long as one reference resolves to
 /// a Service port, even when every weight is `0`: its cluster is then empty,
@@ -169,7 +179,7 @@ pub(super) fn resolve(
     // References with a positive weight that do not resolve, and those whose
     // Service has no ready endpoint.
     let mut invalid: Vec<(String, i32)> = Vec::new();
-    let mut not_ready: Vec<(String, i32)> = Vec::new();
+    let mut not_ready: Vec<(String, i32, &'static str)> = Vec::new();
     for br in &view.backend_refs {
         // The CRD bounds a weight to 0..=1000000; one that got past it below
         // zero is no share at all.
@@ -232,19 +242,36 @@ pub(super) fn resolve(
         let (port_cluster, addresses) = match target.resolve(index, problems) {
             Ok(resolved) => resolved,
             Err(problem) => {
-                fail(problems, problem, "BackendNotFound");
+                let reason = unresolved_reason(&problem);
+                fail(problems, problem, reason);
                 continue;
             }
         };
-        // A drained reference scaled to zero is a normal state, not news.
-        if addresses.is_empty() && weight > 0 {
+        // Told whatever its weight, as any other reference that cannot be
+        // served; but it keeps the socket, as a Service without a ready
+        // endpoint does.
+        if let Some(problem) =
+            crate::external_name_problem(index, &target.namespace, &target.service)
+        {
+            fail_ref(
+                resolved_refs,
+                resolved_refs_reason,
+                unresolved_reason(&problem),
+            );
+            push_once(problems, problem);
+            if addresses.is_empty() && weight > 0 {
+                not_ready.push((reference, weight, EXTERNAL_NAME));
+            }
+        } else if addresses.is_empty() && weight > 0 {
+            // Only here: a drained reference scaled to zero is a normal
+            // state, not news.
             push_once(
                 problems,
                 Problem::NoReadyEndpoints {
                     service: br.name.clone(),
                 },
             );
-            not_ready.push((reference, weight));
+            not_ready.push((reference, weight, NOT_READY));
         }
         resolved_any = true;
         let service = (target.namespace.clone(), target.service.clone());
@@ -291,13 +318,13 @@ pub(super) fn resolve(
         .collect();
     if !served.is_empty() && !not_ready.is_empty() {
         served.clear();
-        for (reference, weight) in not_ready {
+        for (reference, weight, cause) in not_ready {
             push_once(
                 problems,
                 Problem::WeightedRuleNotServed {
                     reference,
                     weight,
-                    cause: NOT_READY,
+                    cause,
                 },
             );
         }
