@@ -920,6 +920,27 @@ fn reconcile_is_idempotent() {
 }
 
 #[test]
+fn an_unchanged_state_is_not_translated_again() {
+    // Every resync and most watch events rebuild the state already applied.
+    // A certificate that no longer parses shows whether it was translated:
+    // the diff has to parse it, and fails.
+    let mut applied = sample_ir();
+    let mut unreadable = cert(CERT_A, KEY_A);
+    unreadable.certificate = "not a certificate".to_string();
+    applied.certificates.push(unreadable);
+    assert!(
+        matches!(
+            tr::reconcile(&ir::Ir::default(), &applied),
+            Err(tr::TranslatorError::Certificate(_))
+        ),
+        "translating this state must fail"
+    );
+    assert!(tr::reconcile(&applied, &applied.clone())
+        .expect("an unchanged state needs no translation")
+        .is_empty());
+}
+
+#[test]
 fn reconcile_scale_up_emits_single_add_backend() {
     let mut after = sample_ir();
     after.backends.push(backend("app", "10.0.0.3:8080", None));
@@ -2042,6 +2063,11 @@ fn a_frontend_naming_an_undeclared_cluster_is_refused() {
         tr::reconcile(&desired.clone(), &previous).is_ok(),
         "only the desired state is checked"
     );
+    // Nor does it pass for being what a persisted baseline already holds.
+    assert!(matches!(
+        tr::reconcile(&desired, &desired.clone()),
+        Err(tr::TranslatorError::UnknownCluster(_, id)) if id == named
+    ));
 }
 
 #[test]
