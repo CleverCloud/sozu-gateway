@@ -125,6 +125,24 @@ class GatewayProvisioning(RenderedChart):
         self.assertEqual(child["spec"]["type"], "ClusterIP")
         self.assertNotIn("externalTrafficPolicy", child["spec"])
 
+    def test_gateway_service_traffic_policy_follows_its_own_type(self):
+        # (release Service, gatewayProvisioning.service, release policy, generated policy)
+        cases = [({}, {}, "Local", "Local"),
+                 ({"externalTrafficPolicy": "Cluster"}, {}, "Cluster", "Cluster"),
+                 ({"type": "NodePort"}, {}, None, None),
+                 ({"type": "NodePort", "externalTrafficPolicy": "Local"}, {}, "Local", "Local"),
+                 ({"type": "NodePort", "externalTrafficPolicy": "Cluster"}, {}, "Cluster", "Cluster"),
+                 # The Local a LoadBalancer Service defaults to is not a policy the child inherits.
+                 ({}, {"type": "NodePort"}, "Local", None),
+                 ({}, {"type": "NodePort", "externalTrafficPolicy": "Local"}, "Local", "Local"),
+                 ({"externalTrafficPolicy": "Cluster"}, {"type": "ClusterIP"}, "Cluster", None),
+                 ({}, {"type": "ClusterIP", "externalTrafficPolicy": "Local"}, "Local", None)]
+        for service, override, parent, child in cases:
+            with self.subTest(service=service, override=override):
+                resources = self.render(service=service, gatewayProvisioning={"enabled": True, "service": override})
+                self.assertEqual(select(resources, "Service", "sozu")["spec"].get("externalTrafficPolicy"), parent)
+                self.assertEqual(config(resources)["service"]["spec"].get("externalTrafficPolicy"), child)
+
     def test_gateway_annotation_map_replaces_parent_map(self):
         resources = self.render(service={"annotations": {"parent": "release"}},
             gatewayProvisioning={"enabled": True, "service": {"annotations": {"child": "gateway"}}})
