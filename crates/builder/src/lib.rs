@@ -7,7 +7,7 @@
 //! reporting. No `kube` client, no socket — so it is fully unit-testable.
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
@@ -431,7 +431,7 @@ pub struct Inputs {
 
 /// A problem found while building one Ingress. Surfaced for status + logging;
 /// non-fatal problems still let the rest of the Ingress translate.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub enum Problem {
     SecretNotFound {
         secret: String,
@@ -1167,7 +1167,7 @@ impl Problem {
 /// included), which the controller does not set. Sōzu never retries on a
 /// response status. A rule that forwards nothing (a redirect, or no
 /// backendRef) makes no retry, so only [`RetryGap::Backoff`] applies to it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum RetryGap {
     /// `backoff` is set. The Gateway API asks an implementation that retries
     /// with no backoff for `Accepted: False` / `UnsupportedValue` on the route
@@ -1207,7 +1207,7 @@ impl RetryGap {
 
 /// One SNI name a certificate lost ([`Problem::CertificateNameClaimed`]), and
 /// the object that keeps it.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 pub struct ClaimedName {
     /// As this object spelled it.
     pub name: String,
@@ -1871,6 +1871,32 @@ impl std::fmt::Display for Unbounded<'_> {
                  support ListenerSets: its listeners are not attached and carry no traffic"
             ),
         }
+    }
+}
+
+/// Which problems one object's list already holds, so that a report found
+/// again is not listed again, without a search of the list per report: an
+/// Ingress holds as many distinct problems as it has paths, and `build` runs
+/// inline in the global reconcile.
+///
+/// It reads the list as it grows, whoever appends to it, so between two calls
+/// the list may be appended to but nothing in it removed or changed.
+#[derive(Default)]
+pub(crate) struct Listed {
+    seen: HashSet<Problem>,
+    /// How many of the list's problems `seen` has taken in.
+    read: usize,
+}
+
+impl Listed {
+    /// Append `problem` to `problems` unless the list holds it.
+    pub(crate) fn push_once(&mut self, problems: &mut Vec<Problem>, problem: Problem) {
+        self.seen.extend(problems.iter().skip(self.read).cloned());
+        if !self.seen.contains(&problem) {
+            problems.push(problem.clone());
+            self.seen.insert(problem);
+        }
+        self.read = problems.len();
     }
 }
 
@@ -3633,12 +3659,8 @@ fn settle_health_checks(
              UDP cluster for both and runs no TCP health check on it"
         )
     };
-    let push_once = |problems: &mut Vec<Problem>, problem: Problem| {
-        if !problems.contains(&problem) {
-            problems.push(problem);
-        }
-    };
 
+    let mut listed: BTreeMap<(usize, usize), Listed> = BTreeMap::new();
     for carrier in l4 {
         let cluster_id = carrier.cluster_id.as_str();
         let Some((udp_route, _)) = udp.get(cluster_id) else {
@@ -3659,14 +3681,18 @@ fn settle_health_checks(
             }
             ir::L4Protocol::Udp => continue,
         };
-        push_once(
-            &mut routes[carrier.route].parents[carrier.parent].problems,
-            Problem::HealthCheckNotApplied {
-                service: carrier.service.clone(),
-                reason,
-            },
-        );
+        listed
+            .entry((carrier.route, carrier.parent))
+            .or_default()
+            .push_once(
+                &mut routes[carrier.route].parents[carrier.parent].problems,
+                Problem::HealthCheckNotApplied {
+                    service: carrier.service.clone(),
+                    reason,
+                },
+            );
     }
+    let mut listed: BTreeMap<&FrontendSource, Listed> = BTreeMap::new();
     for (cluster_id, source) in &proxied {
         let Some((udp_route, service)) = udp.get(cluster_id) else {
             continue;
@@ -3680,13 +3706,14 @@ fn settle_health_checks(
         };
         // Deduplicated per owner: an Ingress's HTTP and HTTPS frontends, its
         // hosts and paths, all lose the same check.
+        let listed = listed.entry(source).or_default();
         match source {
             FrontendSource::Ingress { namespace, name } => {
                 if let Some(result) = results
                     .iter_mut()
                     .find(|r| &r.namespace == namespace && &r.name == name)
                 {
-                    push_once(&mut result.problems, problem);
+                    listed.push_once(&mut result.problems, problem);
                 }
             }
             FrontendSource::Route {
@@ -3711,7 +3738,7 @@ fn settle_health_checks(
                         })
                     })
                 {
-                    push_once(&mut parent.problems, problem);
+                    listed.push_once(&mut parent.problems, problem);
                 }
             }
         }
@@ -5003,6 +5030,7 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
         let (namespace, name) = meta_nn(&ingress.metadata.namespace, &ingress.metadata.name);
         let uid = obj_uid(&ingress.metadata);
         let mut problems: Vec<Problem> = Vec::new();
+        let mut listed = Listed::default();
         let Some(spec) = &ingress.spec else {
             results.push(IngressResult {
                 namespace,
@@ -5098,9 +5126,7 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
             // A host Sōzu cannot parse takes out the whole rule before any
             // backend is resolved: every one of its paths would carry it.
             if let Err(problem) = admit_hostname(&host) {
-                if !problems.contains(&problem) {
-                    problems.push(problem);
-                }
+                listed.push_once(&mut problems, problem);
                 continue;
             }
             for path in &http.paths {
@@ -5142,12 +5168,13 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
                 let protocol =
                     HttpBackendProtocol::of(&index, &namespace, &svc_backend.name, &port_ref);
                 if let Some(problem) = protocol.problem(&svc_backend.name) {
-                    if !problems.contains(&problem) {
-                        problems.push(problem);
-                    }
+                    listed.push_once(&mut problems, problem);
                 }
 
-                match add_service_route(
+                // What it reports goes to a list of its own first: it would
+                // search the Ingress's whole one, once per path.
+                let mut found = Vec::new();
+                let resolved = add_service_route(
                     &index,
                     &mut clusters,
                     &mut backends,
@@ -5155,8 +5182,12 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
                     &namespace,
                     &svc_backend.name,
                     &port_ref,
-                    &mut problems,
-                ) {
+                    &mut found,
+                );
+                for problem in found {
+                    listed.push_once(&mut problems, problem);
+                }
+                match resolved {
                     Err(problem) => problems.push(problem),
                     Ok((cluster_id, has_endpoints)) => {
                         protocol.configure(&mut clusters, &cluster_id);
@@ -5324,17 +5355,17 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
     }
     // The parents arbitration takes `Accepted` away from.
     let mut withdrawn: Vec<FrontendSource> = Vec::new();
+    let mut listed: BTreeMap<FrontendSource, Listed> = BTreeMap::new();
     for (source, problem, downgrade) in reports {
         // Dedup: the HTTP and HTTPS frontends of one host+path lose as a pair
         // to the same winner — one problem carries the same information.
+        let listed = listed.entry(source.clone()).or_default();
         match source {
             // No Ingress status machinery exists, so a losing Ingress keeps
             // problem-only reporting.
             FrontendSource::Ingress { namespace, name } => {
                 if let Some(r) = ingress_at.get(&(namespace, name)).map(|&i| &mut results[i]) {
-                    if !r.problems.contains(&problem) {
-                        r.problems.push(problem);
-                    }
+                    listed.push_once(&mut r.problems, problem);
                 }
             }
             FrontendSource::Route { .. } => {
@@ -5355,13 +5386,13 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
                         }
                         p.accepted = false;
                     }
-                    if !p.problems.contains(&problem) {
-                        p.problems.push(problem);
-                    }
+                    listed.push_once(&mut p.problems, problem);
                 }
             }
         }
     }
+    // Reports are taken back below, which `Listed` does not allow for.
+    drop(listed);
     // A parent arbitration left no match answered `UNAVAILABLE` for a cause
     // (each refused on its hostname, or beaten to its key) answers nothing
     // with Sōzu's 503 for it any more, and must not say it does: as when the
