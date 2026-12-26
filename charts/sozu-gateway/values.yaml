@@ -350,11 +350,34 @@ sozu:
     # false only if you knowingly serve hostname-less catch-all routes over
     # HTTPS, or drive clients with a Host that differs from the SNI.
     strictSniBinding: null
-    # Append a proxy-generated X-Real-IP carrying the peer address.
+    # Append a proxy-generated X-Real-IP carrying the peer address. On its own
+    # it keeps a client's X-Real-IP too, as a first line ahead of Sōzu's: enable
+    # elideXRealIp with it for the backend to get Sōzu's alone.
     sendXRealIp: false
     # Strip any client-supplied X-Real-IP before forwarding (anti-spoofing).
     # Independent of sendXRealIp — enabling both is the usual pairing.
     elideXRealIp: false
+    # Which forwarding headers Sōzu writes on the requests it forwards, on every
+    # HTTP and HTTPS listener: both, x_forwarded, rfc7239 or none. Empty is
+    # Sōzu's default, both. No mode overwrites a client's value with Sōzu's own,
+    # so know which headers a client controls under each (measured on Sōzu
+    # 2.3.7, docs/features.md#forwarding-headers):
+    #   - both: X-Forwarded-For and Forwarded end with the hop Sōzu appends, and
+    #     whatever precedes it is the client's; a client's X-Forwarded-Proto,
+    #     -Port and -Host pass unchanged, Sōzu writing -Proto and -Port only
+    #     when absent.
+    #   - x_forwarded: as both for X-Forwarded-*; Sōzu writes no Forwarded and
+    #     passes a client's unchanged.
+    #   - rfc7239: Forwarded as in both, and the client's X-Forwarded-For,
+    #     -Proto, -Port and -Host are removed. The backend then gets no
+    #     X-Forwarded-* at all: only for backends that read Forwarded, and of it
+    #     only the last element is Sōzu's.
+    #   - none: Sōzu writes nothing and everything a client sends passes: only
+    #     behind a trusted proxy that sets these headers itself.
+    # X-Real-IP is in no mode: see the two settings above. The controller is told
+    # the mode, which decides which HTTPRoute header matches it can honour.
+    # Changing it rolls the Pods.
+    forwardedHeaders: ""
     # Per-status answer templates are deliberately NOT exposed here. Sōzu wants
     # a complete HTTP response, status line included — an `inline:` body of bare
     # HTML is rejected — and a template it cannot parse makes it fail to add any

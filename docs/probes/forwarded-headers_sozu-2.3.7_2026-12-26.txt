@@ -1,0 +1,475 @@
+# Which forwarding headers reach a backend, and a header predicate, under each `forwarded_headers` mode, local Sōzu 2.3.7, 2026-12-26
+# Question: for the key absent, `both`, `x_forwarded`, `rfc7239` and `none`, what a backend receives when the client sends
+# no forwarding header and when it sends its own X-Forwarded-For, -Proto, -Host, -Port, Forwarded and X-Real-IP; what a
+# host rewrite and frontend request edits change; and whether a header predicate sees the client's header.
+# Sōzu: the 2.3.7 release binary (`sozu 2.3.7 ()`, +jemallocator +crypto-ring, sha256
+# 89f2e729cec8bd712ac977434c1c24e532897cec1f4b3b044ad697a43bfb02a5), `sozu start -c config.toml`, no container, 1 worker.
+# Out of tree: no example under crates/; one Sōzu per mode, routes from its TOML, driven by a Python script. Each has an
+# HTTP listener (127.0.0.1:287N0, `h2c_prior_knowledge = true`) and an HTTPS one (127.0.0.1:287N1, self-signed
+# *.example.com), both with the mode; `elide_x_real_ip` and `send_x_real_ip` are off but in
+# the last section. Every hostname is on both listeners:
+#   plain            no filter
+#   rewrite          rewrite_host = "internal.example.com"
+#   rewrite-set      the same, and request edits deleting X-Forwarded-Host then appending edge.example.com (a Gateway `set`)
+#   rewrite-remove   the same, and a request edit deleting X-Forwarded-Host
+#   edits            request edits: X-Forwarded-Proto deleted then appended as https, X-Forwarded-Host and X-Real-IP deleted
+#   p-<header>       two frontends, one with the predicate `regex .+` on that header, each to its own backend: HIT is the
+#                    predicated one, MISS the other
+# Client: curl 8.5.0, --http1.1, --http2-prior-knowledge (h2c) or --http2. "client headers" sends X-Forwarded-For:
+# 203.0.113.6, X-Forwarded-Proto: client-proto, X-Forwarded-Host: client.example, X-Forwarded-Port: 666, Forwarded:
+# for=203.0.113.6;proto=client-proto;host=client.example and X-Real-IP: 203.0.113.6; "malformed Forwarded" sends
+# `Forwarded: for="203.0.113.6` alone. Backend: Python, HTTP/1.1, echoing the forwarding headers and Host it receives (">").
+
+================ forwarded_headers = (key absent)
+-- plain, HTTP/1.1, no client header:
+    > Host: plain.example.com:28700
+    > X-Forwarded-For: 127.0.0.1
+    > Forwarded: proto=http;for="127.0.0.1:32790";by=127.0.0.1
+    > X-Forwarded-Port: 28700
+    > X-Forwarded-Proto: http
+-- plain, HTTP/1.1, client headers:
+    > Host: plain.example.com:28700
+    > X-Forwarded-For: 203.0.113.6, 127.0.0.1
+    > X-Forwarded-Proto: client-proto
+    > X-Forwarded-Host: client.example
+    > X-Forwarded-Port: 666
+    > Forwarded: for=203.0.113.6;proto=client-proto;host=client.example, proto=http;for="127.0.0.1:32804";by=127.0.0.1
+    > X-Real-IP: 203.0.113.6
+-- plain, HTTPS/1.1, no client header:
+    > Host: plain.example.com:28701
+    > X-Forwarded-For: 127.0.0.1
+    > Forwarded: proto=https;for="127.0.0.1:44010";by=127.0.0.1
+    > X-Forwarded-Port: 28701
+    > X-Forwarded-Proto: https
+-- plain, HTTPS/1.1, client headers:
+    > Host: plain.example.com:28701
+    > X-Forwarded-For: 203.0.113.6, 127.0.0.1
+    > X-Forwarded-Proto: client-proto
+    > X-Forwarded-Host: client.example
+    > X-Forwarded-Port: 666
+    > Forwarded: for=203.0.113.6;proto=client-proto;host=client.example, proto=https;for="127.0.0.1:44014";by=127.0.0.1
+    > X-Real-IP: 203.0.113.6
+-- plain, h2c, no client header:
+    > Host: plain.example.com:28700
+    > X-Forwarded-For: 127.0.0.1
+    > Forwarded: proto=http;for="127.0.0.1:32810";by=127.0.0.1
+    > X-Forwarded-Port: 28700
+    > X-Forwarded-Proto: http
+-- plain, h2c, client headers:
+    > Host: plain.example.com:28700
+    > x-forwarded-for: 203.0.113.6, 127.0.0.1
+    > x-forwarded-proto: client-proto
+    > x-forwarded-host: client.example
+    > x-forwarded-port: 666
+    > forwarded: for=203.0.113.6;proto=client-proto;host=client.example, proto=http;for="127.0.0.1:32816";by=127.0.0.1
+    > x-real-ip: 203.0.113.6
+-- plain, HTTPS/2, no client header:
+    > Host: plain.example.com:28701
+    > X-Forwarded-For: 127.0.0.1
+    > Forwarded: proto=https;for="127.0.0.1:44020";by=127.0.0.1
+    > X-Forwarded-Port: 28701
+    > X-Forwarded-Proto: https
+-- plain, HTTPS/2, client headers:
+    > Host: plain.example.com:28701
+    > x-forwarded-for: 203.0.113.6, 127.0.0.1
+    > x-forwarded-proto: client-proto
+    > x-forwarded-host: client.example
+    > x-forwarded-port: 666
+    > forwarded: for=203.0.113.6;proto=client-proto;host=client.example, proto=https;for="127.0.0.1:44026";by=127.0.0.1
+    > x-real-ip: 203.0.113.6
+-- plain, HTTP/1.1, malformed Forwarded:
+    > Host: plain.example.com:28700
+    > X-Forwarded-For: 127.0.0.1
+    > Forwarded: proto=http;for="127.0.0.1:32828";by=127.0.0.1
+    > X-Forwarded-Port: 28700
+    > X-Forwarded-Proto: http
+-- rewrite, HTTP/1.1, client headers:
+    > Host: internal.example.com
+    > X-Forwarded-For: 203.0.113.6, 127.0.0.1
+    > X-Forwarded-Proto: client-proto
+    > X-Forwarded-Port: 666
+    > Forwarded: for=203.0.113.6;proto=client-proto;host=client.example, proto=http;for="127.0.0.1:32832";by=127.0.0.1
+    > X-Real-IP: 203.0.113.6
+    > X-Forwarded-Host: rewrite.example.com:28700
+-- rewrite-set, HTTP/1.1, client headers:
+    > Host: internal.example.com
+    > X-Forwarded-For: 203.0.113.6, 127.0.0.1
+    > X-Forwarded-Proto: client-proto
+    > X-Forwarded-Port: 666
+    > Forwarded: for=203.0.113.6;proto=client-proto;host=client.example, proto=http;for="127.0.0.1:32848";by=127.0.0.1
+    > X-Real-IP: 203.0.113.6
+    > X-Forwarded-Host: rewrite-set.example.com:28700
+    > X-Forwarded-Host: edge.example.com
+-- rewrite-remove, HTTP/1.1, client headers:
+    > Host: internal.example.com
+    > X-Forwarded-For: 203.0.113.6, 127.0.0.1
+    > X-Forwarded-Proto: client-proto
+    > X-Forwarded-Port: 666
+    > Forwarded: for=203.0.113.6;proto=client-proto;host=client.example, proto=http;for="127.0.0.1:32862";by=127.0.0.1
+    > X-Real-IP: 203.0.113.6
+    > X-Forwarded-Host: rewrite-remove.example.com:28700
+-- edits, HTTP/1.1, client headers:
+    > Host: edits.example.com:28700
+    > X-Forwarded-For: 203.0.113.6, 127.0.0.1
+    > X-Forwarded-Port: 666
+    > Forwarded: for=203.0.113.6;proto=client-proto;host=client.example, proto=http;for="127.0.0.1:32876";by=127.0.0.1
+    > X-Forwarded-Proto: https
+-- predicate `regex .+` on each header, HTTP/1.1 and HTTPS/2:
+    X-Forwarded-For: HTTP/1.1 absent=HIT, HTTP/1.1 sent=HIT, HTTPS/2 absent=HIT, HTTPS/2 sent=HIT
+    X-Forwarded-Proto: HTTP/1.1 absent=HIT, HTTP/1.1 sent=HIT, HTTPS/2 absent=HIT, HTTPS/2 sent=HIT
+    X-Forwarded-Port: HTTP/1.1 absent=HIT, HTTP/1.1 sent=HIT, HTTPS/2 absent=HIT, HTTPS/2 sent=HIT
+    X-Forwarded-Host: HTTP/1.1 absent=MISS, HTTP/1.1 sent=HIT, HTTPS/2 absent=MISS, HTTPS/2 sent=HIT
+    Forwarded: HTTP/1.1 absent=HIT, HTTP/1.1 sent=HIT, HTTPS/2 absent=HIT, HTTPS/2 sent=HIT
+    X-Real-IP: HTTP/1.1 absent=MISS, HTTP/1.1 sent=HIT, HTTPS/2 absent=MISS, HTTPS/2 sent=HIT
+
+================ forwarded_headers = both
+-- plain, HTTP/1.1, no client header:
+    > Host: plain.example.com:28710
+    > X-Forwarded-For: 127.0.0.1
+    > Forwarded: proto=http;for="127.0.0.1:40058";by=127.0.0.1
+    > X-Forwarded-Port: 28710
+    > X-Forwarded-Proto: http
+-- plain, HTTP/1.1, client headers:
+    > Host: plain.example.com:28710
+    > X-Forwarded-For: 203.0.113.6, 127.0.0.1
+    > X-Forwarded-Proto: client-proto
+    > X-Forwarded-Host: client.example
+    > X-Forwarded-Port: 666
+    > Forwarded: for=203.0.113.6;proto=client-proto;host=client.example, proto=http;for="127.0.0.1:40068";by=127.0.0.1
+    > X-Real-IP: 203.0.113.6
+-- plain, HTTPS/1.1, no client header:
+    > Host: plain.example.com:28711
+    > X-Forwarded-For: 127.0.0.1
+    > Forwarded: proto=https;for="127.0.0.1:42000";by=127.0.0.1
+    > X-Forwarded-Port: 28711
+    > X-Forwarded-Proto: https
+-- plain, HTTPS/1.1, client headers:
+    > Host: plain.example.com:28711
+    > X-Forwarded-For: 203.0.113.6, 127.0.0.1
+    > X-Forwarded-Proto: client-proto
+    > X-Forwarded-Host: client.example
+    > X-Forwarded-Port: 666
+    > Forwarded: for=203.0.113.6;proto=client-proto;host=client.example, proto=https;for="127.0.0.1:42002";by=127.0.0.1
+    > X-Real-IP: 203.0.113.6
+
+================ forwarded_headers = x_forwarded
+-- plain, HTTP/1.1, no client header:
+    > Host: plain.example.com:28720
+    > X-Forwarded-For: 127.0.0.1
+    > X-Forwarded-Port: 28720
+    > X-Forwarded-Proto: http
+-- plain, HTTP/1.1, client headers:
+    > Host: plain.example.com:28720
+    > X-Forwarded-For: 203.0.113.6, 127.0.0.1
+    > X-Forwarded-Proto: client-proto
+    > X-Forwarded-Host: client.example
+    > X-Forwarded-Port: 666
+    > Forwarded: for=203.0.113.6;proto=client-proto;host=client.example
+    > X-Real-IP: 203.0.113.6
+-- plain, HTTPS/1.1, no client header:
+    > Host: plain.example.com:28721
+    > X-Forwarded-For: 127.0.0.1
+    > X-Forwarded-Port: 28721
+    > X-Forwarded-Proto: https
+-- plain, HTTPS/1.1, client headers:
+    > Host: plain.example.com:28721
+    > X-Forwarded-For: 203.0.113.6, 127.0.0.1
+    > X-Forwarded-Proto: client-proto
+    > X-Forwarded-Host: client.example
+    > X-Forwarded-Port: 666
+    > Forwarded: for=203.0.113.6;proto=client-proto;host=client.example
+    > X-Real-IP: 203.0.113.6
+-- plain, h2c, no client header:
+    > Host: plain.example.com:28720
+    > X-Forwarded-For: 127.0.0.1
+    > X-Forwarded-Port: 28720
+    > X-Forwarded-Proto: http
+-- plain, h2c, client headers:
+    > Host: plain.example.com:28720
+    > x-forwarded-for: 203.0.113.6, 127.0.0.1
+    > x-forwarded-proto: client-proto
+    > x-forwarded-host: client.example
+    > x-forwarded-port: 666
+    > forwarded: for=203.0.113.6;proto=client-proto;host=client.example
+    > x-real-ip: 203.0.113.6
+-- plain, HTTPS/2, no client header:
+    > Host: plain.example.com:28721
+    > X-Forwarded-For: 127.0.0.1
+    > X-Forwarded-Port: 28721
+    > X-Forwarded-Proto: https
+-- plain, HTTPS/2, client headers:
+    > Host: plain.example.com:28721
+    > x-forwarded-for: 203.0.113.6, 127.0.0.1
+    > x-forwarded-proto: client-proto
+    > x-forwarded-host: client.example
+    > x-forwarded-port: 666
+    > forwarded: for=203.0.113.6;proto=client-proto;host=client.example
+    > x-real-ip: 203.0.113.6
+-- plain, HTTP/1.1, malformed Forwarded:
+    > Host: plain.example.com:28720
+    > Forwarded: for="203.0.113.6
+    > X-Forwarded-For: 127.0.0.1
+    > X-Forwarded-Port: 28720
+    > X-Forwarded-Proto: http
+-- rewrite, HTTP/1.1, client headers:
+    > Host: internal.example.com
+    > X-Forwarded-For: 203.0.113.6, 127.0.0.1
+    > X-Forwarded-Proto: client-proto
+    > X-Forwarded-Port: 666
+    > Forwarded: for=203.0.113.6;proto=client-proto;host=client.example
+    > X-Real-IP: 203.0.113.6
+    > X-Forwarded-Host: rewrite.example.com:28720
+-- rewrite-set, HTTP/1.1, client headers:
+    > Host: internal.example.com
+    > X-Forwarded-For: 203.0.113.6, 127.0.0.1
+    > X-Forwarded-Proto: client-proto
+    > X-Forwarded-Port: 666
+    > Forwarded: for=203.0.113.6;proto=client-proto;host=client.example
+    > X-Real-IP: 203.0.113.6
+    > X-Forwarded-Host: rewrite-set.example.com:28720
+    > X-Forwarded-Host: edge.example.com
+-- rewrite-remove, HTTP/1.1, client headers:
+    > Host: internal.example.com
+    > X-Forwarded-For: 203.0.113.6, 127.0.0.1
+    > X-Forwarded-Proto: client-proto
+    > X-Forwarded-Port: 666
+    > Forwarded: for=203.0.113.6;proto=client-proto;host=client.example
+    > X-Real-IP: 203.0.113.6
+    > X-Forwarded-Host: rewrite-remove.example.com:28720
+-- edits, HTTP/1.1, client headers:
+    > Host: edits.example.com:28720
+    > X-Forwarded-For: 203.0.113.6, 127.0.0.1
+    > X-Forwarded-Port: 666
+    > Forwarded: for=203.0.113.6;proto=client-proto;host=client.example
+    > X-Forwarded-Proto: https
+-- predicate `regex .+` on each header, HTTP/1.1 and HTTPS/2:
+    X-Forwarded-For: HTTP/1.1 absent=HIT, HTTP/1.1 sent=HIT, HTTPS/2 absent=HIT, HTTPS/2 sent=HIT
+    X-Forwarded-Proto: HTTP/1.1 absent=HIT, HTTP/1.1 sent=HIT, HTTPS/2 absent=HIT, HTTPS/2 sent=HIT
+    X-Forwarded-Port: HTTP/1.1 absent=HIT, HTTP/1.1 sent=HIT, HTTPS/2 absent=HIT, HTTPS/2 sent=HIT
+    X-Forwarded-Host: HTTP/1.1 absent=MISS, HTTP/1.1 sent=HIT, HTTPS/2 absent=MISS, HTTPS/2 sent=HIT
+    Forwarded: HTTP/1.1 absent=MISS, HTTP/1.1 sent=HIT, HTTPS/2 absent=MISS, HTTPS/2 sent=HIT
+    X-Real-IP: HTTP/1.1 absent=MISS, HTTP/1.1 sent=HIT, HTTPS/2 absent=MISS, HTTPS/2 sent=HIT
+
+================ forwarded_headers = rfc7239
+-- plain, HTTP/1.1, no client header:
+    > Host: plain.example.com:28730
+    > Forwarded: proto=http;for="127.0.0.1:45008";by=127.0.0.1
+-- plain, HTTP/1.1, client headers:
+    > Host: plain.example.com:28730
+    > Forwarded: for=203.0.113.6;proto=client-proto;host=client.example, proto=http;for="127.0.0.1:45020";by=127.0.0.1
+    > X-Real-IP: 203.0.113.6
+-- plain, HTTPS/1.1, no client header:
+    > Host: plain.example.com:28731
+    > Forwarded: proto=https;for="127.0.0.1:35948";by=127.0.0.1
+-- plain, HTTPS/1.1, client headers:
+    > Host: plain.example.com:28731
+    > Forwarded: for=203.0.113.6;proto=client-proto;host=client.example, proto=https;for="127.0.0.1:35964";by=127.0.0.1
+    > X-Real-IP: 203.0.113.6
+-- plain, h2c, no client header:
+    > Host: plain.example.com:28730
+    > Forwarded: proto=http;for="127.0.0.1:45026";by=127.0.0.1
+-- plain, h2c, client headers:
+    > Host: plain.example.com:28730
+    > forwarded: for=203.0.113.6;proto=client-proto;host=client.example, proto=http;for="127.0.0.1:45038";by=127.0.0.1
+    > x-real-ip: 203.0.113.6
+-- plain, HTTPS/2, no client header:
+    > Host: plain.example.com:28731
+    > Forwarded: proto=https;for="127.0.0.1:35970";by=127.0.0.1
+-- plain, HTTPS/2, client headers:
+    > Host: plain.example.com:28731
+    > forwarded: for=203.0.113.6;proto=client-proto;host=client.example, proto=https;for="127.0.0.1:35974";by=127.0.0.1
+    > x-real-ip: 203.0.113.6
+-- plain, HTTP/1.1, malformed Forwarded:
+    > Host: plain.example.com:28730
+    > Forwarded: proto=http;for="127.0.0.1:45054";by=127.0.0.1
+-- rewrite, HTTP/1.1, client headers:
+    > Host: internal.example.com
+    > Forwarded: for=203.0.113.6;proto=client-proto;host=client.example, proto=http;for="127.0.0.1:45060";by=127.0.0.1
+    > X-Real-IP: 203.0.113.6
+-- rewrite-set, HTTP/1.1, client headers:
+    > Host: internal.example.com
+    > Forwarded: for=203.0.113.6;proto=client-proto;host=client.example, proto=http;for="127.0.0.1:45068";by=127.0.0.1
+    > X-Real-IP: 203.0.113.6
+    > X-Forwarded-Host: edge.example.com
+-- rewrite-remove, HTTP/1.1, client headers:
+    > Host: internal.example.com
+    > Forwarded: for=203.0.113.6;proto=client-proto;host=client.example, proto=http;for="127.0.0.1:45072";by=127.0.0.1
+    > X-Real-IP: 203.0.113.6
+-- edits, HTTP/1.1, client headers:
+    > Host: edits.example.com:28730
+    > Forwarded: for=203.0.113.6;proto=client-proto;host=client.example, proto=http;for="127.0.0.1:45074";by=127.0.0.1
+    > X-Forwarded-Proto: https
+-- predicate `regex .+` on each header, HTTP/1.1 and HTTPS/2:
+    X-Forwarded-For: HTTP/1.1 absent=MISS, HTTP/1.1 sent=MISS, HTTPS/2 absent=MISS, HTTPS/2 sent=MISS
+    X-Forwarded-Proto: HTTP/1.1 absent=MISS, HTTP/1.1 sent=MISS, HTTPS/2 absent=MISS, HTTPS/2 sent=MISS
+    X-Forwarded-Port: HTTP/1.1 absent=MISS, HTTP/1.1 sent=MISS, HTTPS/2 absent=MISS, HTTPS/2 sent=MISS
+    X-Forwarded-Host: HTTP/1.1 absent=MISS, HTTP/1.1 sent=MISS, HTTPS/2 absent=MISS, HTTPS/2 sent=MISS
+    Forwarded: HTTP/1.1 absent=HIT, HTTP/1.1 sent=HIT, HTTPS/2 absent=HIT, HTTPS/2 sent=HIT
+    X-Real-IP: HTTP/1.1 absent=MISS, HTTP/1.1 sent=HIT, HTTPS/2 absent=MISS, HTTPS/2 sent=HIT
+
+================ forwarded_headers = none
+-- plain, HTTP/1.1, no client header:
+    > Host: plain.example.com:28740
+-- plain, HTTP/1.1, client headers:
+    > Host: plain.example.com:28740
+    > X-Forwarded-For: 203.0.113.6
+    > X-Forwarded-Proto: client-proto
+    > X-Forwarded-Host: client.example
+    > X-Forwarded-Port: 666
+    > Forwarded: for=203.0.113.6;proto=client-proto;host=client.example
+    > X-Real-IP: 203.0.113.6
+-- plain, HTTPS/1.1, no client header:
+    > Host: plain.example.com:28741
+-- plain, HTTPS/1.1, client headers:
+    > Host: plain.example.com:28741
+    > X-Forwarded-For: 203.0.113.6
+    > X-Forwarded-Proto: client-proto
+    > X-Forwarded-Host: client.example
+    > X-Forwarded-Port: 666
+    > Forwarded: for=203.0.113.6;proto=client-proto;host=client.example
+    > X-Real-IP: 203.0.113.6
+-- plain, h2c, no client header:
+    > Host: plain.example.com:28740
+-- plain, h2c, client headers:
+    > Host: plain.example.com:28740
+    > x-forwarded-for: 203.0.113.6
+    > x-forwarded-proto: client-proto
+    > x-forwarded-host: client.example
+    > x-forwarded-port: 666
+    > forwarded: for=203.0.113.6;proto=client-proto;host=client.example
+    > x-real-ip: 203.0.113.6
+-- plain, HTTPS/2, no client header:
+    > Host: plain.example.com:28741
+-- plain, HTTPS/2, client headers:
+    > Host: plain.example.com:28741
+    > x-forwarded-for: 203.0.113.6
+    > x-forwarded-proto: client-proto
+    > x-forwarded-host: client.example
+    > x-forwarded-port: 666
+    > forwarded: for=203.0.113.6;proto=client-proto;host=client.example
+    > x-real-ip: 203.0.113.6
+-- plain, HTTP/1.1, malformed Forwarded:
+    > Host: plain.example.com:28740
+    > Forwarded: for="203.0.113.6
+-- rewrite, HTTP/1.1, client headers:
+    > Host: internal.example.com
+    > X-Forwarded-For: 203.0.113.6
+    > X-Forwarded-Proto: client-proto
+    > X-Forwarded-Host: client.example
+    > X-Forwarded-Port: 666
+    > Forwarded: for=203.0.113.6;proto=client-proto;host=client.example
+    > X-Real-IP: 203.0.113.6
+-- rewrite-set, HTTP/1.1, client headers:
+    > Host: internal.example.com
+    > X-Forwarded-For: 203.0.113.6
+    > X-Forwarded-Proto: client-proto
+    > X-Forwarded-Port: 666
+    > Forwarded: for=203.0.113.6;proto=client-proto;host=client.example
+    > X-Real-IP: 203.0.113.6
+    > X-Forwarded-Host: edge.example.com
+-- rewrite-remove, HTTP/1.1, client headers:
+    > Host: internal.example.com
+    > X-Forwarded-For: 203.0.113.6
+    > X-Forwarded-Proto: client-proto
+    > X-Forwarded-Port: 666
+    > Forwarded: for=203.0.113.6;proto=client-proto;host=client.example
+    > X-Real-IP: 203.0.113.6
+-- edits, HTTP/1.1, client headers:
+    > Host: edits.example.com:28740
+    > X-Forwarded-For: 203.0.113.6
+    > X-Forwarded-Port: 666
+    > Forwarded: for=203.0.113.6;proto=client-proto;host=client.example
+    > X-Forwarded-Proto: https
+-- predicate `regex .+` on each header, HTTP/1.1 and HTTPS/2:
+    X-Forwarded-For: HTTP/1.1 absent=MISS, HTTP/1.1 sent=HIT, HTTPS/2 absent=MISS, HTTPS/2 sent=HIT
+    X-Forwarded-Proto: HTTP/1.1 absent=MISS, HTTP/1.1 sent=HIT, HTTPS/2 absent=MISS, HTTPS/2 sent=HIT
+    X-Forwarded-Port: HTTP/1.1 absent=MISS, HTTP/1.1 sent=HIT, HTTPS/2 absent=MISS, HTTPS/2 sent=HIT
+    X-Forwarded-Host: HTTP/1.1 absent=MISS, HTTP/1.1 sent=HIT, HTTPS/2 absent=MISS, HTTPS/2 sent=HIT
+    Forwarded: HTTP/1.1 absent=MISS, HTTP/1.1 sent=HIT, HTTPS/2 absent=MISS, HTTPS/2 sent=HIT
+    X-Real-IP: HTTP/1.1 absent=MISS, HTTP/1.1 sent=HIT, HTTPS/2 absent=MISS, HTTPS/2 sent=HIT
+
+================ repeated headers, and the X-Real-IP options
+# Same binary, same echo backend; one Sōzu per case with an HTTP listener alone (127.0.0.1:2876N) and one route
+# without filter. "repeated" sends X-Forwarded-For: 203.0.113.1 then 203.0.113.2, and Forwarded: for=203.0.113.1 then
+# for=203.0.113.2, each on a line of its own, under the named mode; the others leave the mode key absent and send
+# X-Real-IP: 203.0.113.6. Host is not echoed here.
+-- repeated, both, HTTP/1.1:
+    > X-Forwarded-For: 203.0.113.1
+    > X-Forwarded-For: 203.0.113.2, 127.0.0.1
+    > Forwarded: for=203.0.113.1
+    > Forwarded: for=203.0.113.2, proto=http;for="127.0.0.1:49806";by=127.0.0.1
+    > X-Forwarded-Port: 28760
+    > X-Forwarded-Proto: http
+-- repeated, both, h2c:
+    > x-forwarded-for: 203.0.113.1
+    > x-forwarded-for: 203.0.113.2, 127.0.0.1
+    > forwarded: for=203.0.113.1
+    > forwarded: for=203.0.113.2, proto=http;for="127.0.0.1:49822";by=127.0.0.1
+    > X-Forwarded-Port: 28760
+    > X-Forwarded-Proto: http
+-- repeated, x_forwarded, HTTP/1.1:
+    > X-Forwarded-For: 203.0.113.1
+    > X-Forwarded-For: 203.0.113.2, 127.0.0.1
+    > Forwarded: for=203.0.113.1
+    > Forwarded: for=203.0.113.2
+    > X-Forwarded-Port: 28761
+    > X-Forwarded-Proto: http
+-- repeated, x_forwarded, h2c:
+    > x-forwarded-for: 203.0.113.1
+    > x-forwarded-for: 203.0.113.2, 127.0.0.1
+    > forwarded: for=203.0.113.1
+    > forwarded: for=203.0.113.2
+    > X-Forwarded-Port: 28761
+    > X-Forwarded-Proto: http
+-- repeated, rfc7239, HTTP/1.1:
+    > Forwarded: for=203.0.113.1
+    > Forwarded: for=203.0.113.2, proto=http;for="127.0.0.1:33226";by=127.0.0.1
+-- repeated, rfc7239, h2c:
+    > forwarded: for=203.0.113.1
+    > forwarded: for=203.0.113.2, proto=http;for="127.0.0.1:33234";by=127.0.0.1
+-- repeated, none, HTTP/1.1:
+    > X-Forwarded-For: 203.0.113.1
+    > X-Forwarded-For: 203.0.113.2
+    > Forwarded: for=203.0.113.1
+    > Forwarded: for=203.0.113.2
+-- repeated, none, h2c:
+    > x-forwarded-for: 203.0.113.1
+    > x-forwarded-for: 203.0.113.2
+    > forwarded: for=203.0.113.1
+    > forwarded: for=203.0.113.2
+-- send_x_real_ip, HTTP/1.1:
+    > X-Real-IP: 203.0.113.6
+    > X-Forwarded-For: 127.0.0.1
+    > Forwarded: proto=http;for="127.0.0.1:46012";by=127.0.0.1
+    > X-Real-IP: 127.0.0.1
+    > X-Forwarded-Port: 28764
+    > X-Forwarded-Proto: http
+-- send_x_real_ip, h2c:
+    > x-real-ip: 203.0.113.6
+    > X-Forwarded-For: 127.0.0.1
+    > Forwarded: proto=http;for="127.0.0.1:46022";by=127.0.0.1
+    > X-Real-IP: 127.0.0.1
+    > X-Forwarded-Port: 28764
+    > X-Forwarded-Proto: http
+-- elide_x_real_ip, HTTP/1.1:
+    > X-Forwarded-For: 127.0.0.1
+    > Forwarded: proto=http;for="127.0.0.1:40880";by=127.0.0.1
+    > X-Forwarded-Port: 28765
+    > X-Forwarded-Proto: http
+-- elide_x_real_ip, h2c:
+    > X-Forwarded-For: 127.0.0.1
+    > Forwarded: proto=http;for="127.0.0.1:40886";by=127.0.0.1
+    > X-Forwarded-Port: 28765
+    > X-Forwarded-Proto: http
+-- send_x_real_ip + elide_x_real_ip, HTTP/1.1:
+    > X-Forwarded-For: 127.0.0.1
+    > Forwarded: proto=http;for="127.0.0.1:56484";by=127.0.0.1
+    > X-Real-IP: 127.0.0.1
+    > X-Forwarded-Port: 28766
+    > X-Forwarded-Proto: http
+-- send_x_real_ip + elide_x_real_ip, h2c:
+    > X-Forwarded-For: 127.0.0.1
+    > Forwarded: proto=http;for="127.0.0.1:56498";by=127.0.0.1
+    > X-Real-IP: 127.0.0.1
+    > X-Forwarded-Port: 28766
+    > X-Forwarded-Proto: http

@@ -12,6 +12,7 @@ sozu:
     strictSniBinding: false
     sendXRealIp: true
     elideXRealIp: true
+    forwardedHeaders: rfc7239
     hsts:
       enabled: true
       maxAge: 86400

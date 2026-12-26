@@ -114,9 +114,9 @@ match the path alone (`REGEX_PATH`), that a `RegularExpression` match takes a ta
 string, that a `URLRewrite` `ReplaceFullPath` reaches whoami with the request's query, and that a
 `RequestRedirect` `ReplaceFullPath` keeps it in `Location`. No run of these is recorded here yet;
 the data-plane behaviour they rely on is measured in §5c,
-[rewrite-host-go](probes/rewrite-host-go_sozu-2.3.6_2026-11-23.txt) and
-[regex-path](probes/regex-path_sozu-2.3.6_2026-11-23.txt), except `X-Forwarded-Host`, which is
-read in the upstream source.
+[rewrite-host-go](probes/rewrite-host-go_sozu-2.3.6_2026-11-23.txt),
+[regex-path](probes/regex-path_sozu-2.3.6_2026-11-23.txt) and, for `X-Forwarded-Host`,
+[forwarded-headers](probes/forwarded-headers_sozu-2.3.7_2026-12-26.txt).
 
 ## 5b. Layer-4 routing through the Gateway API (TCPRoute / UDPRoute)
 

@@ -1941,6 +1941,7 @@ fn attach_rule(
             .as_ref()
             .map(|(name, filters)| (*name, filters.as_slice())),
         keeps_query_on_rewrite(rule),
+        sozu_headers,
         problems,
     );
     // `rule.retry` (v1.7.0). What Sōzu cannot do either takes the rule out,
@@ -3390,6 +3391,7 @@ fn parse_filters(
     rule_filters: &[HttpRouteRulesFilters],
     backend_ref: Option<(&str, &[HttpRouteRulesFilters])>,
     keeps_query: bool,
+    sozu_headers: &SozuRequestHeaders,
     problems: &mut Vec<Problem>,
 ) -> ParsedFilters {
     let mut ff = ir::FrontendFilters::default();
@@ -3977,11 +3979,16 @@ fn parse_filters(
     // On a host rewrite Sōzu writes its own `X-Forwarded-Host`, carrying the
     // host the client sent, after the frontend's request edits have run, so an
     // edit that deletes that header cannot take effect: a Gateway `set` would
-    // reach the backend as two values, a `remove` as Sōzu's one. Read in the
-    // upstream 2.3.6 source (`apply_request_rewrites_and_headers`, under the
-    // default `forwarded_headers = "both"` the chart keeps), not measured. An
-    // `add` appends to the value Sōzu forwards, which is what it asks for.
-    if let (Some(rewrite_on), false) = (host_rewrite, xfh_deleted_on.is_empty()) {
+    // reach the backend as two values, a `remove` as Sōzu's one. An `add`
+    // appends to the value Sōzu forwards, which is what it asks for. Under a
+    // `forwarded_headers` mode without the `X-Forwarded-*` family Sōzu writes
+    // none, and the edits land as asked (both measured on 2.3.7,
+    // `docs/probes/forwarded-headers_sozu-2.3.7_2026-12-26.txt`).
+    if let (Some(rewrite_on), false, true) = (
+        host_rewrite,
+        xfh_deleted_on.is_empty(),
+        sozu_headers.writes_x_forwarded(),
+    ) {
         let mut on = xfh_deleted_on;
         on.push(rewrite_on);
         pair_problems.push(Problem::FilterUnsupported {

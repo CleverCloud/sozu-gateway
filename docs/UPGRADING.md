@@ -4,6 +4,39 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## The forwarding headers Sōzu writes can be chosen
+
+New and unset by default, so nothing changes until you ask: the rendered Sōzu
+config is the same as before, also under `helm upgrade --reuse-values`.
+`sozu.hardening.forwardedHeaders` (`both`, `x_forwarded`, `rfc7239` or `none`)
+sets Sōzu's `forwarded_headers` on every HTTP and HTTPS listener; any other
+value fails the render, and changing it rolls the Pods.
+
+**Check what your applications trust, whatever you choose.** The documentation
+used to say that the `X-Forwarded-Proto` and `X-Forwarded-Port` a backend sees
+are Sōzu's. They are only when the client sent none: Sōzu passes a client's
+own `X-Forwarded-Proto`, `-Port`, `-Host` and, without `elideXRealIp`,
+`X-Real-IP` unchanged, as it always has, and no mode overwrites them.
+[Forwarding headers](features.md#forwarding-headers) lists what a client
+controls under each mode.
+
+Setting a mode has two effects on HTTPRoutes and GRPCRoutes, since the
+controller is told the mode:
+
+- **Header matches on forwarding headers follow it.** One on a header the mode
+  leaves as the client sent it is now programmed (`Forwarded` under
+  `x_forwarded`, all of them under `none`). Under `rfc7239` one on
+  `X-Forwarded-Host`, served by default, is refused (`HeaderMatchRefused`):
+  Sōzu strips the header before it routes.
+- **A `set` or `remove` of `X-Forwarded-Host` beside a `URLRewrite` hostname**
+  is programmed under `rfc7239` and `none`, where Sōzu writes no
+  `X-Forwarded-Host` of its own to defeat it.
+
+A deployment that configures Sōzu by other means sets
+`--sozu-forwarded-headers` (`SOZU_GW_SOZU_FORWARDED_HEADERS`, `both` by
+default) to match. An older chart ignores the value without a word: after a
+downgrade Sōzu is back to `both`.
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The
@@ -1499,9 +1532,11 @@ kubectl get httproute -A -o json | jq -r '.items[]
 
 - **`X-Forwarded-Host` appears.** On a host rewrite Sōzu sends the backend
   `X-Forwarded-Host` carrying the host the client sent, in place of any the
-  client sent itself, under the default `forwarded_headers = "both"` the chart
-  keeps. Read in the upstream 2.3.6 source, not measured here. A backend that
-  builds absolute URLs from that header now gets the public host.
+  client sent itself, under Sōzu's default `forwarded_headers = "both"`
+  ([measured on 2.3.7](probes/forwarded-headers_sozu-2.3.7_2026-12-26.txt)) and
+  under `x_forwarded`, not under the other modes of
+  `sozu.hardening.forwardedHeaders`. A backend that builds absolute URLs from
+  that header now gets the public host.
 - **The rewrite now counts in what a route does.** It used to be dropped, so a
   rule carrying one had the effect of a plain rule to the same Service, and
   another object with the identical match (host, path, method, headers) to

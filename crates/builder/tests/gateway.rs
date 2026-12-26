@@ -11,7 +11,8 @@ use k8s_openapi::ByteString;
 use serde_json::json;
 
 use sozu_gw_builder::{
-    build, AddressType, BuildConfig, ExposedPort, ExposedProtocol, Inputs, Problem, RetryGap,
+    build, AddressType, BuildConfig, ExposedPort, ExposedProtocol, ForwardedHeadersMode, Inputs,
+    Problem, RetryGap,
 };
 use sozu_gw_gateway_api::{Gateway, GatewayClass, HttpRoute, TcpRoute, UdpRoute};
 use sozu_gw_ir as ir;
@@ -5661,6 +5662,13 @@ mod url_rewrite {
     /// One rule to `web:80` carrying `filters`, plus a plain sibling rule that
     /// must keep routing whatever happens to the first.
     fn build_rule(filters: serde_json::Value) -> sozu_gw_builder::BuildOutput {
+        build_rule_with(&BuildConfig::default(), filters)
+    }
+
+    fn build_rule_with(
+        cfg: &BuildConfig,
+        filters: serde_json::Value,
+    ) -> sozu_gw_builder::BuildOutput {
         let route: HttpRoute = from_json(json!({
             "metadata": { "name": "route", "namespace": "demo" },
             "spec": {
@@ -5679,7 +5687,7 @@ mod url_rewrite {
                 ]
             }
         }));
-        build(&BuildConfig::default(), &inputs_with(route))
+        build(cfg, &inputs_with(route))
     }
 
     fn rewritten(out: &sozu_gw_builder::BuildOutput) -> Option<&ir::Frontend> {
@@ -6198,6 +6206,44 @@ mod url_rewrite {
             assert!(rewritten(&out).is_some(), "{filters}");
             assert!(out.routes[0].parents[0].accepted, "{filters}");
             assert!(out.routes[0].parents[0].problems.is_empty(), "{filters}");
+        }
+    }
+
+    /// Sōzu writes `X-Forwarded-Host` on a host rewrite only in the
+    /// `forwarded_headers` modes that emit the `X-Forwarded-*` family: in the
+    /// others the route's own edit is the last word, so it is programmed.
+    #[test]
+    fn x_forwarded_host_edits_beside_a_rewrite_follow_the_forwarded_headers_mode() {
+        for (mode, refused) in [
+            (ForwardedHeadersMode::Both, true),
+            (ForwardedHeadersMode::XForwarded, true),
+            (ForwardedHeadersMode::Rfc7239, false),
+            (ForwardedHeadersMode::None, false),
+        ] {
+            let mut cfg = BuildConfig::default();
+            cfg.sozu_request_headers.forwarded_headers = mode;
+            for modifier in [
+                json!({ "set": [{ "name": "X-Forwarded-Host", "value": "public.example.com" }] }),
+                json!({ "remove": ["X-Forwarded-Host"] }),
+            ] {
+                let out = build_rule_with(
+                    &cfg,
+                    json!([
+                        { "type": "RequestHeaderModifier", "requestHeaderModifier": modifier },
+                        { "type": "URLRewrite",
+                          "urlRewrite": { "hostname": "internal.example.com" } }
+                    ]),
+                );
+                if refused {
+                    assert_refused(&out, "X-Forwarded-Host");
+                    continue;
+                }
+                let filters = &rewritten(&out).expect("programmed").filters;
+                assert!(filters.rewrite.is_some(), "{mode:?} {modifier}");
+                assert!(!filters.header_mods.is_empty(), "{mode:?} {modifier}");
+                let parent = &out.routes[0].parents[0];
+                assert!(parent.problems.is_empty(), "{:?}", parent.problems);
+            }
         }
     }
 }

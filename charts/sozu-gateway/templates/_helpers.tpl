@@ -355,6 +355,25 @@ value in a values file is a mistake worth a message, as for
 {{- end -}}
 
 {{/*
+Reject, while rendering, a `hardening.forwardedHeaders` that is not one of
+Sōzu's modes, spelled as its config spells them: Sōzu refuses the whole file
+over an unknown one and exits at startup, and so does the controller. Absent,
+null (what `helm upgrade --reuse-values` from a release predating the key
+replays) and empty all leave Sōzu's own default, `both`, in force. Every Sōzu
+the floor below admits knows the key.
+*/}}
+{{- define "sozu-gateway.validateForwardedHeaders" -}}
+{{- $modes := list "both" "x_forwarded" "rfc7239" "none" -}}
+{{- $hardening := (.Values.sozu | default dict).hardening | default dict -}}
+{{- $value := get $hardening "forwardedHeaders" -}}
+{{- if and (not (kindIs "invalid" $value)) (ne (toString $value) "") -}}
+  {{- if not (and (kindIs "string" $value) (has $value $modes)) -}}
+    {{- fail (printf "sozu.hardening.forwardedHeaders must be one of %s, or empty for Sōzu's default (both), got %v (%s)" (join ", " $modes) $value (kindOf $value)) -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 The oldest Sōzu this chart's controller can drive. It sends every `Exact`
 path, every `Prefix` path but the root `/`, and every HTTPRoute
 `RegularExpression` path as `REGEX_PATH`, a rule kind Sōzu added in 2.3.4;

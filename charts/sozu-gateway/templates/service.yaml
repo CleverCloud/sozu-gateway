@@ -13,6 +13,7 @@
 {{- include "sozu-gateway.validateTimeouts" . }}
 {{- include "sozu-gateway.validateConnectionLimits" . }}
 {{- include "sozu-gateway.validateH2cPriorKnowledge" . }}
+{{- include "sozu-gateway.validateForwardedHeaders" . }}
 apiVersion: v1
 kind: Service
 metadata:

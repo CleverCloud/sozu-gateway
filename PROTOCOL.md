@@ -580,9 +580,11 @@ What that settles:
    backend gets the value as `:authority` (measured on 2.3.6), so `URLRewrite.hostname` is
    wired onto it, and a `ReplaceFullPath` beside it onto `rewrite_path` (5). On a host rewrite Sōzu also writes `X-Forwarded-Host`, carrying the
    host the client sent, after the frontend's request edits, when the listener's
-   `forwarded_headers` emits that family (the default `both`) — read in the upstream 2.3.6 source
-   (`apply_request_rewrites_and_headers`), not measured — so the builder refuses a `set` or
-   `remove` of `X-Forwarded-Host` beside a hostname rewrite: neither could take effect.
+   `forwarded_headers` emits that family (`x_forwarded` and the default `both`), and none under
+   `rfc7239` and `none`
+   ([measured on 2.3.7](docs/probes/forwarded-headers_sozu-2.3.7_2026-12-26.txt)), so the builder
+   refuses a `set` or `remove` of `X-Forwarded-Host` beside a hostname rewrite in the
+   first two modes, where neither could take effect, and programs it in the others.
 2. **All three redirect policies honour the rewrite fields**, `FOUND` and `PERMANENT_REDIRECT`
    included, despite the proto documenting only `PERMANENT`. `rewrite_port` lands as an explicit
    port in `Location`.
@@ -865,7 +867,14 @@ request that carries none of them: `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Fo
 `Forwarded`, `X-Request-Id` and the correlation header (`Sozu-Id`, or the listener's
 `sozu_id_header`) are present; `X-Real-IP` too once `send_x_real_ip` is on;
 `X-Forwarded-Host`, `traceparent` (the image is built without `opentelemetry`) and
-`User-Agent` are not.
+`User-Agent` are not. That is the default `forwarded_headers = "both"`. Measured on 2.3.7, each
+mode with the headers sent and not
+([record](docs/probes/forwarded-headers_sozu-2.3.7_2026-12-26.txt)): `x_forwarded` leaves
+`Forwarded` as the client sent it; `rfc7239` writes `Forwarded` alone and strips a client's
+`X-Forwarded-For`, `-Proto`, `-Port` and `-Host` before the lookup, so a predicate on one never
+holds; `none` touches none of the five. The chart renders the mode
+(`sozu.hardening.forwardedHeaders`) into Sōzu's config and into the controller's
+`--sozu-forwarded-headers`, which decides the refusals.
 
 Raw run: [docs/probes/header-matches_sozu-2.3.2_2026-10-19.txt](docs/probes/header-matches_sozu-2.3.2_2026-10-19.txt).
 Re-run on 2.3.6 with the builder at this release, beside a control run of the same binary on 2.3.2

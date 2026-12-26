@@ -56,6 +56,9 @@ data:
     {{- with $.Values.sozu.hardening.elideXRealIp }}
     elide_x_real_ip = {{ . }}
     {{- end }}
+    {{- with $.Values.sozu.hardening.forwardedHeaders }}
+    forwarded_headers = {{ . | quote }}
+    {{- end }}
     {{- if and (eq .protocol "HTTPS") $.Values.sozu.hardening.hsts.enabled }}
     [listeners.hsts]
     enabled = true

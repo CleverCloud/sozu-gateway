@@ -50,6 +50,7 @@ for listener in listeners:
     assert listener["sozu_id_header"] == "x-proxy-id"
     assert listener["send_x_real_ip"] is True
     assert listener["elide_x_real_ip"] is True
+    assert listener["forwarded_headers"] == "rfc7239"
     if listener["protocol"] == "https":
         assert listener["tls_versions"] == ["TLS_V12", "TLS_V13"]
         assert listener["strict_sni_binding"] is False
