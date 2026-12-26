@@ -4,6 +4,31 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## Routes to an `ExternalName` Service read `ResolvedRefs: False`
+
+The external name of an `ExternalName` Service has never been followed: the
+controller sends traffic to the pod IPs of a Service's EndpointSlices, and
+Kubernetes gives this type none. It was reported as a Service with no ready
+endpoints, or without the port when it declared none, neither of which could be
+fixed as told. An Ingress or Gateway API route naming one now gets an
+`ExternalNameServiceUnsupported` Warning Event in place of `NoReadyEndpoints`
+or `ServicePortNotFound`, and a route reads `ResolvedRefs: False` /
+`InvalidKind` on its parents, where it read `True` when the Service declared
+the port, or `BackendNotFound` when it did not. A reference refused whatever
+the Service's type, such as an HTTPRoute split over several `backendRefs`,
+keeps the report it had.
+
+Traffic does not change: requests answered `503`, layer-4 connections closed
+and rules left out stay so. EndpointSlices labelled with the Service's name
+(written by hand, or left from before it changed type) still serve, but the
+route is told all the same, since the external name itself is not followed.
+That name is not resolved, and will not be: it would let anyone who can write a
+Service send the gateway's traffic to any host it can reach. To find these
+Services:
+`kubectl get services -A --field-selector spec.type=ExternalName`.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The

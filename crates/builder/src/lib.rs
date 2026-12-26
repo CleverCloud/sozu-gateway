@@ -502,6 +502,17 @@ pub enum Problem {
     NoReadyEndpoints {
         service: String,
     },
+    /// A Service of `type: ExternalName`, a DNS alias Kubernetes gives no
+    /// endpoints. The name is never resolved: whoever writes the Service picks
+    /// it, and following it would send traffic to any host the gateway can
+    /// reach, outside the pods and the ReferenceGrants of the cluster. Told in
+    /// place of [`Problem::NoReadyEndpoints`] and
+    /// [`Problem::ServicePortNotFound`], neither of which can clear by waiting
+    /// for a pod or declaring a port. A report only: what is programmed is
+    /// what those two leave.
+    ExternalNameServiceUnsupported {
+        service: String,
+    },
     /// An EndpointSlice with `addressType: FQDN` backs this Service. Backends
     /// are pod `IP:port` (Sōzu dials addresses, not hostnames), so the slice
     /// is skipped and reported — silently dropping its addresses would
@@ -1082,6 +1093,7 @@ impl Problem {
             Problem::ServicePortNotFound { .. } => "ServicePortNotFound",
             Problem::ServicePortProtocolMismatch { .. } => "ServicePortProtocolMismatch",
             Problem::NoReadyEndpoints { .. } => "NoReadyEndpoints",
+            Problem::ExternalNameServiceUnsupported { .. } => "ExternalNameServiceUnsupported",
             Problem::FqdnEndpointsUnsupported { .. } => "FqdnEndpointsUnsupported",
             Problem::InvalidHealthCheck { .. } => "InvalidHealthCheck",
             Problem::HealthCheckNotApplied { .. } => "HealthCheckNotApplied",
@@ -1372,6 +1384,12 @@ impl std::fmt::Display for Unbounded<'_> {
             Problem::NoReadyEndpoints { service } => {
                 write!(f, "Service {service:?} has no ready endpoints")
             }
+            Problem::ExternalNameServiceUnsupported { service } => write!(
+                f,
+                "Service {service:?} is of type ExternalName, which is not supported: its \
+                 external name is never resolved, only pod IPs from EndpointSlices are used as \
+                 backends"
+            ),
             Problem::FqdnEndpointsUnsupported { service } => write!(
                 f,
                 "Service {service:?} has an EndpointSlice of addressType \"FQDN\", which is not supported (backends must be pod IPs); the slice was ignored"
@@ -2433,6 +2451,27 @@ pub(crate) fn l4_protocol_name(protocol: ir::L4Protocol) -> &'static str {
     }
 }
 
+/// What a route to `namespace/service` is told when that is an
+/// `ExternalName` Service ([`Problem::ExternalNameServiceUnsupported`]),
+/// whether or not the port it names resolves.
+pub(crate) fn external_name_problem(
+    index: &Index,
+    namespace: &str,
+    service: &str,
+) -> Option<Problem> {
+    index
+        .services
+        .get(&(namespace.to_string(), service.to_string()))
+        .filter(|svc| is_external_name(svc))
+        .map(|_| Problem::ExternalNameServiceUnsupported {
+            service: service.to_string(),
+        })
+}
+
+fn is_external_name(svc: &Service) -> bool {
+    svc.spec.as_ref().and_then(|s| s.type_.as_deref()) == Some("ExternalName")
+}
+
 /// The Service port a backend reference names, and the id of the cluster it
 /// maps to.
 ///
@@ -2491,6 +2530,11 @@ fn service_port<'a>(
                     .collect(),
             }
         }
+        // Such a Service need not declare a port, and declaring one would not
+        // make it work.
+        _ if is_external_name(svc) => Problem::ExternalNameServiceUnsupported {
+            service: service.to_string(),
+        },
         PortRef::L4Number(n, _) | PortRef::HttpNumber(n) => Problem::ServicePortNotFound {
             service: service.to_string(),
             port: n.to_string(),
@@ -2563,8 +2607,9 @@ pub(crate) enum HttpBackendProtocol {
     /// let another rule answer its requests instead — `/ws` to such a port
     /// next to `/` to another would send `/ws` to the `/` backend. Nor is it
     /// pointed at an empty cluster for Sōzu's `503`: every other invalid
-    /// `backendRef` drops its match today, and an error answer of Sōzu's own,
-    /// for all of them, is #78.
+    /// `backendRef` drops its match today (but a declared port of an
+    /// `ExternalName` Service, [`Problem::ExternalNameServiceUnsupported`]),
+    /// and an error answer of Sōzu's own, for all of them, is #78.
     Unsupported { port: i32, app_protocol: String },
 }
 
@@ -5157,10 +5202,23 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
                     &port_ref,
                     &mut problems,
                 ) {
-                    Err(problem) => problems.push(problem),
+                    Err(problem) => {
+                        // Once per Service, however many paths name it.
+                        let external =
+                            matches!(problem, Problem::ExternalNameServiceUnsupported { .. });
+                        if !(external && problems.contains(&problem)) {
+                            problems.push(problem);
+                        }
+                    }
                     Ok((cluster_id, has_endpoints)) => {
                         protocol.configure(&mut clusters, &cluster_id);
-                        if !has_endpoints {
+                        if let Some(problem) =
+                            external_name_problem(&index, &namespace, &svc_backend.name)
+                        {
+                            if !problems.contains(&problem) {
+                                problems.push(problem);
+                            }
+                        } else if !has_endpoints {
                             problems.push(Problem::NoReadyEndpoints {
                                 service: svc_backend.name.clone(),
                             });

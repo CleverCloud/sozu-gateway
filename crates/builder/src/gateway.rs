@@ -1879,6 +1879,16 @@ fn fail_ref(resolved: &mut bool, reason: &mut &'static str, new_reason: &'static
     *resolved = false;
 }
 
+/// The `ResolvedRefs` reason of a backendRef whose Service or port does not
+/// resolve for `problem`. The Gateway API leaves an `ExternalName` Service to
+/// each implementation, as a kind of backend it may not support.
+fn unresolved_reason(problem: &Problem) -> &'static str {
+    match problem {
+        Problem::ExternalNameServiceUnsupported { .. } => "InvalidKind",
+        _ => "BackendNotFound",
+    }
+}
+
 /// Resolve one HTTPRoute rule into frontends on the candidate listeners.
 #[allow(clippy::too_many_arguments)]
 fn attach_rule(
@@ -2327,8 +2337,12 @@ fn resolve_rule_backend(
         problems,
     ) {
         Err(problem) => {
+            fail_ref(
+                resolved_refs,
+                resolved_refs_reason,
+                unresolved_reason(&problem),
+            );
             problems.push(problem);
-            fail_ref(resolved_refs, resolved_refs_reason, "BackendNotFound");
             None
         }
         Ok((cid, has_endpoints)) => {
@@ -2343,17 +2357,26 @@ fn resolve_rule_backend(
             }
             // GEP-1911: a backend the route cannot speak the declared
             // protocol to reads `ResolvedRefs: False` /
-            // `UnsupportedProtocol`. Unlike every other refused backend,
-            // the rule stays programmed, as it was before this check
-            // existed: dropping its match would let another rule answer
-            // its requests (`HttpBackendProtocol::Unsupported`).
+            // `UnsupportedProtocol`. Unlike every other refused backend but
+            // the one below, the rule stays programmed, as it was before
+            // this check existed: dropping its match would let another rule
+            // answer its requests (`HttpBackendProtocol::Unsupported`).
             if let Some(problem) = protocol_problem(kind, &protocol, name) {
                 if !problems.contains(&problem) {
                     problems.push(problem);
                 }
                 fail_ref(resolved_refs, resolved_refs_reason, "UnsupportedProtocol");
             }
-            if !has_endpoints {
+            // Kept programmed too, as it was when it read as a Service
+            // without a ready pod: Sōzu answers `503`.
+            if let Some(problem) = crate::external_name_problem(index, &backend_ns, name) {
+                fail_ref(
+                    resolved_refs,
+                    resolved_refs_reason,
+                    unresolved_reason(&problem),
+                );
+                problems.push(problem);
+            } else if !has_endpoints {
                 problems.push(Problem::NoReadyEndpoints {
                     service: name.to_string(),
                 });
@@ -2425,11 +2448,23 @@ fn rule_backend_servable(
                 }
                 fail_ref(resolved_refs, resolved_refs_reason, "UnsupportedProtocol");
             }
+            if let Some(problem) = crate::external_name_problem(index, &namespace, name) {
+                fail_ref(
+                    resolved_refs,
+                    resolved_refs_reason,
+                    unresolved_reason(&problem),
+                );
+                problems.push(problem);
+            }
             true
         }
         Err(problem) => {
+            fail_ref(
+                resolved_refs,
+                resolved_refs_reason,
+                unresolved_reason(&problem),
+            );
             problems.push(problem);
-            fail_ref(resolved_refs, resolved_refs_reason, "BackendNotFound");
             false
         }
     }
@@ -4562,12 +4597,23 @@ fn resolve_l4_backend(
     ) {
         Err(problem) => {
             let refused = matches!(problem, Problem::ServicePortProtocolMismatch { .. });
+            fail_ref(
+                resolved_refs,
+                resolved_refs_reason,
+                unresolved_reason(&problem),
+            );
             problems.push(problem);
-            fail_ref(resolved_refs, resolved_refs_reason, "BackendNotFound");
             refused.then_some(L4Backend::Refused)
         }
         Ok((cid, has_endpoints)) => {
-            if !has_endpoints {
+            if let Some(problem) = crate::external_name_problem(index, &backend_ns, &br.name) {
+                fail_ref(
+                    resolved_refs,
+                    resolved_refs_reason,
+                    unresolved_reason(&problem),
+                );
+                problems.push(problem);
+            } else if !has_endpoints {
                 problems.push(Problem::NoReadyEndpoints {
                     service: br.name.clone(),
                 });
