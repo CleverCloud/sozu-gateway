@@ -712,11 +712,12 @@ pub enum Problem {
         protocol: &'static str,
         winner: String,
     },
-    /// An HTTPRoute rule with several `backendRefs`. Sōzu selects a backend
-    /// per backend connection, not per request, and has no native answer for
-    /// an invalid backend's share, so the rule is skipped. A TCPRoute or
-    /// UDPRoute rule is split instead: per connection (per flow) is what a
-    /// weight means down there.
+    /// An HTTPRoute or GRPCRoute rule with several `backendRefs`, unless all
+    /// but one are at `weight: 0`: that one is then served alone. Sōzu selects
+    /// a backend per backend connection, not per request, and has no native
+    /// answer for an invalid backend's share, so the rule is skipped. A
+    /// TCPRoute or UDPRoute rule is split instead: per connection (per flow)
+    /// is what a weight means down there.
     WeightedBackendsUnsupported,
     /// A weighted TCPRoute or UDPRoute rule is not served because one of its
     /// `backendRefs` with a positive weight cannot take its share of the
@@ -1463,8 +1464,8 @@ impl std::fmt::Display for Unbounded<'_> {
             } => write!(
                 f,
                 "Service {service:?} port {port} declares appProtocol {app_protocol:?}, which \
-                 needs TLS to the backend, and Sōzu cannot open TLS to a backend; the route \
-                 still sends it cleartext HTTP/1.1"
+                 needs TLS to the backend, and Sōzu cannot open TLS to a backend; what the \
+                 route sends it is still cleartext HTTP/1.1"
             ),
             Problem::BackendTlsPolicyUnsupported {
                 policy,
@@ -1496,8 +1497,8 @@ impl std::fmt::Display for Unbounded<'_> {
             } => write!(
                 f,
                 "Service {service:?} port {port} declares appProtocol {app_protocol:?}, which \
-                 needs TLS to the backend, and Sōzu cannot open TLS to a backend; the GRPCRoute \
-                 still sends it cleartext HTTP/2"
+                 needs TLS to the backend, and Sōzu cannot open TLS to a backend; what the \
+                 GRPCRoute sends it is still cleartext HTTP/2"
             ),
             Problem::GrpcNeedsCleartextHttp2 { listener } => write!(
                 f,

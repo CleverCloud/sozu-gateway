@@ -22,6 +22,8 @@
 //!   filter, method or header match type this build does not know rejects the
 //!   route;
 //! - the one Service `backendRef` is spoken to in HTTP/2 ([`cluster_variant`]);
+//!   others beside it at `weight: 0` are only validated
+//!   ([`set_aside_zero_weight`]);
 //! - a rule nothing can serve as asked — its backendRefs cannot be resolved
 //!   (missing, another kind, a cross-namespace reference without a grant, a
 //!   split or a drain Sōzu cannot express, none at all), or it carries an
@@ -77,10 +79,11 @@ use sozu_gw_gateway_api::grpcroute::{
 use sozu_gw_ir as ir;
 
 use super::{
-    as_rule_filters, emit_frontends, fail_ref, header_matches, record_whole_drop,
-    resolve_rule_backend, rule_backend_servable, shown_backend_ref, unknown_header_type,
-    BackendRefView, DroppedRule, HeaderMatchSpec, HeaderMatchType, ListenerInfo, MatchRefusal,
-    ParentOutcome, ParsedFilters, RouteKind, RouteMatch,
+    as_rule_filters, check_zero_weight_refs, emit_frontends, fail_ref, header_matches,
+    record_whole_drop, resolve_rule_backend, rule_backend_servable, set_aside_zero_weight,
+    shown_backend_ref, unknown_header_type, BackendRefView, DroppedRule, HeaderMatchSpec,
+    HeaderMatchType, ListenerInfo, MatchRefusal, ParentOutcome, ParsedFilters, RouteKind,
+    RouteMatch,
 };
 use crate::{
     admit_path, FrontendSource, HeaderRegexes, HttpBackendProtocol, Index, Inputs, Problem,
@@ -307,7 +310,10 @@ pub(super) fn attach_rule(
     sozu_headers: &SozuRequestHeaders,
     outcome: &mut ParentOutcome,
 ) {
-    let typed_refs: Vec<&GrpcRouteRulesBackendRefs> = rule.backend_refs.iter().flatten().collect();
+    // As on an HTTPRoute: a rule leaving one backendRef with a positive
+    // weight is served by that one, the others only validated.
+    let (typed_refs, zero_weight) =
+        set_aside_zero_weight(rule.backend_refs.iter().flatten().collect(), |br| br.weight);
     let filter_problems = outcome.problems.len();
     let GrpcFilters {
         parsed:
@@ -335,18 +341,7 @@ pub(super) fn attach_rule(
         );
     }
 
-    let refs: Vec<BackendRefView> = typed_refs
-        .iter()
-        .map(|br| BackendRefView {
-            group: br.group.clone(),
-            kind: br.kind.clone(),
-            name: br.name.clone(),
-            namespace: br.namespace.clone(),
-            port: br.port,
-            weight: br.weight,
-            has_filters: br.filters.as_ref().is_some_and(|f| !f.is_empty()),
-        })
-        .collect();
+    let refs: Vec<BackendRefView> = typed_refs.iter().map(|br| ref_view(br)).collect();
     // Resolved even when an `ExtensionRef` decides the answer: each
     // backendRef still owes the route its `ResolvedRefs` verdict.
     let resolved = if unprogrammable && !extension_ref {
@@ -378,6 +373,7 @@ pub(super) fn attach_rule(
                 &mut outcome.problems,
                 &mut outcome.dropped_rules,
             );
+            check_zero_weight(inputs, index, route_ns, &zero_weight, outcome);
             return;
         }
         referenced.extend(aside_referenced);
@@ -408,6 +404,7 @@ pub(super) fn attach_rule(
             &mut outcome.resolved_refs_reason,
         )
     };
+    check_zero_weight(inputs, index, route_ns, &zero_weight, outcome);
     // Taken out by a filter, yet answered `UNAVAILABLE` (whatever gets past
     // the check above with such a filter is): still a dropped rule, its
     // matches reduced below, where one this build does not know, or Sōzu
@@ -521,6 +518,59 @@ pub(super) fn attach_rule(
         source,
         &mut outcome.problems,
     );
+}
+
+/// A `backendRef` as the resolution shared with HTTPRoute reads it.
+fn ref_view(br: &GrpcRouteRulesBackendRefs) -> BackendRefView {
+    BackendRefView {
+        group: br.group.clone(),
+        kind: br.kind.clone(),
+        name: br.name.clone(),
+        namespace: br.namespace.clone(),
+        port: br.port,
+        weight: br.weight,
+        has_filters: br.filters.as_ref().is_some_and(|f| !f.is_empty()),
+    }
+}
+
+/// Validate the references [`set_aside_zero_weight`] set aside
+/// ([`check_zero_weight_refs`]), whether their rule is served, answered
+/// `UNAVAILABLE` or dropped for a filter. An `ExtensionRef` on one of them
+/// would process no call, so it decides no answer; it is still a reference
+/// this controller does not resolve.
+fn check_zero_weight(
+    inputs: &Inputs,
+    index: &Index,
+    route_ns: &str,
+    zero_weight: &[&GrpcRouteRulesBackendRefs],
+    outcome: &mut ParentOutcome,
+) {
+    check_zero_weight_refs(
+        inputs,
+        index,
+        RouteKind::GrpcRoute,
+        route_ns,
+        zero_weight.iter().map(|br| ref_view(br)),
+        &mut outcome.problems,
+        &mut outcome.resolved_refs,
+        &mut outcome.resolved_refs_reason,
+    );
+    for br in zero_weight.iter().filter(|br| carries_extension_ref(br)) {
+        let problem = Problem::FilterUnsupported {
+            kind: format!(
+                "on backendRef {}, ExtensionRef",
+                shown_backend_ref(&br.name)
+            ),
+        };
+        if !outcome.problems.contains(&problem) {
+            outcome.problems.push(problem);
+        }
+        fail_ref(
+            &mut outcome.resolved_refs,
+            &mut outcome.resolved_refs_reason,
+            "InvalidKind",
+        );
+    }
 }
 
 /// Record `rule` as dropped whole, for `reasons`, its matches searched for a
@@ -966,6 +1016,14 @@ struct GrpcFilters {
     extension_ref: bool,
 }
 
+/// Whether a backendRef carries an `ExtensionRef` filter.
+fn carries_extension_ref(br: &GrpcRouteRulesBackendRefs) -> bool {
+    br.filters
+        .iter()
+        .flatten()
+        .any(|f| matches!(f.r#type, GrpcRouteRulesBackendRefsFiltersType::ExtensionRef))
+}
+
 /// Parse a GRPCRoute rule's filters, and those of its single backendRef,
 /// into IR filters, by the HTTPRoute code ([`super::parse_filters`]): a
 /// GRPCRoute filter is an HTTPRoute one of the same name, on the rule and on
@@ -977,7 +1035,8 @@ struct GrpcFilters {
 /// reports naming it. A type this build does not know takes the rule out
 /// and rejects the route. An `ExtensionRef`, which the Gateway API forbids
 /// skipping, is reported there and flagged here, on the rule or on any of
-/// its backendRefs: one on a backendRef runs on the calls sent to it.
+/// `refs`: one on a backendRef runs on the calls sent to it. `refs` leaves out
+/// those set aside at `weight: 0`, whose filters run on none.
 fn parse_filters(
     rule: &GrpcRouteRules,
     refs: &[&GrpcRouteRulesBackendRefs],
@@ -988,12 +1047,7 @@ fn parse_filters(
         .iter()
         .flatten()
         .any(|f| matches!(f.r#type, GrpcRouteRulesFiltersType::ExtensionRef))
-        || refs.iter().any(|br| {
-            br.filters
-                .iter()
-                .flatten()
-                .any(|f| matches!(f.r#type, GrpcRouteRulesBackendRefsFiltersType::ExtensionRef))
-        });
+        || refs.iter().any(|br| carries_extension_ref(br));
     // A filter that does not come back whole as an HTTPRoute one, which only
     // a drift between the generated types can cause, is never served
     // without what it lost: the rule is taken out.

@@ -2678,7 +2678,8 @@ mod tests {
             refs.message
         );
         assert!(
-            refs.message.contains("still sends it cleartext HTTP/1.1"),
+            refs.message
+                .contains("sends it is still cleartext HTTP/1.1"),
             "{}",
             refs.message
         );

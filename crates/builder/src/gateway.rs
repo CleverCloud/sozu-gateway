@@ -74,11 +74,11 @@ use sozu_gw_gateway_api::gateway::{
     GatewayTlsFrontendPerPortTlsValidationMode as PerPortValidationMode,
 };
 use sozu_gw_gateway_api::httproute::{
-    HttpRouteRules, HttpRouteRulesFilters, HttpRouteRulesFiltersRequestRedirectPathType,
-    HttpRouteRulesFiltersRequestRedirectScheme, HttpRouteRulesFiltersType,
-    HttpRouteRulesFiltersUrlRewritePathType, HttpRouteRulesMatches, HttpRouteRulesMatchesHeaders,
-    HttpRouteRulesMatchesHeadersType, HttpRouteRulesMatchesMethod, HttpRouteRulesMatchesPath,
-    HttpRouteRulesMatchesPathType, HttpRouteRulesMatchesQueryParams,
+    HttpRouteRules, HttpRouteRulesBackendRefs, HttpRouteRulesFilters,
+    HttpRouteRulesFiltersRequestRedirectPathType, HttpRouteRulesFiltersRequestRedirectScheme,
+    HttpRouteRulesFiltersType, HttpRouteRulesFiltersUrlRewritePathType, HttpRouteRulesMatches,
+    HttpRouteRulesMatchesHeaders, HttpRouteRulesMatchesHeadersType, HttpRouteRulesMatchesMethod,
+    HttpRouteRulesMatchesPath, HttpRouteRulesMatchesPathType, HttpRouteRulesMatchesQueryParams,
     HttpRouteRulesMatchesQueryParamsType, HttpRouteRulesRetry,
 };
 use sozu_gw_gateway_api::{Gateway, TcpRoute, UdpRoute};
@@ -1899,8 +1899,11 @@ fn attach_rule(
     resolved_refs_reason: &mut &'static str,
     dropped: &mut Vec<DroppedRule>,
 ) {
-    // backendRefs: exactly one Service backend (Sōzu cannot weight-split).
-    let refs: Vec<_> = rule.backend_refs.iter().flatten().collect();
+    // backendRefs: exactly one Service backend that receives traffic (Sōzu
+    // cannot weight-split); the ones beside it at `weight: 0` are only
+    // validated, below.
+    let (refs, zero_weight) =
+        set_aside_zero_weight(rule.backend_refs.iter().flatten().collect(), |br| br.weight);
     // Parse the route filters into IR filters (Phase 3). Unsupported filters /
     // sub-fields are reported and skipped, never silently mis-applied.
     let filter_problems = problems.len();
@@ -1909,8 +1912,10 @@ fn attach_rule(
     // `httproute_types.go:1896`). A rule's only backendRef is sent every
     // request the rule matches, so its filters apply to all of them, as a
     // frontend's do, after the rule's own: those process the request before
-    // it is forwarded (`:146-148`). The filters of one backendRef among
-    // several are refused below, with the split.
+    // it is forwarded (`:146-148`). A reference set aside at `weight: 0` is
+    // forwarded nothing, so its filters never run and are not read. The
+    // filters of one backendRef among several are refused below, with the
+    // split.
     let mut unreadable = false;
     let backend_ref_filters = match refs.as_slice() {
         [br] if br.filters.as_ref().is_some_and(|f| !f.is_empty()) => {
@@ -2082,11 +2087,12 @@ fn attach_rule(
 
     // Resolve the backend. A redirect-only rule has no backendRefs (the Gateway
     // API even forbids combining RequestRedirect with backendRefs), so it yields
-    // a frontend with no cluster; otherwise exactly one Service backendRef is
-    // required (Sōzu cannot weight-split across clusters). Every refusal
-    // below, a weighted split and a single `weight: 0` included, is reported
-    // in `ResolvedRefs` only, never as a dropped rule: the Gateway API keeps
-    // a rule with invalid backends (answering `500`) and the route accepted.
+    // a frontend with no cluster; otherwise exactly one Service backendRef
+    // with traffic to receive is required (Sōzu cannot weight-split across
+    // clusters). Every refusal below, a weighted split and a single
+    // `weight: 0` included, is reported in `ResolvedRefs` only, never as a
+    // dropped rule: the Gateway API keeps a rule with invalid backends
+    // (answering `500`) and the route accepted.
     // A redirect on that backendRef keeps its cluster: Sōzu answers a
     // frontend's redirect before it looks at the cluster, the shape every
     // redirect case of the `rewrite_redirect_probe` record carries.
@@ -2101,22 +2107,20 @@ fn attach_rule(
             return;
         }
     } else {
-        let refs: Vec<BackendRefView> = refs
-            .iter()
-            .map(|br| BackendRefView {
-                group: br.group.clone(),
-                kind: br.kind.clone(),
-                name: br.name.clone(),
-                namespace: br.namespace.clone(),
-                port: br.port,
-                weight: br.weight,
-                has_filters: br.filters.as_ref().is_some_and(|f| !f.is_empty()),
-            })
-            .collect();
+        let view = |br: &&HttpRouteRulesBackendRefs| BackendRefView {
+            group: br.group.clone(),
+            kind: br.kind.clone(),
+            name: br.name.clone(),
+            namespace: br.namespace.clone(),
+            port: br.port,
+            weight: br.weight,
+            has_filters: br.filters.as_ref().is_some_and(|f| !f.is_empty()),
+        };
+        let refs: Vec<BackendRefView> = refs.iter().map(view).collect();
         // A rule refused for its filters programs nothing, so its Service
         // gets no cluster: the backendRef is only looked up, for the status,
         // and recorded nowhere, since nothing of the rule reads its pods.
-        if unprogrammable {
+        let resolved = if unprogrammable {
             rule_backend_servable(
                 inputs,
                 index,
@@ -2128,21 +2132,35 @@ fn attach_rule(
                 resolved_refs,
                 resolved_refs_reason,
             );
-            return;
-        }
-        let Some(cluster_id) = resolve_rule_backend(
+            None
+        } else {
+            resolve_rule_backend(
+                inputs,
+                index,
+                clusters,
+                backends,
+                referenced,
+                RouteKind::HttpRoute,
+                route_ns,
+                &refs,
+                problems,
+                resolved_refs,
+                resolved_refs_reason,
+            )
+        };
+        // After the reference that serves the rule, whose failure is the
+        // reason worth giving first.
+        check_zero_weight_refs(
             inputs,
             index,
-            clusters,
-            backends,
-            referenced,
             RouteKind::HttpRoute,
             route_ns,
-            &refs,
+            zero_weight.iter().map(view),
             problems,
             resolved_refs,
             resolved_refs_reason,
-        ) else {
+        );
+        let Some(cluster_id) = resolved else {
             return;
         };
         Some(cluster_id)
@@ -2164,6 +2182,64 @@ fn attach_rule(
     );
 }
 
+/// Split the `backendRefs` of an HTTP-family rule into those that decide how
+/// it is served and those set aside at `weight: 0`. Such a reference is sent
+/// nothing, so a rule leaving exactly one other with a positive weight is no
+/// split: it is served as if that one were its only `backendRef`, which is
+/// how canary tools write 0 % and 100 %. With several positive weights Sōzu
+/// cannot honour, or none, nothing is set aside and the rule is refused
+/// whole ([`check_rule_backend`]). An unset weight is `1`.
+fn set_aside_zero_weight<T>(
+    refs: Vec<&T>,
+    weight: impl Fn(&T) -> Option<i32>,
+) -> (Vec<&T>, Vec<&T>) {
+    let positive = |br: &&T| weight(br).unwrap_or(1) > 0;
+    if refs.iter().filter(|br| positive(br)).count() == 1 {
+        refs.into_iter().partition(positive)
+    } else {
+        (refs, Vec::new())
+    }
+}
+
+/// Validate the references [`set_aside_zero_weight`] set aside: each still
+/// owes the route its `ResolvedRefs` verdict, and is reported as it would be
+/// with traffic to receive, though the rule is served without it. Its pods
+/// are not read, nor its Service recorded as referenced: a canary scaled to
+/// zero is a normal state, and nothing programmed depends on it.
+#[allow(clippy::too_many_arguments)]
+fn check_zero_weight_refs(
+    inputs: &Inputs,
+    index: &Index,
+    kind: RouteKind,
+    route_ns: &str,
+    refs: impl Iterator<Item = BackendRefView>,
+    problems: &mut Vec<Problem>,
+    resolved_refs: &mut bool,
+    resolved_refs_reason: &mut &'static str,
+) {
+    for br in refs {
+        let mut found = Vec::new();
+        // Looked up as a lone reference, whose own `weight: 0` would be
+        // refused as a drain before the rest is checked.
+        rule_backend_servable(
+            inputs,
+            index,
+            &mut BTreeSet::new(),
+            kind,
+            route_ns,
+            &[BackendRefView { weight: None, ..br }],
+            &mut found,
+            resolved_refs,
+            resolved_refs_reason,
+        );
+        for problem in found {
+            if !problems.contains(&problem) {
+                problems.push(problem);
+            }
+        }
+    }
+}
+
 /// The Service port the one `backendRef` of an HTTP-family rule names, once
 /// [`check_rule_backend`] admits it.
 struct RuleBackend<'r> {
@@ -2173,9 +2249,10 @@ struct RuleBackend<'r> {
 }
 
 /// What [`resolve_rule_backend`] refuses before it reads the Service: more
-/// than one backendRef, another kind than a Service, a `weight: 0` drain, a
-/// cross-namespace reference no ReferenceGrant allows, no port. `None` when
-/// it refuses, with the reason reported and `ResolvedRefs` failed.
+/// than one backendRef left by [`set_aside_zero_weight`], another kind than a
+/// Service, a `weight: 0` drain, a cross-namespace reference no
+/// ReferenceGrant allows, no port. `None` when it refuses, with the reason
+/// reported and `ResolvedRefs` failed.
 ///
 /// Sōzu routes a frontend to one cluster and picks a backend per connection,
 /// so a weighted split across several refs cannot be expressed, nor a single
