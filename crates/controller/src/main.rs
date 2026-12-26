@@ -724,16 +724,18 @@ enum Wakeup {
     Resync,
     /// The Sōzu liveness tick: generation check only, unless it reset.
     SozuProbe,
-    /// The self-scheduled retry of a failed reconcile, with both ticks off:
-    /// generation check (the failure may have been a restart), then reconcile.
+    /// The self-scheduled retry of a failed reconcile, or of one that deferred
+    /// its status writes, with both ticks off: generation check (a failure may
+    /// have been a restart), then reconcile.
     Retry,
 }
 
 /// Whether a pass proceeds to a reconcile after its generation check. A
 /// liveness tick that found the generation unchanged has nothing *new* to
 /// apply, and proceeding would turn a 2 s probe into a full rebuild every 2 s
-/// — unless a previous reconcile failed and its work is still `pending`: then
-/// Sōzu answering again, same generation, is exactly the moment to retry it.
+/// — unless a previous reconcile failed, or deferred its status writes, and
+/// that work is still `pending`: then Sōzu answering, same generation, is
+/// exactly the moment to retry it.
 /// Without that, a transient socket failure during an apply left the desired
 /// state unapplied until an unrelated Kubernetes event or the resync tick —
 /// never, with the resync disabled. A tick that could not reach Sōzu at all
@@ -755,12 +757,14 @@ fn retry_by_nudge(outcome: shadow::GenerationCheck, has_probe_tick: bool) -> boo
     outcome == shadow::GenerationCheck::ProbeFailed && !has_probe_tick
 }
 
-/// Whether a failed reconcile must schedule its own retry. The liveness tick
+/// Whether a reconcile that left work pending (it failed, or deferred its
+/// status writes) must schedule its own retry. The liveness tick
 /// retries pending work on its next successful probe and the resync tick
 /// rebuilds regardless, so with either one running the retry is theirs. With
 /// both disabled nothing else ever runs it again on a quiet cluster: a
 /// transient socket failure during one apply would leave the desired state
-/// unapplied until an unrelated watch event — possibly never.
+/// unapplied (or the status unwritten) until an unrelated watch event —
+/// possibly never.
 fn retry_reconcile_by_nudge(has_probe_tick: bool, has_resync: bool) -> bool {
     !has_probe_tick && !has_resync
 }
@@ -1032,27 +1036,83 @@ fn parse_publish_service(value: &str) -> Option<(&str, &str)> {
     })
 }
 
+/// How long the scoped Gateway's identity check waits for the apiserver.
+/// Shorter than the client's own timeouts: the check comes before the apply,
+/// and an apiserver that hangs (one being withdrawn, typically) must not hold
+/// back an endpoint change the caches already hold. Giving up costs little:
+/// the pass goes on from the caches and its status writes wait for the next.
+/// The check after the apply is bounded alike: the loop runs one pass at a
+/// time, so waiting there holds back the next change, or the re-programming of
+/// a Sōzu that restarted meanwhile.
+const IDENTITY_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// What the apiserver said of the Gateway this instance is pinned to, when it
+/// did not say that the Gateway is gone (an error of
+/// [`verify_gateway_identity`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GatewayIdentity {
+    /// Still the pinned one, or the instance is pinned to none.
+    Verified,
+    /// No answer about the Gateway: only the cache can tell.
+    Unknown,
+}
+
 /// Names can be reused after deletion. An old Pod must never program the
 /// replacement Gateway or publish its old Service address into its status.
-async fn verify_gateway_identity(args: &Args, client: &Client) -> Result<()> {
+///
+/// Only an answer about the Gateway is an error: it no longer exists, has
+/// another uid, or is being deleted. Anything else (a transport error, a 5xx,
+/// a throttled or refused request) says nothing about it, and must not keep a
+/// Sōzu that restarted empty from being programmed out of the caches.
+///
+/// `known_gone` carries such an answer from one pass to the next: a uid never
+/// comes back, so an apiserver that falls silent afterwards takes nothing back,
+/// even while the cache still holds the old Gateway. Only a positive answer
+/// clears it.
+async fn verify_gateway_identity(
+    args: &Args,
+    client: &Client,
+    known_gone: &mut bool,
+) -> Result<GatewayIdentity> {
     let Some(uid) = &args.gateway_uid else {
-        return Ok(());
+        return Ok(GatewayIdentity::Verified);
     };
     let scope = args
         .gateway_scope
         .gateway_scope
         .as_ref()
         .context("--gateway-uid requires --gateway-scope")?;
-    let gateway = Api::<Gateway>::namespaced(client.clone(), &scope.namespace)
-        .get_opt(&scope.name)
-        .await
-        .context("verify the scoped Gateway identity")?
-        .context("the scoped Gateway no longer exists")?;
+    let api = Api::<Gateway>::namespaced(client.clone(), &scope.namespace);
+    let answer = tokio::time::timeout(IDENTITY_CHECK_TIMEOUT, api.get_opt(&scope.name)).await;
+    let answer = match answer {
+        Ok(Ok(gateway)) => Some(gateway),
+        Ok(Err(e)) => {
+            warn!(error = %e, "could not verify the scoped Gateway identity");
+            None
+        }
+        Err(_elapsed) => {
+            warn!(
+                timeout_secs = IDENTITY_CHECK_TIMEOUT.as_secs(),
+                "the apiserver did not answer the scoped Gateway identity check in time"
+            );
+            None
+        }
+    };
+    let Some(gateway) = answer else {
+        anyhow::ensure!(
+            !*known_gone,
+            "the apiserver already reported the scoped Gateway gone, replaced or being deleted"
+        );
+        return Ok(GatewayIdentity::Unknown);
+    };
+    *known_gone = true;
+    let gateway = gateway.context("the scoped Gateway no longer exists")?;
     anyhow::ensure!(
         gateway.metadata.uid.as_ref() == Some(uid) && gateway.metadata.deletion_timestamp.is_none(),
         "the scoped Gateway was replaced or is being deleted"
     );
-    Ok(())
+    *known_gone = false;
+    Ok(GatewayIdentity::Verified)
 }
 
 /// Infrastructure provisioning is separate from socket reconciliation. One
@@ -1140,6 +1200,25 @@ fn sozu_request_headers(args: &Args) -> SozuRequestHeaders {
     }
 }
 
+/// What a reconcile that did not fail left to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    Complete,
+    /// Sōzu holds the desired state, but the apiserver did not confirm the
+    /// scoped Gateway's identity, so status (and Events, when it was already
+    /// silent before the apply) were not written. Not a failure: the Pod
+    /// serves its routes. The pass is run again like a failed one, or a quiet
+    /// cluster could leave the status unwritten for good.
+    StatusDeferred,
+}
+
+/// What a pass that did not fail leaves to the run loop: whether work is
+/// pending, and the self-scheduled retry of it when no tick would run it.
+fn left_by(pass: Pass, self_retry: bool) -> (bool, Option<RetryTimer>) {
+    let pending = pass == Pass::StatusDeferred;
+    (pending, (pending && self_retry).then(scheduled_retry))
+}
+
 /// One global reconcile: caches → IR → diff → apply. Advances `shadow` (the
 /// last-applied IR) to the desired IR only on a successful apply; a failed
 /// push replays onto it the requests Sōzu acknowledged when the result
@@ -1154,8 +1233,9 @@ async fn reconcile(
     problem_events: &mut events::ProblemEvents,
     referenced_services: &RwLock<BTreeSet<String>>,
     exposure: &[ExposedPort],
-) -> Result<()> {
-    verify_gateway_identity(args, client).await?;
+    gateway_known_gone: &mut bool,
+) -> Result<Pass> {
+    let identity = verify_gateway_identity(args, client, gateway_known_gone).await?;
     let cfg = BuildConfig {
         class_name: args.class_name.clone(),
         class_is_default: class_is_default(stores, &args.class_name),
@@ -1195,6 +1275,12 @@ async fn reconcile(
             inputs.gateways.len() == 1 && inputs.gateways[0].metadata.uid.as_ref() == Some(uid),
             "waiting for the scoped Gateway incarnation in the reflector cache"
         );
+        // A deletion is never taken back, so the cache's word is enough when
+        // the apiserver gave none.
+        anyhow::ensure!(
+            inputs.gateways[0].metadata.deletion_timestamp.is_none(),
+            "the scoped Gateway is being deleted"
+        );
     }
     let out = build(&cfg, &inputs);
 
@@ -1227,10 +1313,15 @@ async fn reconcile(
     // Surface the problems on their owning objects (kubectl describe), before
     // and independent of the apply: a broken Secret must be visible to its
     // owner even when the socket push fails. Best-effort, diffed against the
-    // previous pass so resyncs do not flood etcd with duplicate events.
-    problem_events
-        .publish_new(&out, &listener_sets.refusals)
-        .await;
+    // previous pass so resyncs do not flood etcd with duplicate events. An
+    // apiserver that just failed to answer is not asked: each Event could hold
+    // the apply back for as long as the client waits, and a failed publication
+    // is never retried, where one not attempted goes out on the next pass.
+    if identity == GatewayIdentity::Verified {
+        problem_events
+            .publish_new(&out, &listener_sets.refusals)
+            .await;
+    }
 
     let requests = tr::reconcile(&shadow.ir, &out.ir).context("translate IR to commands")?;
     if requests.is_empty() {
@@ -1298,8 +1389,16 @@ async fn reconcile(
     // makes apiserver calls, so the pre-build check is not "a moment ago", and
     // `write_route` guards only the *route*'s identity — nothing downstream
     // notices that our Gateway was replaced. Worse, its 409 path re-merges and
-    // retries, so a stale writer wins the race instead of losing it.
-    verify_gateway_identity(args, client).await?;
+    // retries, so a stale writer wins the race instead of losing it. Without a
+    // positive answer nothing is written; an apiserver that was silent before
+    // the apply is not waited for a second time.
+    if identity == GatewayIdentity::Unknown
+        || verify_gateway_identity(args, client, gateway_known_gone).await?
+            == GatewayIdentity::Unknown
+    {
+        warn!("scoped Gateway identity not verified: status writes deferred to the next pass");
+        return Ok(Pass::StatusDeferred);
+    }
 
     // Report Gateway API status (best-effort; never fails the reconcile). It is
     // loop-safe: a no-op patch is skipped, so our own writes don't re-trigger.
@@ -1371,7 +1470,7 @@ async fn reconcile(
         status::write_ingress_status(client, &out.results, &lb_points).await;
     }
 
-    Ok(())
+    Ok(Pass::Complete)
 }
 
 #[tokio::main]
@@ -1819,7 +1918,7 @@ async fn main() -> Result<()> {
     if !has_probe_tick {
         info!("Sōzu liveness probe disabled (sozu-probe-secs = 0)");
     }
-    // With neither tick, a failed reconcile schedules its own delayed retry;
+    // With neither tick, pending work schedules its own delayed retry;
     // otherwise the ticks retry it and a timer would only double them.
     let self_retry = retry_reconcile_by_nudge(has_probe_tick, resync.is_some());
     let mut retry: Option<RetryTimer> = None;
@@ -1827,15 +1926,19 @@ async fn main() -> Result<()> {
     // While it holds, the liveness tick retries at debug: the check warns on
     // every failure, and a dead data plane is not news every two seconds.
     let mut sozu_unreachable = false;
-    // Work a failed reconcile left behind, to be retried by the next successful
-    // probe rather than waiting for an unrelated event.
-    let mut pending_reconcile = false;
+    // Work a failed reconcile, or one that deferred its status writes, left
+    // behind, to be retried by the next successful probe rather than waiting
+    // for an unrelated event.
+    let mut pending_reconcile: bool;
 
     // Graceful shutdown on the signals Kubernetes uses on Pod termination, so we
     // stop cleanly within the grace period instead of being SIGKILLed.
     use tokio::signal::unix::{signal, SignalKind};
     let mut sigterm = signal(SignalKind::terminate()).context("install SIGTERM handler")?;
     let mut sigint = signal(SignalKind::interrupt()).context("install SIGINT handler")?;
+
+    // Whether the apiserver ever said that the pinned Gateway is gone.
+    let mut gateway_known_gone = false;
 
     // Event publisher for reported problems, with its diff baseline.
     let mut problem_events = events::ProblemEvents::new(ops_client.clone());
@@ -1851,12 +1954,14 @@ async fn main() -> Result<()> {
         &mut problem_events,
         &referenced_services,
         &exposure,
+        &mut gateway_known_gone,
     )
     .await
     {
-        Ok(()) => {
+        Ok(pass) => {
             self_metrics.record_reconcile(started.elapsed(), true);
             mark_ready(&ready);
+            (pending_reconcile, retry) = left_by(pass, self_retry);
         }
         Err(e) => {
             self_metrics.record_reconcile(started.elapsed(), false);
@@ -2012,17 +2117,17 @@ async fn main() -> Result<()> {
             &mut problem_events,
             &referenced_services,
             &exposure,
+            &mut gateway_known_gone,
         )
         .await
         {
-            Ok(()) => {
+            Ok(pass) => {
                 self_metrics.record_reconcile(started.elapsed(), true);
                 mark_ready(&ready);
-                pending_reconcile = false;
                 // A watch event that reconciled successfully inside the retry
                 // window has done the retry's work: disarm it, or it would run
-                // one redundant full rebuild.
-                retry = None;
+                // one redundant full rebuild. Deferred status writes arm it.
+                (pending_reconcile, retry) = left_by(pass, self_retry);
             }
             Err(e) => {
                 self_metrics.record_reconcile(started.elapsed(), false);
@@ -2232,23 +2337,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pinned_workers_reject_replaced_deleted_and_unreadable_gateways() {
+    async fn only_an_answer_about_the_gateway_rejects_a_pinned_worker() {
         use kube::client::Body;
         use serde_json::json;
-        let args = Args::try_parse_from([
-            "controller",
-            "--gateway-scope",
-            "demo/gw",
-            "--gateway-uid",
-            "original",
-        ])
-        .unwrap();
+        let args = pinned_args("");
         for (code, uid, deleting, expected) in [
-            (200, "original", false, true),
-            (200, "replacement", false, false),
-            (200, "original", true, false),
-            (404, "", false, false),
-            (403, "", false, false),
+            (200, "original", false, Some(GatewayIdentity::Verified)),
+            (200, "replacement", false, None),
+            (200, "original", true, None),
+            (404, "", false, None),
+            (403, "", false, Some(GatewayIdentity::Unknown)),
+            (429, "", false, Some(GatewayIdentity::Unknown)),
+            (503, "", false, Some(GatewayIdentity::Unknown)),
         ] {
             let service = tower::service_fn(move |request: http::Request<Body>| async move {
                 assert_eq!(request.method(), http::Method::GET);
@@ -2268,7 +2368,7 @@ mod tests {
                     gateway
                 } else {
                     json!({"apiVersion": "v1", "kind": "Status", "status": "Failure",
-                        "code": code, "reason": if code == 404 {"NotFound"} else {"Forbidden"}, "message": "unavailable"})
+                        "code": code, "reason": if code == 404 {"NotFound"} else {""}, "message": "unavailable"})
                 };
                 Ok::<_, std::convert::Infallible>(
                     http::Response::builder()
@@ -2279,8 +2379,379 @@ mod tests {
             });
             let client = Client::new(service, "default");
             assert_eq!(
-                verify_gateway_identity(&args, &client).await.is_ok(),
-                expected
+                verify_gateway_identity(&args, &client, &mut false)
+                    .await
+                    .ok(),
+                expected,
+                "{code} {uid} {deleting}"
+            );
+        }
+    }
+
+    /// A GET that hangs is given up long before the client's own timeouts, so
+    /// it cannot hold back an endpoint change the caches already hold.
+    #[tokio::test(start_paused = true)]
+    async fn a_hanging_identity_check_is_given_up_quickly() {
+        use kube::client::Body;
+        let service = tower::service_fn(|_: http::Request<Body>| {
+            std::future::pending::<Result<http::Response<Body>, std::convert::Infallible>>()
+        });
+        let started = tokio::time::Instant::now();
+        let client = Client::new(service, "default");
+        let identity = verify_gateway_identity(&pinned_args(""), &client, &mut false).await;
+        assert_eq!(identity.unwrap(), GatewayIdentity::Unknown);
+        assert_eq!(started.elapsed(), IDENTITY_CHECK_TIMEOUT);
+    }
+
+    /// How the fake apiserver answers a GET of the pinned Gateway.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum GatewayGet {
+        Current,
+        Replaced,
+        Deleting,
+        Status(u16),
+        Unreachable,
+    }
+
+    fn pinned_gateway(uid: &str, deleting: bool) -> serde_json::Value {
+        let mut gateway = serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway",
+            "metadata": { "namespace": "demo", "name": "gw", "uid": uid,
+                "generation": 1, "resourceVersion": "1" },
+            "spec": { "gatewayClassName": "sozu",
+                "listeners": [{ "name": "http", "port": 80, "protocol": "HTTP" }] }
+        });
+        if deleting {
+            gateway["metadata"]["deletionTimestamp"] = serde_json::json!("2026-09-10T00:00:00Z");
+        }
+        gateway
+    }
+
+    fn pinned_args(shadow_file: &str) -> Args {
+        Args::try_parse_from([
+            "controller",
+            "--gateway-scope",
+            "demo/gw",
+            "--gateway-uid",
+            "original",
+            "--shadow-file",
+            shadow_file,
+        ])
+        .unwrap()
+    }
+
+    /// One pinned worker: its caches (a Gateway, and a route with one rule
+    /// served and one dropped, so that there is an Event to publish), a fake
+    /// Sōzu that accepts everything, and an apiserver answering the successive
+    /// GETs of the Gateway from a script whose last entry repeats.
+    struct PinnedWorker {
+        args: Args,
+        stores: Stores,
+        agent: SozuAgentHandle,
+        client: Client,
+        shadow: shadow::Shadow,
+        events: events::ProblemEvents,
+        script: Arc<std::sync::Mutex<Vec<GatewayGet>>>,
+        /// Method and path of every request that is not a GET.
+        writes: Arc<std::sync::Mutex<Vec<String>>>,
+        known_gone: bool,
+        dir: std::path::PathBuf,
+    }
+
+    impl PinnedWorker {
+        fn new(name: &str, cached: serde_json::Value, script: &[GatewayGet]) -> Self {
+            fn store<K>(objects: Vec<serde_json::Value>) -> Store<K>
+            where
+                K: Resource<DynamicType = ()> + DeserializeOwned + Clone + 'static,
+            {
+                let (store, mut writer) = reflector::store();
+                for object in objects {
+                    writer.apply_watcher_event(&watcher::Event::Apply(
+                        serde_json::from_value(object).unwrap(),
+                    ));
+                }
+                store
+            }
+            let dir =
+                std::env::temp_dir().join(format!("sozu-gw-pinned-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).unwrap();
+            let socket = dir.join("sozu.sock");
+            spawn_accepting_fake_sozu(&socket);
+
+            let script = Arc::new(std::sync::Mutex::new(script.to_vec()));
+            let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let client = scripted_apiserver(script.clone(), writes.clone());
+            let route = serde_json::json!({
+                "metadata": { "namespace": "demo", "name": "web", "uid": "route",
+                    "generation": 1, "resourceVersion": "1" },
+                "spec": { "parentRefs": [{ "name": "gw" }], "hostnames": ["web.example.com"],
+                    "rules": [
+                        { "filters": [{ "type": "RequestRedirect",
+                            "requestRedirect": { "scheme": "https" } }] },
+                        { "matches": [{ "path": { "type": "PathPrefix", "value": "/mirror" } }],
+                          "filters": [{ "type": "RequestMirror",
+                            "requestMirror": { "backendRef": { "name": "web", "port": 80 } } }] }
+                    ] }
+            });
+            Self {
+                args: pinned_args(&dir.join("shadow.json").to_string_lossy()),
+                stores: Stores {
+                    ingresses: store(vec![]),
+                    namespaces: store(vec![]),
+                    ingress_classes: store(vec![]),
+                    services: store(vec![]),
+                    endpointslices: store(vec![]),
+                    secrets: store(vec![]),
+                    gateway_classes: store(vec![serde_json::json!({
+                        "metadata": { "name": "sozu" },
+                        "spec": { "controllerName": "sozu.io/gateway-controller" }
+                    })]),
+                    gateways: store(vec![cached]),
+                    http_routes: store(vec![route]),
+                    reference_grants: store(vec![]),
+                    tcp_routes: store(vec![]),
+                    udp_routes: store(vec![]),
+                    listener_sets: store(vec![]),
+                    listener_sets_served: false,
+                    backend_tls_policies: store(vec![]),
+                    config_maps: store(vec![]),
+                    grpc_routes: store(vec![]),
+                },
+                agent: SozuAgentHandle::spawn(socket.to_string_lossy()).unwrap(),
+                events: events::ProblemEvents::new(client.clone()),
+                client,
+                shadow: shadow::Shadow::empty(None),
+                script,
+                writes,
+                known_gone: false,
+                dir,
+            }
+        }
+
+        async fn reconcile(&mut self) -> Result<Pass> {
+            reconcile(
+                &self.args,
+                &self.client,
+                &self.stores,
+                &self.agent,
+                &mut self.shadow,
+                &mut self.events,
+                &RwLock::new(BTreeSet::new()),
+                &BuildConfig::default().exposure,
+                &mut self.known_gone,
+            )
+            .await
+        }
+
+        /// The shadow advances only once Sōzu acknowledged the batch.
+        fn programmed(&self) -> bool {
+            !self.shadow.ir.frontends.is_empty()
+        }
+
+        fn writes(&self) -> Vec<String> {
+            self.writes.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for PinnedWorker {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn spawn_accepting_fake_sozu(path: &std::path::Path) {
+        use sozu_command_lib::channel::Channel;
+        use sozu_command_lib::proto::command::{Request, Response, ResponseStatus};
+
+        let listener = std::os::unix::net::UnixListener::bind(path).expect("bind fake sozu");
+        std::thread::spawn(move || {
+            // A pass that refuses to apply never connects: the thread then
+            // stays here until the test process ends.
+            let (stream, _) = listener.accept().expect("accept");
+            stream.set_nonblocking(true).expect("set nonblocking");
+            let mut channel: Channel<Response, Request> =
+                Channel::new(mio::net::UnixStream::from_std(stream), 16_384, 65_536);
+            channel.blocking().expect("set blocking");
+            while channel
+                .read_message_blocking_timeout(Some(Duration::from_secs(5)))
+                .is_ok()
+            {
+                let accepted = Response {
+                    status: ResponseStatus::Ok as i32,
+                    message: String::new(),
+                    content: None,
+                };
+                if channel.write_message(&accepted).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    fn scripted_apiserver(
+        script: Arc<std::sync::Mutex<Vec<GatewayGet>>>,
+        writes: Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> Client {
+        use kube::client::Body;
+        use serde_json::json;
+        let service = tower::service_fn(move |request: http::Request<Body>| {
+            let script = script.clone();
+            let writes = writes.clone();
+            async move {
+                let path = request.uri().path().to_string();
+                let answer = if request.method() != http::Method::GET {
+                    writes
+                        .lock()
+                        .unwrap()
+                        .push(format!("{} {path}", request.method()));
+                    GatewayGet::Status(500)
+                } else if path.ends_with("/gateways/gw") {
+                    let mut script = script.lock().unwrap();
+                    if script.len() > 1 {
+                        script.remove(0)
+                    } else {
+                        script[0]
+                    }
+                } else {
+                    GatewayGet::Status(404)
+                };
+                let (code, body) = match answer {
+                    GatewayGet::Current => (200, pinned_gateway("original", false)),
+                    GatewayGet::Replaced => (200, pinned_gateway("replacement", false)),
+                    GatewayGet::Deleting => (200, pinned_gateway("original", true)),
+                    GatewayGet::Status(code) => (
+                        code,
+                        json!({ "apiVersion": "v1", "kind": "Status", "status": "Failure",
+                            "code": code, "reason": if code == 404 { "NotFound" } else { "" },
+                            "message": "refused" }),
+                    ),
+                    GatewayGet::Unreachable => {
+                        return Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+                    }
+                };
+                Ok(http::Response::builder()
+                    .status(code)
+                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap())
+            }
+        });
+        Client::new(service, "default")
+    }
+
+    /// A Sōzu that restarts during an apiserver outage is programmed again from
+    /// the caches; what needs the apiserver waits for it, and is not lost.
+    #[tokio::test]
+    async fn a_pinned_worker_programs_sozu_while_the_apiserver_cannot_answer() {
+        for (name, outage) in [
+            ("refused", GatewayGet::Unreachable),
+            ("unavailable", GatewayGet::Status(503)),
+            ("throttled", GatewayGet::Status(429)),
+            ("forbidden", GatewayGet::Status(403)),
+        ] {
+            let mut worker = PinnedWorker::new(name, pinned_gateway("original", false), &[outage]);
+            let pass = worker.reconcile().await.expect(name);
+            assert_eq!(pass, Pass::StatusDeferred, "{name}");
+            assert!(worker.programmed(), "{name}");
+            assert_eq!(worker.writes(), Vec::<String>::new(), "{name}");
+
+            *worker.script.lock().unwrap() = vec![GatewayGet::Current];
+            let pass = worker.reconcile().await.expect(name);
+            assert_eq!(pass, Pass::Complete, "{name}");
+            let writes = worker.writes();
+            for (method, resource) in [("POST", "/events"), ("PATCH", "/gateways/gw/status")] {
+                assert!(
+                    writes
+                        .iter()
+                        .any(|w| w.starts_with(method) && w.ends_with(resource)),
+                    "{name}: {method} {resource} missing from {writes:?}"
+                );
+            }
+        }
+    }
+
+    /// Only the apiserver saying so, now or earlier through the cache, keeps
+    /// the state out of Sōzu.
+    #[tokio::test]
+    async fn a_pinned_worker_never_programs_a_gateway_known_to_be_gone() {
+        for (name, cached, answer) in [
+            ("absent", ("original", false), GatewayGet::Status(404)),
+            ("replaced", ("original", false), GatewayGet::Replaced),
+            ("deleting", ("original", false), GatewayGet::Deleting),
+            (
+                "cached-replaced",
+                ("replacement", false),
+                GatewayGet::Unreachable,
+            ),
+            (
+                "cached-deleting",
+                ("original", true),
+                GatewayGet::Unreachable,
+            ),
+        ] {
+            let mut worker = PinnedWorker::new(name, pinned_gateway(cached.0, cached.1), &[answer]);
+            assert!(worker.reconcile().await.is_err(), "{name}");
+            assert!(!worker.programmed(), "{name}");
+            assert_eq!(worker.writes(), Vec::<String>::new(), "{name}");
+        }
+    }
+
+    /// An apiserver that falls silent after saying that the Gateway is gone has
+    /// taken nothing back, however late the cache is. A positive answer does.
+    #[tokio::test]
+    async fn a_pinned_worker_remembers_that_its_gateway_is_gone() {
+        for (name, gone) in [
+            ("gone-absent", GatewayGet::Status(404)),
+            ("gone-replaced", GatewayGet::Replaced),
+            ("gone-deleting", GatewayGet::Deleting),
+        ] {
+            let mut worker = PinnedWorker::new(
+                name,
+                pinned_gateway("original", false),
+                &[gone, GatewayGet::Unreachable],
+            );
+            for _ in 0..3 {
+                assert!(worker.reconcile().await.is_err(), "{name}");
+                assert!(!worker.programmed(), "{name}");
+            }
+            assert_eq!(worker.writes(), Vec::<String>::new(), "{name}");
+
+            *worker.script.lock().unwrap() = vec![
+                GatewayGet::Current,
+                GatewayGet::Current,
+                GatewayGet::Unreachable,
+            ];
+            assert_eq!(worker.reconcile().await.expect(name), Pass::Complete);
+            assert_eq!(worker.reconcile().await.expect(name), Pass::StatusDeferred);
+        }
+    }
+
+    /// The check after the apply still fences every status write, but an
+    /// apiserver that stops answering in between does not turn a pass that
+    /// programmed Sōzu into a failed one.
+    #[tokio::test]
+    async fn a_pinned_worker_writes_no_status_without_a_second_answer() {
+        for (name, second, deferred) in [
+            ("lost", GatewayGet::Unreachable, true),
+            ("replaced-late", GatewayGet::Replaced, false),
+        ] {
+            let mut worker = PinnedWorker::new(
+                name,
+                pinned_gateway("original", false),
+                &[GatewayGet::Current, second],
+            );
+            let pass = worker.reconcile().await;
+            assert_eq!(
+                matches!(pass, Ok(Pass::StatusDeferred)),
+                deferred,
+                "{name}: {pass:?}"
+            );
+            assert_eq!(pass.is_err(), !deferred, "{name}");
+            assert!(worker.programmed(), "{name}");
+            assert!(
+                !worker.writes().iter().any(|w| w.ends_with("/status")),
+                "{name}: {:?}",
+                worker.writes()
             );
         }
     }
@@ -3002,6 +3473,18 @@ mod tests {
         // With both off, nothing else ever retries on a quiet cluster: the
         // failed apply would stay unapplied until an unrelated watch event.
         assert!(retry_reconcile_by_nudge(false, false));
+    }
+
+    #[tokio::test]
+    async fn deferred_status_writes_stay_pending_and_retry_themselves_without_ticks() {
+        for self_retry in [true, false] {
+            let (pending, retry) = left_by(Pass::StatusDeferred, self_retry);
+            assert!(pending);
+            assert_eq!(retry.is_some(), self_retry);
+            // A complete pass disarms whatever was scheduled.
+            let (pending, retry) = left_by(Pass::Complete, self_retry);
+            assert!(!pending && retry.is_none());
+        }
     }
 
     #[tokio::test(start_paused = true)]
