@@ -684,6 +684,140 @@ fn a_rule_whose_backend_cannot_be_served_is_answered_unavailable() {
     }
 }
 
+/// A rule leaving one backendRef with a positive weight is served by it, as
+/// an HTTPRoute's: a zero-weight reference is validated and reported, an
+/// `ExtensionRef` it carries included, but no call is answered `UNAVAILABLE`
+/// for it, since none would have reached it.
+#[test]
+fn a_rule_leaving_one_positive_weight_is_served_by_that_backend() {
+    let extension = json!([{ "type": "ExtensionRef",
+        "extensionRef": { "group": "auth.example.com", "kind": "Policy", "name": "jwt" } }]);
+    let cases = [
+        (json!({ "name": "api", "port": 8080, "weight": 0 }), None),
+        (
+            json!({ "name": "nope", "port": 8080, "weight": 0 }),
+            Some((
+                "BackendNotFound",
+                Problem::ServiceNotFound {
+                    service: "nope".into(),
+                },
+            )),
+        ),
+        (
+            json!({ "name": "secure", "port": 8080, "weight": 0 }),
+            Some((
+                "UnsupportedProtocol",
+                Problem::UnsupportedGrpcAppProtocol {
+                    service: "secure".into(),
+                    port: 8080,
+                    app_protocol: "kubernetes.io/wss".into(),
+                },
+            )),
+        ),
+        (
+            json!({ "name": "api", "port": 8080, "weight": 0, "filters": extension }),
+            Some((
+                "InvalidKind",
+                Problem::FilterUnsupported {
+                    kind: "on backendRef api, ExtensionRef".into(),
+                },
+            )),
+        ),
+    ];
+    for (canary, reported) in cases {
+        let out = build(
+            &h2c(),
+            &inputs(vec![grpc_route(
+                "canary",
+                Some("http"),
+                json!([{
+                    "matches": [{ "method": { "service": "pkg.Echo", "method": "Say" } }],
+                    "backendRefs": [canary.clone(),
+                                    { "name": "grpc", "port": 8080, "weight": 100 }]
+                }]),
+            )]),
+        );
+        assert_eq!(
+            served(&out, &Call::post("/pkg.Echo/Say")),
+            only("demo.grpc.8080"),
+            "{canary}"
+        );
+        assert_eq!(out.ir.clusters.len(), 1, "{canary}: {:?}", out.ir.clusters);
+        let parent = &route(&out, RouteKind::GrpcRoute, "canary").parents[0];
+        assert!(parent.accepted, "{canary}: {parent:?}");
+        assert_eq!(parent.resolved_refs, reported.is_none(), "{canary}");
+        let (reason, problems) = match reported {
+            Some((reason, problem)) => (reason, vec![problem]),
+            None => ("ResolvedRefs", vec![]),
+        };
+        assert_eq!(parent.resolved_refs_reason, reason, "{canary}");
+        assert_eq!(parent.problems, problems, "{canary}");
+        assert_translates(&out);
+    }
+}
+
+/// A rule dropped for a filter still validates its zero-weight references:
+/// `ResolvedRefs` says what they resolve to, and the rule is dropped for its
+/// filter alone.
+#[test]
+fn a_dropped_rule_still_validates_its_zero_weight_backends() {
+    let extension = json!([{ "type": "ExtensionRef",
+        "extensionRef": { "group": "auth.example.com", "kind": "Policy", "name": "jwt" } }]);
+    for (canary, reason, problem) in [
+        (
+            json!({ "name": "api", "port": 8080, "weight": 0 }),
+            "ResolvedRefs",
+            None,
+        ),
+        (
+            json!({ "name": "nope", "port": 8080, "weight": 0 }),
+            "BackendNotFound",
+            Some(Problem::ServiceNotFound {
+                service: "nope".into(),
+            }),
+        ),
+        (
+            json!({ "name": "api", "namespace": "other", "port": 8080, "weight": 0 }),
+            "RefNotPermitted",
+            Some(Problem::BackendRefNotPermitted {
+                reference: "Service other/api".into(),
+            }),
+        ),
+        (
+            json!({ "name": "api", "port": 8080, "weight": 0, "filters": extension }),
+            "InvalidKind",
+            Some(Problem::FilterUnsupported {
+                kind: "on backendRef api, ExtensionRef".into(),
+            }),
+        ),
+    ] {
+        let out = build(
+            &h2c(),
+            &inputs(vec![grpc_route(
+                "canary",
+                Some("http"),
+                json!([{
+                    "filters": [{ "type": "RequestHeaderModifier",
+                        "requestHeaderModifier": { "set": [{ "name": "X-A", "value": "" }] } }],
+                    "backendRefs": [canary.clone(),
+                                    { "name": "grpc", "port": 8080, "weight": 100 }]
+                }]),
+            )]),
+        );
+        assert!(out.ir.frontends.is_empty(), "{canary}");
+        let parent = &route(&out, RouteKind::GrpcRoute, "canary").parents[0];
+        assert!(!parent.accepted, "{canary}: {parent:?}");
+        assert_eq!(parent.resolved_refs, problem.is_none(), "{canary}");
+        assert_eq!(parent.resolved_refs_reason, reason, "{canary}");
+        let [dropped] = parent.dropped_rules.as_slice() else {
+            panic!("{canary}: {:?}", parent.dropped_rules);
+        };
+        assert_eq!(dropped.problems.len(), 1, "{canary}: {dropped:?}");
+        let expected: Vec<Problem> = dropped.problems.iter().cloned().chain(problem).collect();
+        assert_eq!(parent.problems, expected, "{canary}");
+    }
+}
+
 /// An `ExtensionRef` filter, on the rule or on its backendRef, is never
 /// skipped: the calls it would have processed are answered `UNAVAILABLE`,
 /// even beside a catch-all that would otherwise serve them.

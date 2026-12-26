@@ -269,6 +269,186 @@ fn zero_weight_single_backend_is_drained_not_served() {
     assert_eq!(p.resolved_refs_reason, "BackendNotFound");
 }
 
+/// The Service `web` and its pods under another name.
+fn named_service(name: &str) -> (Service, EndpointSlice) {
+    let mut service = web_service();
+    service.metadata.name = Some(name.to_string());
+    let mut slice = web_slice();
+    slice.metadata.name = Some(format!("{name}-abc"));
+    slice.metadata.labels = Some(
+        [("kubernetes.io/service-name".to_string(), name.to_string())]
+            .into_iter()
+            .collect(),
+    );
+    (service, slice)
+}
+
+/// An HTTPRoute whose `/api` rule carries `backend_refs`, beside a catch-all
+/// rule to `canary`, which has a pod of its own.
+fn build_canary(backend_refs: serde_json::Value) -> sozu_gw_builder::BuildOutput {
+    let route: HttpRoute = from_json(json!({
+        "metadata": { "name": "route", "namespace": "demo" },
+        "spec": {
+            "parentRefs": [{ "name": "gw" }],
+            "hostnames": ["app.example.com"],
+            "rules": [
+                { "matches": [{ "path": { "type": "PathPrefix", "value": "/api" } }],
+                  "backendRefs": backend_refs },
+                { "backendRefs": [{ "name": "canary", "port": 80 }] }
+            ]
+        }
+    }));
+    let (canary, canary_slice) = named_service("canary");
+    let mut inputs = inputs_with(route);
+    inputs.services.push(Arc::new(canary));
+    inputs.endpointslices.push(Arc::new(canary_slice));
+    build(&BuildConfig::default(), &inputs)
+}
+
+/// The cluster `/api` is served from, `None` when it is not programmed.
+fn api_cluster(out: &sozu_gw_builder::BuildOutput) -> Option<&str> {
+    out.ir
+        .frontends
+        .iter()
+        .find(|f| f.path == ir::PathMatch::Prefix("/api".into()))
+        .and_then(|f| f.cluster_id.as_deref())
+}
+
+/// Several backendRefs of which one alone has a positive weight are no split:
+/// every request goes to that one, whatever its place, as it would were it
+/// the rule's only backendRef.
+#[test]
+fn a_rule_leaving_one_positive_weight_is_served_by_that_backend() {
+    for (backend_refs, cluster) in [
+        (
+            json!([{ "name": "web", "port": 80, "weight": 100 },
+                   { "name": "canary", "port": 80, "weight": 0 }]),
+            "demo.web.80",
+        ),
+        (
+            json!([{ "name": "web", "port": 80, "weight": 0 },
+                   { "name": "canary", "port": 80, "weight": 100 }]),
+            "demo.canary.80",
+        ),
+        // An unset weight is 1.
+        (
+            json!([{ "name": "canary", "port": 80, "weight": 0 },
+                   { "name": "web", "port": 80 },
+                   { "name": "canary", "port": 80, "weight": 0 }]),
+            "demo.web.80",
+        ),
+    ] {
+        let out = build_canary(backend_refs.clone());
+        assert_eq!(api_cluster(&out), Some(cluster), "{backend_refs}");
+        let parent = &out.routes[0].parents[0];
+        assert!(parent.accepted && parent.resolved_refs, "{parent:?}");
+        assert!(parent.problems.is_empty(), "{:?}", parent.problems);
+    }
+}
+
+/// Setting the zero-weight references aside changes nothing for a real split
+/// or a rule every reference of which is drained.
+#[test]
+fn a_split_or_a_fully_drained_rule_is_still_refused() {
+    for backend_refs in [
+        json!([{ "name": "web", "port": 80, "weight": 99 },
+               { "name": "canary", "port": 80, "weight": 1 }]),
+        json!([{ "name": "web", "port": 80, "weight": 1 },
+               { "name": "missing", "port": 80, "weight": 0 },
+               { "name": "canary", "port": 80, "weight": 1 }]),
+        json!([{ "name": "web", "port": 80, "weight": 0 },
+               { "name": "canary", "port": 80, "weight": 0 }]),
+    ] {
+        let out = build_canary(backend_refs.clone());
+        assert_eq!(api_cluster(&out), None, "{backend_refs}");
+        let parent = &out.routes[0].parents[0];
+        assert!(!parent.resolved_refs, "{backend_refs}");
+        assert_eq!(parent.resolved_refs_reason, "BackendNotFound");
+        assert_eq!(
+            parent.problems,
+            [Problem::WeightedBackendsUnsupported],
+            "{backend_refs}"
+        );
+    }
+}
+
+/// A zero-weight reference still owes the route its `ResolvedRefs` verdict:
+/// an invalid one is reported, and the rule served all the same.
+#[test]
+fn an_invalid_zero_weight_backend_is_reported_and_the_rule_served() {
+    let web = json!({ "name": "web", "port": 80, "weight": 100 });
+    for (canary, reason, problem) in [
+        (
+            json!({ "name": "missing", "port": 80, "weight": 0 }),
+            "BackendNotFound",
+            Problem::ServiceNotFound {
+                service: "missing".into(),
+            },
+        ),
+        (
+            json!({ "name": "canary", "port": 81, "weight": 0 }),
+            "BackendNotFound",
+            Problem::ServicePortNotFound {
+                service: "canary".into(),
+                port: "81".into(),
+            },
+        ),
+        (
+            json!({ "name": "canary", "namespace": "other", "port": 80, "weight": 0 }),
+            "RefNotPermitted",
+            Problem::BackendRefNotPermitted {
+                reference: "Service other/canary".into(),
+            },
+        ),
+        (
+            json!({ "group": "example.com", "kind": "Bucket", "name": "b", "weight": 0 }),
+            "InvalidKind",
+            Problem::NonServiceBackend,
+        ),
+    ] {
+        // Named twice, reported once.
+        let out = build_canary(json!([canary.clone(), web.clone(), canary.clone()]));
+        assert_eq!(api_cluster(&out), Some("demo.web.80"), "{canary}");
+        let parent = &out.routes[0].parents[0];
+        assert!(parent.accepted && !parent.resolved_refs, "{parent:?}");
+        assert_eq!(parent.resolved_refs_reason, reason, "{canary}");
+        assert_eq!(parent.problems, [problem], "{canary}");
+    }
+
+    // The reference that serves the rule gives the reason when both fail.
+    let out = build_canary(json!([
+        { "group": "example.com", "kind": "Bucket", "name": "b", "weight": 0 },
+        { "name": "missing", "port": 80, "weight": 100 }
+    ]));
+    assert_eq!(api_cluster(&out), None);
+    let parent = &out.routes[0].parents[0];
+    assert_eq!(parent.resolved_refs_reason, "BackendNotFound");
+    assert_eq!(parent.problems.len(), 2, "{:?}", parent.problems);
+}
+
+/// A canary scaled to zero pods, the usual state at 0 %, is no news, and the
+/// rule declares nothing in Sōzu for it.
+#[test]
+fn a_zero_weight_backend_without_pods_is_not_reported() {
+    let route: HttpRoute = from_json(json!({
+        "metadata": { "name": "route", "namespace": "demo" },
+        "spec": {
+            "parentRefs": [{ "name": "gw" }],
+            "rules": [{ "backendRefs": [
+                { "name": "web", "port": 80, "weight": 100 },
+                { "name": "canary", "port": 80, "weight": 0 }
+            ] }]
+        }
+    }));
+    let mut inputs = inputs_with(route);
+    inputs.services.push(Arc::new(named_service("canary").0));
+    let out = build(&BuildConfig::default(), &inputs);
+    let parent = &out.routes[0].parents[0];
+    assert!(parent.resolved_refs && parent.problems.is_empty());
+    let clusters: Vec<&str> = out.ir.clusters.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(clusters, ["demo.web.80"]);
+}
+
 #[test]
 fn positive_weight_single_backend_still_routes() {
     // A single backendRef with any positive weight IS 100% — no problem.
@@ -8384,6 +8564,83 @@ mod backend_ref_filters {
                 port: None,
             })
         );
+    }
+
+    /// The filters of the one backendRef with a positive weight are its
+    /// rule's, programmed or refused as an only backendRef's; those of a
+    /// zero-weight one run on no request.
+    #[test]
+    fn the_filters_of_the_one_weighted_backend_ref_are_the_rules() {
+        let set = |value: &str| {
+            json!([{ "type": "RequestHeaderModifier", "requestHeaderModifier": {
+                "set": [{ "name": "Backend", "value": value }] } }])
+        };
+        let build_weights = |web: serde_json::Value, canary: serde_json::Value| {
+            build_canary(json!([
+                { "name": "canary", "port": 80, "weight": 0, "filters": canary },
+                { "name": "web", "port": 80, "weight": 100, "filters": web }
+            ]))
+        };
+
+        // Read, an empty `set` value would drop the rule, and a type this
+        // build does not know would reject the route.
+        let unknown = build_weights(set("web"), json!([{ "type": "NewerThanThisBuild" }]));
+        let out = build_weights(set("web"), set(""));
+        for out in [&unknown, &out] {
+            let parent = &out.routes[0].parents[0];
+            assert!(parent.accepted && parent.resolved_refs, "{parent:?}");
+            assert!(parent.problems.is_empty(), "{:?}", parent.problems);
+            assert_eq!(api_cluster(out), Some("demo.web.80"));
+        }
+        let api = out
+            .ir
+            .frontends
+            .iter()
+            .find(|f| f.path == ir::PathMatch::Prefix("/api".into()))
+            .expect("the rule is programmed");
+        let mods: Vec<Edit<'_>> = api
+            .filters
+            .header_mods
+            .iter()
+            .map(|m| (m.on, m.key.as_str(), m.value.as_deref()))
+            .collect();
+        assert_eq!(
+            mods,
+            [
+                (ir::HeaderTarget::Request, "Backend", None),
+                (ir::HeaderTarget::Request, "Backend", Some("web")),
+            ]
+        );
+
+        let out = build_weights(set(""), set("canary"));
+        assert_eq!(api_cluster(&out), None);
+        let parent = &out.routes[0].parents[0];
+        assert!(parent.accepted && parent.resolved_refs, "{parent:?}");
+        assert_eq!(parent.dropped_rules.len(), 1);
+        assert!(reported(&out, "on backendRef web"), "{parent:?}");
+    }
+
+    /// A rule dropped for a filter still validates its zero-weight
+    /// references, and is dropped for the filter alone.
+    #[test]
+    fn a_dropped_rule_still_validates_its_zero_weight_backends() {
+        let out = build_canary(json!([
+            { "name": "missing", "port": 80, "weight": 0 },
+            { "name": "web", "port": 80, "weight": 100, "filters": [
+                { "type": "RequestHeaderModifier", "requestHeaderModifier": {
+                    "set": [{ "name": "Backend", "value": "" }] } }] }
+        ]));
+        assert_eq!(api_cluster(&out), None);
+        let parent = &out.routes[0].parents[0];
+        assert!(parent.accepted && !parent.resolved_refs, "{parent:?}");
+        assert_eq!(parent.resolved_refs_reason, "BackendNotFound");
+        let missing = Problem::ServiceNotFound {
+            service: "missing".into(),
+        };
+        assert!(parent.problems.contains(&missing), "{parent:?}");
+        assert_eq!(parent.dropped_rules.len(), 1);
+        assert_eq!(parent.dropped_rules[0].problems.len(), 1, "{parent:?}");
+        assert!(!parent.dropped_rules[0].problems.contains(&missing));
     }
 
     /// Filters on one backendRef among several run only on the requests sent

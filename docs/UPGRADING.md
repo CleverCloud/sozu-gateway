@@ -4,6 +4,37 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## A rule with one positive weight is served
+
+An HTTPRoute or GRPCRoute rule with several `backendRefs` used to be refused
+as a weighted split whatever the weights said (`WeightedBackendsUnsupported`,
+`ResolvedRefs: False` / `BackendNotFound`): an HTTPRoute rule was not
+programmed, its requests answered `404` or by a broader rule, and a GRPCRoute
+rule was answered `UNAVAILABLE`. A rule leaving exactly one `backendRef` with
+a positive weight (`stable: 100`, `canary: 0`) splits nothing. On the first
+reconcile after the upgrade it is served as if that one were its only
+`backendRef`, that backendRef's filters included:
+
+- **Its requests move to that backend**, away from the broader rule that may
+  have been answering them. As any newly programmed rule, it also takes its
+  route key from a newer object claiming the same one (`RouteCollision` on
+  the newer).
+- **A step in between is still refused.** Two positive weights (`90`/`10`)
+  take an HTTPRoute rule out again until one of them is back to `0`, its
+  requests falling to `404` or a broader rule. Configure a canary tool to go
+  from 0 % to 100 % in one step on this gateway, or split at layer 4 with a
+  TCPRoute. A rule whose every weight is `0` is refused as before too.
+- **The `weight: 0` backendRefs are still validated.** A missing Service or
+  port, an unsupported kind, a cross-namespace reference without a
+  `ReferenceGrant` or a `kubernetes.io/wss` port reads `ResolvedRefs: False`
+  with its own reason and a Warning Event, while the rule is served. One
+  without ready pods is not reported.
+
+The IR and the shadow format are unchanged. A downgraded controller removes
+those routes from Sōzu on its first reconcile.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The
@@ -415,7 +446,8 @@ kubectl get httproute -A -o json | jq -r '
   reported and the rule served without them, as on a rule, and so is a
   `URLRewrite` `ReplacePrefixMatch`. A rule with several backendRefs is still
   not programmed, reported in `ResolvedRefs` alone; filters on any of them are
-  now reported as well.
+  now reported as well. (One leaving a single positive weight is served since
+  [that shape is](#a-rule-with-one-positive-weight-is-served).)
 
 The IR and the shadow format are unchanged. A downgraded controller re-adds
 those frontends without the backendRef's filters on its first reconcile.
@@ -448,7 +480,8 @@ accepted when at least one of its rules is implemented):
   `Accepted: True` while nothing of it was programmed. It no longer counts
   toward `attachedRoutes`.
 - A `backendRef` problem is unchanged, whether the reference is unresolved or
-  asks for what Sōzu cannot do (several `backendRefs`, a single `weight: 0`):
+  asks for what Sōzu cannot do (several `backendRefs` with a positive weight,
+  or every one at `weight: 0`):
   `ResolvedRefs: False`, the route still `Accepted`, and no `PartiallyInvalid`.
   (The filters of a rule's only `backendRef` are the rule's since
   [`backendRef` filters are applied](#httproute-backendref-filters-are-applied).)

@@ -279,7 +279,10 @@ fails closed and is reported. Gateway listeners map to the static listeners by p
 declare the **advertised** ports (default `80`/`443`, `--exposure` — the Service's client-facing
 ports, rendered by the chart from `exposure`; a mismatch is rejected with `PortUnavailable`); cross-ns
 refs are gated on ReferenceGrant. Anything Sōzu can't represent (a weighted HTTPRoute split,
-query matches, TLS passthrough) is reported as a `Problem` and skipped, never approximated. A
+query matches, TLS passthrough) is reported as a `Problem` and skipped, never approximated. An
+HTTPRoute or GRPCRoute rule leaving exactly one `backendRef` with a positive weight is no split:
+it is served as if that were its only one, the `weight: 0` ones only validated for `ResolvedRefs`,
+their filters unread (`gateway::set_aside_zero_weight`). A
 weighted `TCPRoute`/`UDPRoute` rule is programmed, as one route-owned cluster drawn by Sōzu's
 weighted `random` policy; a reference with a positive weight it cannot serve fails the whole rule
 closed. The one backend kept as it was is a `kubernetes.io/wss` port: reported, but still
@@ -383,7 +386,8 @@ it, and one naming no method, which they outrank, is skipped (`grpc_outranked`,
 them) and is refused with any other anchor, found with the `regex-syntax` its `regex` builds on:
 one between the path's slashes never holds. **A rule nothing can serve keeps its matches**: an
 unresolvable backendRef (missing, another kind, no grant, a split or drain, none at all) or an
-`ExtensionRef` on the rule or any backendRef sends them to `sozu-gateway.unavailable`
+`ExtensionRef` on the rule or any backendRef (but one set aside at `weight: 0`, told in
+`ResolvedRefs` alone) sends them to `sozu-gateway.unavailable`
 (`UNAVAILABLE_CLUSTER`, no backends: Sōzu's own `503`, gRPC `UNAVAILABLE`), reported
 `AnsweredUnavailable` beside the cause, `ResolvedRefs: False`, even beside a filter that takes the
 rule out (it is still a dropped rule, its matches answered `UNAVAILABLE`) — never left to another
@@ -569,15 +573,16 @@ redirect `statusCode` outside the CRD enum) rejects the whole route** (`DroppedR
 `Accepted: False` / `UnsupportedValue`, no `PartiallyInvalid`), valid siblings or not, because
 every such field in v1.7.0 says so (`httproute_types.go`, e.g. the header match type, filter type,
 path modifier type); a header or query entry the API says to ignore (a later one naming the same
-header, in any case) is not looked at; its rule or match is never guessed at (an unknown path type
-used to be served as a prefix), the other rules stay programmed as before, and it is looked for
+header, in any case) is not looked at, nor are the filters of a `backendRef` set aside at
+`weight: 0`, which run on no request until it gets a weight; its rule or match is never guessed at
+(an unknown path type used to be served as a prefix), the other rules stay programmed as before, and it is looked for
 before any other refusal of its filter or match, so the reason names it. A `retry.backoff` rejects
 the whole route the same way, its field saying so too (`DroppedRule::rejects_route`, which
 `build_gateway` reads; it is looked for on a rule a filter already drops). What a backend
 reference resolves to is **never** a dropped rule (the filters of a rule's only backendRef are
 the rule's, above): an invalid one the API keeps (it answers `500`) with the route accepted, which
 conformance checks, so it stays a `ResolvedRefs` matter even though Sōzu, with no native `500`
-(#78), programs nothing for it; a weighted split or a `weight: 0` is no invalid reference (the
+(#78), programs nothing for it; a weighted split or a lone `weight: 0` is no invalid reference (the
 API wants `ResolvedRefs: True` and the split or the `500`), and its `ResolvedRefs: False` /
 `BackendNotFound` is this controller's own deviation, kept as it was. Cross-object outcomes are
 not dropped rules either: a lost route key keeps its `RouteCollision` (`Accepted: False`, and uncounted from
