@@ -182,6 +182,15 @@ chart-lint:
     ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.healthCheck.intervalSeconds=0 > /dev/null 2>&1
     ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.healthCheck.timeoutSeconds=2s > /dev/null 2>&1
     ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.healthCheck.interval=3 > /dev/null 2>&1
+    # The traffic policy: Local on a LoadBalancer Service unless set, only what is
+    # set on a NodePort one, and never on a type that has none, where the apiserver
+    # refuses the field and an older chart's replayed default must still render.
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/service.yaml | grep -qx '  externalTrafficPolicy: Local'
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/service.yaml --set service.externalTrafficPolicy=Cluster | grep -qx '  externalTrafficPolicy: Cluster'
+    out="$(helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/service.yaml --set service.type=NodePort)" && ! printf '%s\n' "$out" | grep -q externalTrafficPolicy
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/service.yaml --set service.type=NodePort --set service.externalTrafficPolicy=Local | grep -qx '  externalTrafficPolicy: Local'
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/service.yaml --set service.type=NodePort --set service.externalTrafficPolicy=Cluster | grep -qx '  externalTrafficPolicy: Cluster'
+    out="$(helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/service.yaml --set service.type=ClusterIP --set service.externalTrafficPolicy=Local)" && ! printf '%s\n' "$out" | grep -q externalTrafficPolicy
     # The Pod's own ports are not up for grabs by an exposure entry.
     ! helm template {{HELM_RELEASE}} {{CHART}} --set-json 'exposure=[{"name":"http","port":80,"bind":8080,"protocol":"HTTP","transport":"TCP"},{"name":"https","port":443,"bind":8443,"protocol":"HTTPS","transport":"TCP"},{"name":"pg","port":9100,"bind":9100,"protocol":"TCP","transport":"TCP"}]' > /dev/null 2>&1
     ! helm template {{HELM_RELEASE}} {{CHART}} --set-json 'exposure=[{"name":"metrics","port":9999,"bind":9999,"protocol":"TCP","transport":"TCP"},{"name":"http","port":80,"bind":8080,"protocol":"HTTP","transport":"TCP"},{"name":"https","port":443,"bind":8443,"protocol":"HTTPS","transport":"TCP"}]' > /dev/null 2>&1

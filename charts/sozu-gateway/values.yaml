@@ -501,7 +501,15 @@ sozu:
 
 service:
   type: LoadBalancer
-  externalTrafficPolicy: Local
+  # Local or Cluster. Empty means Local on a LoadBalancer Service, and leaves the
+  # field out on a NodePort one, where Kubernetes then applies Cluster. Ignored
+  # with another type, such as ClusterIP, which has no external traffic.
+  # `Local` keeps the client's address, which the per-IP connection cap,
+  # X-Forwarded-For and the access logs rely on, but a node without a ready
+  # gateway Pod drops what reaches its node port: whatever load-balances over
+  # the nodes must health-check that port, or run a Pod on every node. `Cluster`
+  # answers on every node and may replace the client's address with a node's.
+  externalTrafficPolicy: ""
   # Ports come from `exposure` above — this is the single source.
   annotations: {}
 

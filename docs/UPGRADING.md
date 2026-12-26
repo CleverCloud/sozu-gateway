@@ -4,6 +4,31 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## `service.externalTrafficPolicy` applies to NodePort Services
+
+The chart used to ignore a `service.externalTrafficPolicy` set with
+`service.type: NodePort`; it now applies it, to the Services of
+[provisioned Gateways](#automatic-gateway-instances) too. A `NodePort` install
+that sets none renders as before, without the field, so Kubernetes applies
+`Cluster`. The exception is `helm upgrade --reuse-values` from an older chart:
+it replays that chart's default, `Local`, as if you had set it, and the Service
+now gets it. A node without a ready gateway Pod then drops the connections it
+receives on the node port instead of forwarding them to another node. To avoid
+it, upgrade with `--reset-then-reuse-values` (Helm 3.14+) instead, or add
+`--set service.externalTrafficPolicy=Cluster`. A values file that copies the old
+`Local` default counts as setting it too: remove the line, or set `Cluster`.
+The same replay reaches a release that keeps a `LoadBalancer` Service and gives
+its provisioned Gateways `gatewayProvisioning.service.type: NodePort`: set
+`gatewayProvisioning.service.externalTrafficPolicy=Cluster` there, which leaves
+the release's own Service alone.
+
+On a `LoadBalancer` Service an empty `service.externalTrafficPolicy` now means
+`Local`, the chart's default. A release that had set it to `""` or `null` got a
+Service without the field, which Kubernetes read as `Cluster`: set `Cluster`
+explicitly to keep that.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The
