@@ -303,6 +303,99 @@ fn no_ready_endpoints_keeps_cluster_reports_problem() {
         }));
 }
 
+/// `web`'s backends and its Ingress's problems, from one EndpointSlice per
+/// entry of `slices`, each a list of `(ip, conditions)`.
+fn web_backends(slices: &[&[(&str, serde_json::Value)]]) -> (Vec<String>, Vec<Problem>) {
+    let slices = slices
+        .iter()
+        .enumerate()
+        .map(|(i, endpoints)| {
+            let endpoints: Vec<serde_json::Value> = endpoints
+                .iter()
+                .map(|(ip, conditions)| json!({ "addresses": [ip], "conditions": conditions }))
+                .collect();
+            from_json(json!({
+                "metadata": { "name": format!("web-{i}"), "namespace": "demo",
+                    "labels": { "kubernetes.io/service-name": "web" } },
+                "addressType": "IPv4",
+                "ports": [{ "name": "http", "port": 8080 }],
+                "endpoints": endpoints
+            }))
+        })
+        .collect();
+    let inputs = Inputs {
+        ingresses: arcs(vec![ingress_tls()]),
+        services: arcs(vec![web_service()]),
+        endpointslices: arcs(slices),
+        secrets: arcs(vec![tls_secret("demo", "app-tls", CERT_A, KEY_A)]),
+        ..Default::default()
+    };
+    let mut out = build(&BuildConfig::default(), &inputs);
+    let backends = out.ir.backends.iter().map(|b| b.address.to_string());
+    (backends.collect(), out.results.remove(0).problems)
+}
+
+/// A Service whose last pods are draining keeps its traffic on them, as
+/// through kube-proxy, for as long as they pass their readiness probe.
+#[test]
+fn a_service_without_ready_endpoints_falls_back_to_the_terminating_ones_that_serve() {
+    let draining = json!({ "ready": false, "serving": true, "terminating": true });
+    let failed = json!({ "ready": false, "serving": false, "terminating": true });
+    let starting = json!({ "ready": false, "serving": false, "terminating": false });
+    // Not terminating, so not a fallback whatever it says of serving.
+    let withheld = json!({ "ready": false, "serving": true, "terminating": false });
+
+    let (backends, problems) = web_backends(&[
+        &[
+            ("10.244.0.1", failed.clone()),
+            ("10.244.0.2", draining.clone()),
+        ],
+        &[("10.244.0.3", starting.clone()), ("10.244.0.4", draining)],
+        &[("10.244.0.5", withheld.clone())],
+    ]);
+    assert_eq!(backends, ["10.244.0.2:8080", "10.244.0.4:8080"]);
+    assert_eq!(problems, []);
+
+    // An unset `serving` reads "true" and an unset `terminating` "false".
+    let (backends, problems) = web_backends(&[&[
+        ("10.244.0.1", json!({ "ready": false, "terminating": true })),
+        ("10.244.0.2", json!({ "ready": false, "serving": true })),
+    ]]);
+    assert_eq!(backends, ["10.244.0.1:8080"]);
+    assert_eq!(problems, []);
+
+    // Nothing serves: no backend, and the Service is reported.
+    let (backends, problems) = web_backends(&[&[
+        ("10.244.0.1", failed),
+        ("10.244.0.2", starting),
+        ("10.244.0.3", withheld),
+    ]]);
+    assert!(backends.is_empty(), "{backends:?}");
+    assert_eq!(
+        problems,
+        [Problem::NoReadyEndpoints {
+            service: "web".to_string()
+        }]
+    );
+}
+
+/// The fallback is decided over all of the Service's slices: one ready
+/// endpoint anywhere keeps every terminating one out, whichever slice is read
+/// first.
+#[test]
+fn a_ready_endpoint_in_any_slice_keeps_the_terminating_ones_out() {
+    let draining: &[_] = &[(
+        "10.244.0.1",
+        json!({ "ready": false, "serving": true, "terminating": true }),
+    )];
+    let ready: &[_] = &[("10.244.0.2", json!({ "ready": true }))];
+    for slices in [[draining, ready], [ready, draining]] {
+        let (backends, problems) = web_backends(&slices);
+        assert_eq!(backends, ["10.244.0.2:8080"]);
+        assert_eq!(problems, []);
+    }
+}
+
 #[test]
 fn fqdn_endpointslice_is_reported_and_ip_slices_keep_resolving() {
     // An FQDN-type slice carries hostnames, not IPs: it must be reported as
