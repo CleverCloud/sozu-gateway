@@ -1039,6 +1039,48 @@ fn an_ingress_route_is_lifted_too() {
     );
 }
 
+/// An `ImplementationSpecific` path without a regex operator is lifted as the
+/// `Prefix` it is read as; a regex path never is.
+#[test]
+fn a_plain_implementation_specific_path_is_lifted_as_a_prefix() {
+    let build_with = |path_type: &str| {
+        let path = |path: &str| {
+            json!({ "path": path, "pathType": path_type,
+                "backend": { "service": { "name": "other", "port": { "number": 80 } } } })
+        };
+        let ingress: Ingress = from_json(json!({
+            "metadata": { "name": "ing", "namespace": "demo" },
+            "spec": { "ingressClassName": "sozu", "rules": [{
+                "host": "app.example.com",
+                "http": { "paths": [path("/my-app"), path("/v1.0")] }
+            }]}
+        }));
+        let mut inputs = inputs(vec![route(
+            "r",
+            "2026-01-01T00:00:00Z",
+            json!([rule(
+                "v1",
+                json!([{ "headers": [{ "name": "version", "value": "one" }] }])
+            )]),
+        )]);
+        inputs.ingresses = vec![Arc::new(ingress)];
+        build(&BuildConfig::default(), &inputs)
+    };
+    let out = build_with("ImplementationSpecific");
+    assert_eq!(
+        shown(&out),
+        sorted(&[
+            "app.example.com P/ [version=one] -> demo.v1.80",
+            "app.example.com P/my-app -> demo.other.80",
+            "app.example.com P/my-app [version=one] -> demo.other.80",
+            "app.example.com P/v1.0 -> demo.other.80",
+            "app.example.com P/v1.0 [version=one] -> demo.other.80",
+        ])
+    );
+    assert_eq!(out.ir, build_with("Prefix").ir);
+    assert_translates(&out);
+}
+
 /// A lifted copy reads its path the way the plain route it copies does:
 /// path-only for a compiled path, against the target with its query for an
 /// Ingress `Exact` path holding a literal `?` — so the copy takes exactly the

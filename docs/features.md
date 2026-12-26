@@ -16,7 +16,7 @@ Legend: ✅ supported · 🟡 planned · ❌ not supported.
 | Ingress | Host match — wildcard (`*.example.com`) | ✅ | exactly one extra label ([#82](https://github.com/CleverCloud/sozu-gateway/issues/82)); also serves an exact host's path/method misses (Sōzu ≥ 2.3.0), then falls through to the hostname-less catch-all |
 | Ingress | `pathType: Prefix` | ✅ | element-boundary (`/foo` covers `/foo`, `/foo/bar` and `/foo?q=1`, never `/foobar`): compiled to an anchored regex, matched against the path without its query (Sōzu ≥ 2.3.4's `REGEX_PATH`, the same requests); the root `/` is Sōzu's own prefix rule. A literal `?` in the path keeps Sōzu's `REGEX`, against the target with its query |
 | Ingress | `pathType: Exact` | ✅ | compiled to an anchored whole-path regex, matched against the path without its query (`REGEX_PATH`; Sōzu's `Equals` misses `/get?x=1` and cannot be removed once added); a literal `?` in the path keeps `REGEX`, as for `Prefix` |
-| Ingress | `pathType: ImplementationSpecific` | ✅ | mapped to a Sōzu regex (`REGEX`), verbatim — Sōzu ≥ 2.3.0 anchors it at both ends (`\A(?:…)\z`) against the whole request target, query string included, so a substring or suffix pattern no longer matches: write a full-span pattern; the apiserver requires the path to start with `/`, which `/{0}^/api(?:[/?](?-u:.*))?$` satisfies while still anchoring the start; a pattern Sōzu cannot compile, bare or anchored, is reported (`InvalidPathRegex`) and that path is skipped |
+| Ingress | `pathType: ImplementationSpecific` | ✅ | a path without a regex operator (``\ ^ $ \| ? * + ( ) [ ] { }``) is `pathType: Prefix` of that path, `/my-app` and `/v1.0` included, so the `/` of a `helm create` Ingress serves the whole site; any other is mapped to a Sōzu regex (`REGEX`), verbatim — Sōzu ≥ 2.3.0 anchors it at both ends (`\A(?:…)\z`) against the whole request target, query string included, so a substring or suffix pattern no longer matches: write a full-span pattern; the apiserver requires the path to start with `/`, which `/{0}^/api(?:[/?](?-u:.*))?$` satisfies while still anchoring the start; a pattern Sōzu cannot compile, bare or anchored, is reported (`InvalidPathRegex`) and that path is skipped |
 | Ingress | Multiple Ingresses / hosts / paths | ✅ | de-duplicated by the key Sōzu stores a route under (`address;host;rule[;method]`, so a regex `/x;GET` and `/x` + `GET` contest one key, and so do a `REGEX` and a `REGEX_PATH` rule of one pattern, which Sōzu holds apart); a contested key is won by the oldest claimant (`creationTimestamp`, then `namespace/name`), Ingress and HTTPRoute alike, and the loser is reported with `RouteCollision` |
 | Ingress | Rule without a host (catch-all) | ✅ | one plain-HTTP `*` frontend (Sōzu `DomainRule::Any`), emitted in `POST` position so it never shadows a specific-host route. No HTTPS frontend: a `*` is not covered by any certificate, so the host stays plain HTTP. Among hostless paths Sōzu takes the **first rule added** that matches, not the most specific, and a re-forked worker re-adds them in key order, so overlapping hostless paths (`/` and `/api`) can route to the wrong one (pre-existing, [#80](https://github.com/CleverCloud/sozu-gateway/issues/80)) |
 | Ingress | `spec.defaultBackend` | ❌ | not routed; reported as a `DefaultBackendUnsupported` problem |
@@ -185,7 +185,13 @@ Legend: ✅ supported · 🟡 planned · ❌ not supported.
   same-fingerprint `ReplaceCertificate`, which Sōzu applies in place since 2.3.2
   ([#81](https://github.com/CleverCloud/sozu-gateway/issues/81); 2.2.1 ignored it and needed a
   Pod roll). See [Upgrading](UPGRADING.md#gateway-certificate-name-inference).
-- **Regex paths (`ImplementationSpecific`, HTTPRoute `RegularExpression`).** The pattern is
+- **Regex paths (`ImplementationSpecific`, HTTPRoute `RegularExpression`).** An Ingress
+  `ImplementationSpecific` path is a regex only when it holds a regex operator, any of
+  ``\ ^ $ | ? * + ( ) [ ] { }``. Without one (`/`, `/my-app`, `/index.html`) it is
+  `pathType: Prefix` of that path in every respect: sub-paths, trailing slash, collisions. Write
+  `Exact` to serve no sub-path. A `.` alone does not make a regex: `/v1.0` is that text and never
+  matches `/v1x0`, while `/v1.*` holds a `*` and is a pattern, dot included. An HTTPRoute
+  `RegularExpression` is always a regex. The pattern is
   handed to Sōzu verbatim. What it is matched against differs: an Ingress
   `ImplementationSpecific` regex reads the whole request target, query string included (Sōzu's
   `REGEX`), as it always has; an HTTPRoute `RegularExpression` reads the path alone, up to the
@@ -193,9 +199,9 @@ Legend: ✅ supported · 🟡 planned · ❌ not supported.
   2.3.6](probes/regex-path_sozu-2.3.6_2026-11-23.txt)), as the Gateway API matches a path, so
   `^/api$` takes `/api?x=1` too and no pattern can read the query. Sōzu 2.3.0 and later wrap
   every rule in `\A(?:…)\z` (2.2.1 did **not** anchor regexes — measured, see PROTOCOL.md — so
-  `/api` also matched `/x/api`): `/api` matches **only** `/api` — and, as an Ingress path,
-  whose query string is part of the target, not `/api?x=1`; measured on 2.3.2, `/api/v[0-9]+`
-  no longer matches `/api/v1/x` and `\.js$` matches nothing.
+  `/api` also matched `/x/api`): an HTTPRoute `/api` matches **only** the path `/api`.
+  Measured on 2.3.2, `/api/v[0-9]+` no longer matches `/api/v1/x` nor, on an Ingress, where the
+  query string is part of the target, `/api/v1?q=1`, and `\.js$` matches nothing.
   Anchor both ends yourself and spell out the tail — `^/api(?:[/?](?-u:.*))?$` for an
   element-boundary prefix, `^/api(?:\?(?-u:.*))?$` for an exact path with a query; a
   suffix-shaped pattern needs a leading `(?-u:.*)`, `^(?-u:.*)\.js(?:\?(?-u:.*))?$`. Such a

@@ -7185,24 +7185,24 @@ fn one_routes_matches_on_one_sozu_key_report_the_dropped_match() {
 
 #[test]
 fn an_ingress_regex_and_a_method_route_on_one_sozu_key_are_arbitrated() {
-    // An Ingress `ImplementationSpecific` path is a user regex too, so an
-    // Ingress can spell the key of an HTTPRoute method match. The older
-    // claimant wins whichever kind it is. The HTTPRoute regex reads the path
-    // alone, so to Sōzu the two keys now differ by their kind letter
-    // (`R/x;GET`, `Q/x;GET`); they are still arbitrated as one, as when both
-    // were `REGEX` (`kind_twin`).
+    // An Ingress `ImplementationSpecific` path holding a regex operator is a
+    // user regex too, so an Ingress can spell the key of an HTTPRoute method
+    // match. The older claimant wins whichever kind it is. The HTTPRoute regex
+    // reads the path alone, so to Sōzu the two keys now differ by their kind
+    // letter (`R/x.*;GET`, `Q/x.*;GET`); they are still arbitrated as one, as
+    // when both were `REGEX` (`kind_twin`).
     let ingress: Ingress = from_json(json!({
         "metadata": { "name": "legacy", "namespace": "demo",
             "creationTimestamp": "2025-01-01T00:00:00Z" },
         "spec": { "ingressClassName": "sozu", "rules": [{
             "host": "app.example.com",
-            "http": { "paths": [{ "path": "/x;GET", "pathType": "ImplementationSpecific",
+            "http": { "paths": [{ "path": "/x.*;GET", "pathType": "ImplementationSpecific",
                 "backend": { "service": { "name": "a", "port": { "number": 80 } } } }] }
         }]}
     }));
     let route = with_matches(
         collision_route("demo", "r", Some("2026-01-01T00:00:00Z"), Some("z")),
-        json!([{ "path": { "type": "RegularExpression", "value": "/x" }, "method": "GET" }]),
+        json!([{ "path": { "type": "RegularExpression", "value": "/x.*" }, "method": "GET" }]),
     );
     let mut inputs = colliding_routes(vec![route]);
     inputs.ingresses = arcs(vec![ingress]);
@@ -7216,7 +7216,7 @@ fn an_ingress_regex_and_a_method_route_on_one_sozu_key_are_arbitrated() {
         .problems
         .contains(&Problem::RouteCollision {
             hostname: "app.example.com".into(),
-            path: "/x".into(),
+            path: "/x.*".into(),
             winner: "demo.a.80".into(),
             key_only: true,
             kind_twin: true,
@@ -7300,7 +7300,7 @@ fn an_ingress_regex_and_an_http_route_regex_of_one_pattern_have_one_owner() {
             "metadata": { "name": "legacy", "namespace": "demo", "creationTimestamp": created },
             "spec": { "ingressClassName": "sozu", "rules": [{
                 "host": "app.example.com",
-                "http": { "paths": [{ "path": "/api", "pathType": "ImplementationSpecific",
+                "http": { "paths": [{ "path": "/api.*", "pathType": "ImplementationSpecific",
                     "backend": { "service": { "name": "a", "port": { "number": 80 } } } }] }
             }]}
         }))
@@ -7308,7 +7308,7 @@ fn an_ingress_regex_and_an_http_route_regex_of_one_pattern_have_one_owner() {
     let route = |created: &str| {
         with_matches(
             collision_route("demo", "r", Some(created), Some("z")),
-            json!([{ "path": { "type": "RegularExpression", "value": "/api" } }]),
+            json!([{ "path": { "type": "RegularExpression", "value": "/api.*" } }]),
         )
     };
     for ingress_is_older in [true, false] {
@@ -7336,7 +7336,7 @@ fn an_ingress_regex_and_an_http_route_regex_of_one_pattern_have_one_owner() {
             loser_problems,
             vec![Problem::RouteCollision {
                 hostname: "app.example.com".into(),
-                path: "/api".into(),
+                path: "/api.*".into(),
                 winner: winner.into(),
                 key_only: true,
                 kind_twin: true,

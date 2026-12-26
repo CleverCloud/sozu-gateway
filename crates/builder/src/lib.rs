@@ -559,15 +559,16 @@ pub enum Problem {
         /// by the rule kind alone, one read against the path alone
         /// (`REGEX_PATH`, `Q`), the other against the target with its query
         /// (`REGEX`, `R`) — an Ingress `ImplementationSpecific` regex against
-        /// an HTTPRoute `RegularExpression` of the same text, or `/x;GET`
-        /// against `/x` restricted to `GET`. Sōzu would hold both and rank
+        /// an HTTPRoute `RegularExpression` of the same text, or `/x.*;GET`
+        /// against `/x.*` restricted to `GET`. Sōzu would hold both and rank
         /// them by the order it added them where both match, so arbitration
         /// folds the kinds ([`ir::Frontend::contested_route_key`]) and keeps
         /// the one owner they had when both were `REGEX`. Implies `key_only`.
         kind_twin: bool,
     },
-    /// A user-supplied regex path (Ingress `ImplementationSpecific`, HTTPRoute
-    /// `RegularExpression`) that Sōzu cannot compile. Sōzu compiles the
+    /// A user-supplied regex path (Ingress `ImplementationSpecific` holding a
+    /// regex operator, HTTPRoute `RegularExpression`) that Sōzu cannot
+    /// compile. Sōzu compiles the
     /// pattern when the frontend is added and rejects the whole request on
     /// failure — translation is all-or-nothing, so one such path would fail
     /// every reconcile of the shared instance, for every tenant, until the
@@ -1970,6 +1971,26 @@ pub fn is_ours(ingress: &Ingress, cfg: &BuildConfig) -> bool {
     cfg.class_is_default
 }
 
+/// Whether an Ingress `ImplementationSpecific` path is a regular expression:
+/// whether it holds a character that is an operator of one outside a character
+/// class, any of `\ ^ $ | ? * + ( ) [ ] { }`. Any other path is plain text,
+/// read as `pathType: Prefix`, which Kubernetes lets this type be.
+///
+/// Sōzu anchors a regex at both ends, so plain text sent as one matches its
+/// own target and nothing else: the `/` that `helm create` scaffolds under
+/// this type, meant to serve a whole site, would serve one page.
+///
+/// `.` is an operator too and is left out on purpose: a path whose only
+/// special character is a dot is a file name, a version or `.well-known`, and
+/// a pattern that wants any character writes `.*`, `.+` or `.?`. This is not
+/// `regex::escape(path) != path` either, which also escapes `-`, `~`, `&` and
+/// `#`, literals outside a class: `/my-app` would be a regex.
+fn is_regex_path(path: &str) -> bool {
+    path.contains([
+        '\\', '^', '$', '|', '?', '*', '+', '(', ')', '[', ']', '{', '}',
+    ])
+}
+
 /// Map a Kubernetes `pathType` + `path` to an IR path match. `Err` is a regex
 /// path Sōzu would refuse; the caller skips that path.
 fn path_match(path_type: &str, path: Option<&str>) -> Result<ir::PathMatch, Problem> {
@@ -1979,10 +2000,10 @@ fn path_match(path_type: &str, path: Option<&str>) -> Result<ir::PathMatch, Prob
     };
     admit_path(match path_type {
         "Exact" => ir::PathMatch::Exact(value),
-        "ImplementationSpecific" => ir::PathMatch::Regex(value),
-        // "Prefix" and anything unknown default to Prefix — element-boundary
-        // matching, which is narrower than a raw string prefix and never routes
-        // more than the author asked for.
+        "ImplementationSpecific" if is_regex_path(&value) => ir::PathMatch::Regex(value),
+        // "Prefix", a plain `ImplementationSpecific` path and anything unknown
+        // are Prefix — element-boundary matching, which is narrower than a raw
+        // string prefix and never routes more than the author asked for.
         //
         // The trailing slash is insignificant in Kubernetes (`/foo/` ≡ `/foo`),
         // so it is canonicalised away here rather than in the translator: the IR
