@@ -1335,7 +1335,14 @@ struct Unbounded<'a>(&'a Problem);
 impl std::fmt::Display for Unbounded<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.0 {
-            Problem::SecretNotFound { secret } => write!(f, "TLS Secret {secret:?} not found"),
+            // The controller watches Secrets of this type alone, so one of
+            // another type cannot be told from one that does not exist: say
+            // where it was looked for, or an owner who sees it is misled.
+            Problem::SecretNotFound { secret } => write!(
+                f,
+                "TLS Secret {secret:?} not found among Secrets of type kubernetes.io/tls \
+                 (a Secret of another type is not read)"
+            ),
             Problem::TlsEntryWithoutSecret => {
                 write!(f, "Ingress TLS entry has no secretName; its hosts stay plain HTTP")
             }
