@@ -1258,6 +1258,40 @@ fn a_udp_cluster_runs_no_check_and_a_service_asking_for_one_is_told() {
     );
 }
 
+/// With the Services' annotations turned off by the operator, every Service
+/// is under the default: they cannot disagree on a check, and none asks for
+/// one over UDP. Each annotated Service is told, on the route.
+#[test]
+fn services_agree_on_the_default_once_their_annotations_are_ignored() {
+    let mut inputs = world(
+        vec![tcp("split", &[("v1", 1), ("v2", 1)])],
+        vec![udp("split-udp", &[("v1", 1), ("v2", 1)])],
+    );
+    inputs.services = arcs(vec![
+        service("v1", &[("sozu.io/health-check", "tcp")]),
+        service("v2", &[("sozu.io/health-check", "off")]),
+    ]);
+    for mut cfg in [config(), with_default_check()] {
+        cfg.health_check.service_annotations = false;
+        let default = cfg
+            .health_check
+            .enabled
+            .then_some(HealthCheckDefault::DEFAULT_CHECK);
+        let out = build(&cfg, &inputs);
+        assert_eq!(cluster(&out, "tcproute/demo/split").health_check, default);
+        assert_eq!(cluster(&out, "udproute/demo/split-udp").health_check, None);
+        for route in ["split", "split-udp"] {
+            assert_eq!(
+                parent(&out, route).problems,
+                ["demo/v1", "demo/v2"].map(|service| Problem::HealthCheckAnnotationsIgnored {
+                    service: service.into()
+                }),
+                "{route}"
+            );
+        }
+    }
+}
+
 #[test]
 fn an_unusable_check_is_reported_as_for_a_single_reference() {
     let mut inputs = world(vec![tcp("split", &[("v1", 1), ("v2", 1)])], vec![]);

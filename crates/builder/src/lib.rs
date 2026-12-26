@@ -59,6 +59,16 @@ const HEALTH_CHECK_TIMEOUT_ANNOTATION: &str = "sozu.io/health-check-timeout";
 const HEALTH_CHECK_HEALTHY_ANNOTATION: &str = "sozu.io/health-check-healthy-threshold";
 const HEALTH_CHECK_UNHEALTHY_ANNOTATION: &str = "sozu.io/health-check-unhealthy-threshold";
 const HEALTH_CHECK_PORT_ANNOTATION: &str = "sozu.io/health-check-port";
+/// Every annotation above: what [`HealthCheckDefault::service_annotations`]
+/// turns off.
+const HEALTH_CHECK_ANNOTATIONS: [&str; 6] = [
+    HEALTH_CHECK_ANNOTATION,
+    HEALTH_CHECK_INTERVAL_ANNOTATION,
+    HEALTH_CHECK_TIMEOUT_ANNOTATION,
+    HEALTH_CHECK_HEALTHY_ANNOTATION,
+    HEALTH_CHECK_UNHEALTHY_ANNOTATION,
+    HEALTH_CHECK_PORT_ANNOTATION,
+];
 /// Ingress annotation to opt out of the automatic HTTP→HTTPS redirect. The
 /// redirect is on by default for any host that has a loaded TLS cert; set this
 /// to `"false"` to keep serving plain HTTP.
@@ -145,7 +155,7 @@ pub struct BuildConfig {
     pub h2c_prior_knowledge: bool,
 }
 
-/// The controller-wide health-check default: the `--default-health-check` and
+/// The controller-wide health-check settings: the `--default-health-check` and
 /// `--health-check-*` flags, rendered by the chart from `sozu.healthCheck`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HealthCheckDefault {
@@ -156,6 +166,14 @@ pub struct HealthCheckDefault {
     /// annotation overrides one field. Never carries a port: a probe port is
     /// a property of one workload, not of the gateway.
     pub check: ir::HealthCheck,
+    /// Whether a Service's `sozu.io/health-check*` annotations are honoured.
+    /// Off, every Service gets exactly what `enabled` and `check` say, as if
+    /// it carried none of them — `off` included — and each object routing to
+    /// one that does is told ([`Problem::HealthCheckAnnotationsIgnored`]). A
+    /// check opens connections from every worker to a port and at a rate the
+    /// annotations choose, which an operator sharing one gateway between
+    /// tenants may not want to leave to them.
+    pub service_annotations: bool,
 }
 
 impl HealthCheckDefault {
@@ -194,6 +212,7 @@ impl Default for HealthCheckDefault {
         Self {
             enabled: false,
             check: Self::DEFAULT_CHECK,
+            service_annotations: true,
         }
     }
 }
@@ -536,6 +555,14 @@ pub enum Problem {
     HealthCheckNotApplied {
         service: String,
         reason: String,
+    },
+    /// The Service carries `sozu.io/health-check*` annotations and the operator
+    /// turned them off ([`HealthCheckDefault::service_annotations`]): none is
+    /// read, and the controller-wide default decides as for any other Service.
+    /// Reported whatever they say, valid or not, on every object routing to
+    /// the Service: its author would otherwise believe they took.
+    HealthCheckAnnotationsIgnored {
+        service: String,
     },
     /// Another route already holds the key Sōzu would store this one under
     /// (listener + host + path + method, joined with `;`), or that key but for
@@ -1085,6 +1112,7 @@ impl Problem {
             Problem::FqdnEndpointsUnsupported { .. } => "FqdnEndpointsUnsupported",
             Problem::InvalidHealthCheck { .. } => "InvalidHealthCheck",
             Problem::HealthCheckNotApplied { .. } => "HealthCheckNotApplied",
+            Problem::HealthCheckAnnotationsIgnored { .. } => "HealthCheckAnnotationsIgnored",
             Problem::RouteCollision { .. } => "RouteCollision",
             Problem::InvalidPathRegex { .. } => "InvalidPathRegex",
             Problem::InvalidHostname { .. } => "InvalidHostname",
@@ -1384,6 +1412,11 @@ impl std::fmt::Display for Unbounded<'_> {
             Problem::HealthCheckNotApplied { service, reason } => write!(
                 f,
                 "Service {service:?} gets no health check: {reason}"
+            ),
+            Problem::HealthCheckAnnotationsIgnored { service } => write!(
+                f,
+                "the sozu.io/health-check* annotations of Service {service:?} are ignored: this \
+                 gateway's operator turned them off, and only its own health-check setting counts"
             ),
             Problem::RouteCollision {
                 hostname,
@@ -2763,9 +2796,10 @@ pub(crate) struct ClusterSettings {
     pub(crate) sticky_session: bool,
     pub(crate) max_connections_per_ip: Option<u64>,
     pub(crate) retry_after: Option<u32>,
-    /// `Err` when the Service's health-check annotations are unusable: the
-    /// cluster then runs no check and the problem is reported.
-    pub(crate) health_check: Result<Option<ir::HealthCheck>, Problem>,
+    pub(crate) health_check: Option<ir::HealthCheck>,
+    /// What to report about the Service's health-check annotations: unusable,
+    /// and the cluster runs no check, or ignored, and it runs the default.
+    pub(crate) health_check_problem: Option<Problem>,
 }
 
 pub(crate) fn cluster_settings(
@@ -2776,6 +2810,22 @@ pub(crate) fn cluster_settings(
 ) -> ClusterSettings {
     let annotations = svc.and_then(|s| s.metadata.annotations.as_ref());
     let get = |key: &str| annotations.and_then(|a| a.get(key)).map(|v| v.trim());
+    let honoured = health_check.service_annotations;
+    let (check, unusable) =
+        match service_health_check(&|key: &str| get(key).filter(|_| honoured), health_check) {
+            Ok(check) => (check, None),
+            Err(reason) => (
+                None,
+                Some(Problem::InvalidHealthCheck {
+                    service: format!("{namespace}/{service}"),
+                    reason,
+                }),
+            ),
+        };
+    let ignored = !honoured
+        && HEALTH_CHECK_ANNOTATIONS
+            .iter()
+            .any(|key| get(key).is_some());
     ClusterSettings {
         load_balancing: get(LB_ANNOTATION)
             .map(parse_lb_algorithm)
@@ -2785,21 +2835,27 @@ pub(crate) fn cluster_settings(
         // rather than failing the Service.
         max_connections_per_ip: get(MAX_CONN_PER_IP_ANNOTATION).and_then(|v| v.parse().ok()),
         retry_after: get(RETRY_AFTER_ANNOTATION).and_then(|v| v.parse().ok()),
-        health_check: service_health_check(&get, health_check).map_err(|reason| {
-            Problem::InvalidHealthCheck {
+        health_check: check,
+        health_check_problem: unusable.or_else(|| {
+            ignored.then(|| Problem::HealthCheckAnnotationsIgnored {
                 service: format!("{namespace}/{service}"),
-                reason,
-            }
+            })
         }),
     }
 }
 
 /// Whether the Service turns its health check on itself
-/// (`sozu.io/health-check: tcp`), as opposed to inheriting the default.
-pub(crate) fn service_asks_for_health_check(svc: Option<&Service>) -> bool {
-    svc.and_then(|s| s.metadata.annotations.as_ref())
-        .and_then(|a| a.get(HEALTH_CHECK_ANNOTATION))
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("tcp"))
+/// (`sozu.io/health-check: tcp`), as opposed to inheriting the default. It
+/// never does where its annotations are not honoured.
+pub(crate) fn service_asks_for_health_check(
+    svc: Option<&Service>,
+    health_check: &HealthCheckDefault,
+) -> bool {
+    health_check.service_annotations
+        && svc
+            .and_then(|s| s.metadata.annotations.as_ref())
+            .and_then(|a| a.get(HEALTH_CHECK_ANNOTATION))
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("tcp"))
 }
 
 /// The health check a Service's cluster runs, from its `sozu.io/health-check`
@@ -2922,13 +2978,12 @@ pub(crate) fn add_service_route_as(
         .copied();
     let s = cluster_settings(namespace, service, svc, index.health_check);
     // Every object routing to the Service is told, not only the first: each
-    // of them reads as served by an unchecked cluster.
-    let health_check = s.health_check.unwrap_or_else(|problem| {
+    // of them is served by a cluster not checked as its annotations say.
+    if let Some(problem) = s.health_check_problem {
         if !problems.contains(&problem) {
             problems.push(problem);
         }
-        None
-    });
+    }
     clusters.entry(cluster_id.clone()).or_insert(ir::Cluster {
         id: cluster_id.clone(),
         load_balancing: s.load_balancing,
@@ -2939,7 +2994,7 @@ pub(crate) fn add_service_route_as(
         // Set by an HTTP route only (`HttpBackendProtocol::configure`): a
         // layer-4 route ignores `appProtocol`.
         http2: false,
-        health_check,
+        health_check: s.health_check,
     });
     let backend_ids: Vec<String> = addrs
         .iter()

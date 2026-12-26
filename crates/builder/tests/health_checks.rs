@@ -16,7 +16,7 @@ use sozu_gw_builder::{
     build, health_check_refusal, BuildConfig, BuildOutput, ExposedPort, ExposedProtocol,
     HealthCheckDefault, Inputs, Problem,
 };
-use sozu_gw_gateway_api::{Gateway, GatewayClass, HttpRoute, TcpRoute, UdpRoute};
+use sozu_gw_gateway_api::{Gateway, GatewayClass, GrpcRoute, HttpRoute, TcpRoute, UdpRoute};
 use sozu_gw_ir as ir;
 
 fn from_json<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> T {
@@ -90,7 +90,9 @@ fn health_problems(problems: &[Problem]) -> Vec<&Problem> {
         .filter(|p| {
             matches!(
                 p,
-                Problem::InvalidHealthCheck { .. } | Problem::HealthCheckNotApplied { .. }
+                Problem::InvalidHealthCheck { .. }
+                    | Problem::HealthCheckNotApplied { .. }
+                    | Problem::HealthCheckAnnotationsIgnored { .. }
             )
         })
         .collect()
@@ -311,6 +313,152 @@ fn every_object_routing_to_an_unusable_check_is_told() {
             result.problems
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Service annotations turned off by the operator
+// ---------------------------------------------------------------------------
+
+/// `cfg` with the Services' `sozu.io/health-check*` annotations ignored.
+fn ignoring_annotations(mut cfg: BuildConfig) -> BuildConfig {
+    cfg.health_check.service_annotations = false;
+    cfg
+}
+
+fn annotations_ignored(service: &str) -> Problem {
+    Problem::HealthCheckAnnotationsIgnored {
+        service: service.to_string(),
+    }
+}
+
+#[test]
+fn only_the_operators_default_applies_once_annotations_are_turned_off() {
+    assert!(BuildConfig::default().health_check.service_annotations);
+    let fast = ir::HealthCheck {
+        interval_secs: 1,
+        port: Some(9090),
+        ..DEFAULT
+    };
+    // What each Service gets while annotations are honoured, with the default
+    // off and on: `Err` for one refused and reported.
+    type Honoured = Result<Option<ir::HealthCheck>, ()>;
+    type Case<'a> = (&'a [(&'a str, &'a str)], [Honoured; 2]);
+    let cases: &[Case] = &[
+        (&[], [Ok(None), Ok(Some(DEFAULT))]),
+        (
+            &[("sozu.io/health-check", "tcp")],
+            [Ok(Some(DEFAULT)), Ok(Some(DEFAULT))],
+        ),
+        (&[("sozu.io/health-check", "off")], [Ok(None), Ok(None)]),
+        (&[("sozu.io/health-check", "http")], [Err(()), Err(())]),
+        (
+            &[
+                ("sozu.io/health-check", "tcp"),
+                ("sozu.io/health-check-interval", "1"),
+                ("sozu.io/health-check-port", "9090"),
+            ],
+            [Ok(Some(fast.clone())), Ok(Some(fast))],
+        ),
+        // Tuning alone, one annotation at a time: each is reported on its own.
+        (
+            &[("sozu.io/health-check-interval", "0")],
+            [Ok(None), Err(())],
+        ),
+        (
+            &[("sozu.io/health-check-timeout", "1s")],
+            [Ok(None), Err(())],
+        ),
+        (
+            &[("sozu.io/health-check-healthy-threshold", "0")],
+            [Ok(None), Err(())],
+        ),
+        (
+            &[("sozu.io/health-check-unhealthy-threshold", "0")],
+            [Ok(None), Err(())],
+        ),
+        (&[("sozu.io/health-check-port", "0")], [Ok(None), Err(())]),
+    ];
+    for (annotations, honoured) in cases {
+        for (cfg, expected) in [BuildConfig::default(), with_default_on()]
+            .into_iter()
+            .zip(honoured)
+        {
+            let default_on = cfg.health_check.enabled;
+            let context = format!("{annotations:?}, default on: {default_on}");
+
+            let out = build(&cfg, &web_inputs(annotations));
+            assert_eq!(
+                check_of(&out),
+                expected.clone().unwrap_or(None),
+                "{context}"
+            );
+            let problems = &out.results[0].problems;
+            match expected {
+                Ok(_) => assert!(problems.is_empty(), "{context}: {problems:?}"),
+                Err(()) => assert!(
+                    matches!(problems[..], [Problem::InvalidHealthCheck { .. }]),
+                    "{context}: {problems:?}"
+                ),
+            }
+
+            // Turned off, the whole graph is the one the Service gets without
+            // the annotations, and its owner is told once if it has any.
+            let cfg = ignoring_annotations(cfg);
+            let out = build(&cfg, &web_inputs(annotations));
+            assert_eq!(out.ir, build(&cfg, &web_inputs(&[])).ir, "{context}");
+            assert_eq!(check_of(&out), default_on.then_some(DEFAULT), "{context}");
+            let told = if annotations.is_empty() {
+                vec![]
+            } else {
+                vec![annotations_ignored("demo/web")]
+            };
+            assert_eq!(out.results[0].problems, told, "{context}");
+        }
+    }
+}
+
+#[test]
+fn ignored_annotations_are_reported_once_on_each_object_and_spare_the_others() {
+    // `a` reaches the Service through two paths, `b` through one.
+    let mut inputs = web_inputs(&[
+        ("sozu.io/health-check", "tcp"),
+        ("sozu.io/load-balancing", "random"),
+    ]);
+    let twice: Ingress = {
+        let mut ingress = ingress("a", "a.example.com");
+        let rules = ingress.spec.as_mut().unwrap().rules.as_mut().unwrap();
+        let mut other = rules[0].clone();
+        other.host = Some("a2.example.com".to_string());
+        rules.push(other);
+        ingress
+    };
+    inputs.ingresses = arcs(vec![twice, ingress("b", "b.example.com")]);
+    let out = build(&ignoring_annotations(BuildConfig::default()), &inputs);
+    assert_eq!(out.results.len(), 2);
+    for result in &out.results {
+        assert_eq!(
+            result.problems,
+            vec![annotations_ignored("demo/web")],
+            "{}",
+            result.name
+        );
+    }
+    let problem = &out.results[0].problems[0];
+    assert_eq!(problem.reason(), "HealthCheckAnnotationsIgnored");
+    // It names the setting that counts and promises no check: a UDPRoute gets
+    // this report too, and a UDP cluster never runs one.
+    assert_eq!(
+        problem.to_string(),
+        "the sozu.io/health-check* annotations of Service \"demo/web\" are ignored: this \
+         gateway's operator turned them off, and only its own health-check setting counts"
+    );
+    // Only health checks are taken from the Service: its policy still applies.
+    assert_eq!(
+        out.ir.clusters[0].load_balancing,
+        ir::LbAlgorithm::Random,
+        "{:?}",
+        out.ir.clusters
+    );
 }
 
 /// The builder's admission and the translator's emission are separate pieces
@@ -1221,4 +1369,75 @@ fn a_udp_only_service_is_reported_only_when_it_asks_for_a_check() {
     assert_eq!(check_on(&out, "demo.dns.53.udp"), None);
     assert!(route_problems(&out, "dns-tcp").is_empty());
     assert!(route_problems(&out, "dns-udp").is_empty());
+}
+
+#[test]
+fn a_udp_route_is_not_told_of_a_check_its_ignored_annotation_asked_for() {
+    // The check on a UDP cluster is lost either way, but once annotations are
+    // ignored the Service asked for none: only the default did, which never
+    // applied to datagrams. The one report left is about the annotation.
+    let tcp = &[("sozu.io/health-check", "tcp")][..];
+    let inputs = udp_only(dns_inputs(tcp, false, true, false), tcp);
+    for default_on in [false, true] {
+        let out = build(&ignoring_annotations(l4_config(default_on)), &inputs);
+        assert_eq!(check_on(&out, "demo.dns.53"), None);
+        assert_eq!(
+            route_problems(&out, "dns-udp"),
+            vec![&annotations_ignored("demo/dns")],
+            "default on: {default_on}"
+        );
+    }
+}
+
+#[test]
+fn ignored_annotations_are_reported_on_every_route_kind_and_change_no_condition() {
+    // An HTTPRoute and a TCPRoute share the port's own cluster, a GRPCRoute
+    // reaches the port through its HTTP/2 variant.
+    fn route<T: serde::de::DeserializeOwned>(name: &str) -> T {
+        from_json(json!({
+            "metadata": { "name": name, "namespace": "demo", "creationTimestamp": OLD },
+            "spec": {
+                "parentRefs": [{ "name": "gw", "sectionName": "http" }],
+                "hostnames": [format!("{name}.example.com")],
+                "rules": [{ "backendRefs": [{ "name": "dns", "port": 53 }] }]
+            }
+        }))
+    }
+    let inputs = |annotations: &[(&str, &str)]| {
+        let mut inputs = dns_inputs(annotations, true, false, false);
+        inputs.http_routes = arcs(vec![route::<HttpRoute>("http")]);
+        inputs.grpc_routes = arcs(vec![route::<GrpcRoute>("grpc")]);
+        inputs
+    };
+    for default_on in [false, true] {
+        let mut cfg = ignoring_annotations(l4_config(default_on));
+        cfg.h2c_prior_knowledge = true;
+        let plain = build(&cfg, &inputs(&[]));
+        for value in ["tcp", "off", "http"] {
+            let context = format!("{value:?}, default on: {default_on}");
+            let out = build(&cfg, &inputs(&[("sozu.io/health-check", value)]));
+            assert_eq!(out.ir, plain.ir, "{context}");
+            for cluster in ["demo.dns.53", "demo.dns.53.h2c"] {
+                assert_eq!(
+                    check_on(&out, cluster),
+                    default_on.then_some(&DEFAULT),
+                    "{cluster}, {context}"
+                );
+            }
+            for name in ["http", "grpc", "dns-tcp"] {
+                assert!(route_problems(&plain, name).is_empty(), "{name}");
+                assert_eq!(
+                    route_problems(&out, name),
+                    vec![&annotations_ignored("demo/dns")],
+                    "{name}, {context}"
+                );
+                let route = out.routes.iter().find(|r| r.name == name).unwrap();
+                let parent = &route.parents[0];
+                assert!(
+                    parent.accepted && parent.resolved_refs,
+                    "{name}, {context}: {parent:?}"
+                );
+            }
+        }
+    }
 }

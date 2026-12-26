@@ -4691,7 +4691,7 @@ fn attach_l4_routes(
                                 .copied();
                             (
                                 format!("{service_ns}/{service_name}"),
-                                crate::service_asks_for_health_check(svc),
+                                crate::service_asks_for_health_check(svc, index.health_check),
                             )
                         }
                         // A weighted rule, which always names its own cluster.

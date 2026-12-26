@@ -182,6 +182,15 @@ chart-lint:
     ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.healthCheck.intervalSeconds=0 > /dev/null 2>&1
     ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.healthCheck.timeoutSeconds=2s > /dev/null 2>&1
     ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.healthCheck.interval=3 > /dev/null 2>&1
+    # Services choose their own check unless the operator says no, which only a
+    # real `false` does: a quoted one must fail the render, not be ignored.
+    # Instances provisioned per Gateway follow the same value.
+    helm template {{HELM_RELEASE}} {{CHART}} | grep -A1 SOZU_GW_HEALTH_CHECK_SERVICE_ANNOTATIONS | grep -q '"true"'
+    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.healthCheck=null | grep -A1 SOZU_GW_HEALTH_CHECK_SERVICE_ANNOTATIONS | grep -q '"true"'
+    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.healthCheck.serviceAnnotations=null | grep -A1 SOZU_GW_HEALTH_CHECK_SERVICE_ANNOTATIONS | grep -q '"true"'
+    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.healthCheck.serviceAnnotations=false | grep -A1 SOZU_GW_HEALTH_CHECK_SERVICE_ANNOTATIONS | grep -q '"false"'
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/gateway-provisioner.yaml --set gatewayProvisioning.enabled=true --set sozu.healthCheck.serviceAnnotations=false | grep -q '"name":"SOZU_GW_HEALTH_CHECK_SERVICE_ANNOTATIONS","value":"false"'
+    helm template {{HELM_RELEASE}} {{CHART}} --set-string sozu.healthCheck.serviceAnnotations=false 2>&1 | grep -q 'sozu.healthCheck.serviceAnnotations must be true or false'
     # The Pod's own ports are not up for grabs by an exposure entry.
     ! helm template {{HELM_RELEASE}} {{CHART}} --set-json 'exposure=[{"name":"http","port":80,"bind":8080,"protocol":"HTTP","transport":"TCP"},{"name":"https","port":443,"bind":8443,"protocol":"HTTPS","transport":"TCP"},{"name":"pg","port":9100,"bind":9100,"protocol":"TCP","transport":"TCP"}]' > /dev/null 2>&1
     ! helm template {{HELM_RELEASE}} {{CHART}} --set-json 'exposure=[{"name":"metrics","port":9999,"bind":9999,"protocol":"TCP","transport":"TCP"},{"name":"http","port":80,"bind":8080,"protocol":"HTTP","transport":"TCP"},{"name":"https","port":443,"bind":8443,"protocol":"HTTPS","transport":"TCP"}]' > /dev/null 2>&1
