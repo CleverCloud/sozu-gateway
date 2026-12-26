@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::Hash;
 use std::io::IsTerminal;
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -71,6 +72,11 @@ const DEFAULT_WATCH_TIMEOUT_SECS: u32 = 60;
 /// green. That is the blindness the flag exists to bound, so it is refused
 /// here instead.
 const MAX_WATCH_TIMEOUT_SECS: u32 = 295;
+
+/// Default `--status-write-concurrency`: enough for hundreds of changed statuses
+/// to take seconds rather than minutes, and still a small, fixed load on the
+/// apiserver however many objects a pass covers.
+const DEFAULT_STATUS_WRITE_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 
 #[derive(Parser, Debug, Clone)]
 #[command(
@@ -191,6 +197,20 @@ struct Args {
     /// (the chart does so unless `rbac.allowStatusWrites`).
     #[arg(long, env = "SOZU_GW_INGRESS_STATUS_WRITES", default_value_t = true, action = clap::ArgAction::Set)]
     ingress_status_writes: bool,
+    /// How many objects have their status read and written at the same time,
+    /// hence the most status requests in flight. The reconcile loop takes the
+    /// next change only once a pass's status writes are done, so one after the
+    /// other they hold a changed endpoint back by one apiserver round trip per
+    /// route (and another per status that changed). The bound is what keeps a
+    /// pass from flooding the apiserver; it is per controller, so replicas and
+    /// provisioned Gateway instances each have their own. `1` writes strictly
+    /// one object after the other; `0` is refused at startup.
+    #[arg(
+        long,
+        env = "SOZU_GW_STATUS_WRITE_CONCURRENCY",
+        default_value_t = DEFAULT_STATUS_WRITE_CONCURRENCY
+    )]
+    status_write_concurrency: NonZeroUsize,
     /// Server-side `timeoutSeconds` on every watch, which also sets kube-rs's
     /// **client-side** idle timeout (that timeout is derived from this value
     /// plus a margin). `0` opts out and keeps kube-rs's default of 290 s;
@@ -1512,6 +1532,7 @@ async fn reconcile(
             &status::supported_features(exposure, args.sozu_h2c_prior_knowledge),
             stores.listener_sets_served,
             &inputs,
+            args.status_write_concurrency,
         )
         .await;
         status::write_listener_set_status(
@@ -1519,6 +1540,7 @@ async fn reconcile(
             &args.controller_name,
             &listener_sets,
             &inputs.listener_sets,
+            args.status_write_concurrency,
         )
         .await;
         if policy_status_ready {
@@ -1533,6 +1555,7 @@ async fn reconcile(
                 &args.controller_name,
                 &policy_updates,
                 &args.gateway_scope,
+                args.status_write_concurrency,
             )
             .await;
         } else if !inputs.backend_tls_policies.is_empty() {
@@ -1550,7 +1573,14 @@ async fn reconcile(
         .map(|s| status::lb_points(s))
         .unwrap_or_default();
     if args.gateway_scope.is_default() && args.ingress_status_writes {
-        status::write_ingress_status(client, &out.results, &inputs.ingresses, &lb_points).await;
+        status::write_ingress_status(
+            client,
+            &out.results,
+            &inputs.ingresses,
+            &lb_points,
+            args.status_write_concurrency,
+        )
+        .await;
     }
 
     Ok(())
@@ -2387,6 +2417,32 @@ mod tests {
         assert_eq!(
             arg.get_env(),
             Some(std::ffi::OsStr::new("SOZU_GW_SOZU_H2C_PRIOR_KNOWLEDGE"))
+        );
+    }
+
+    /// Status writes run sixteen at a time unless told otherwise, one at a time
+    /// on request, and never without a bound: `0` is refused.
+    #[test]
+    fn status_write_concurrency_is_bounded_and_never_zero() {
+        use clap::CommandFactory;
+
+        let parse = |argv: &[&str]| {
+            Args::try_parse_from(argv).map(|args| args.status_write_concurrency.get())
+        };
+        assert_eq!(parse(&["controller"]).unwrap(), 16);
+        assert_eq!(
+            parse(&["controller", "--status-write-concurrency", "1"]).unwrap(),
+            1
+        );
+        assert!(parse(&["controller", "--status-write-concurrency", "0"]).is_err());
+        let command = Args::command();
+        let arg = command
+            .get_arguments()
+            .find(|a| a.get_id() == "status_write_concurrency")
+            .expect("the status_write_concurrency argument exists");
+        assert_eq!(
+            arg.get_env(),
+            Some(std::ffi::OsStr::new("SOZU_GW_STATUS_WRITE_CONCURRENCY"))
         );
     }
 
