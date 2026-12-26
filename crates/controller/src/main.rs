@@ -1004,7 +1004,7 @@ async fn probe_sozu_generation(
     agent: &SozuAgentHandle,
     acked_reconnects: &mut u64,
     shadow: &mut shadow::Shadow,
-    shadow_file: &str,
+    shadow_file: &mut shadow::ShadowFile,
     self_metrics: &metrics::SelfMetrics,
     ready: &AtomicBool,
 ) -> shadow::GenerationCheck {
@@ -1020,7 +1020,7 @@ async fn probe_sozu_generation(
         // The file must never outlive the state it describes: a controller
         // restart before the full re-apply lands would otherwise resume the
         // stale IR against a Sōzu that holds nothing of it.
-        shadow::persist(shadow_file, shadow);
+        shadow_file.persist(shadow);
     }
     readiness_after_check(ready, outcome);
     outcome
@@ -1151,6 +1151,7 @@ async fn reconcile(
     stores: &Stores,
     agent: &SozuAgentHandle,
     shadow: &mut shadow::Shadow,
+    shadow_file: &mut shadow::ShadowFile,
     problem_events: &mut events::ProblemEvents,
     referenced_services: &RwLock<BTreeSet<String>>,
     exposure: &[ExposedPort],
@@ -1258,7 +1259,7 @@ async fn reconcile(
             // diffs to nothing for it. It does when the IR can describe the
             // result; otherwise it stays put (see `replay_acknowledged`).
             if shadow::replay_acknowledged(
-                &args.shadow_file,
+                shadow_file,
                 shadow,
                 &out.ir,
                 &requests,
@@ -1291,7 +1292,7 @@ async fn reconcile(
         // tolerated, duplicate frontend adds repaired (remove + re-add on the
         // same route key).
         shadow.ir = out.ir.clone();
-        shadow::persist(&args.shadow_file, shadow);
+        shadow_file.persist(shadow);
     }
 
     // Fence every pass, including one that applied nothing: `publish_new` above
@@ -1790,12 +1791,13 @@ async fn main() -> Result<()> {
         }
     };
     let mut shadow = shadow::load_initial(&args.shadow_file, generation.as_ref());
+    let mut shadow_file = shadow::ShadowFile::new(&args.shadow_file, self_metrics.clone());
     if agent.reconnect_epoch() != acked_reconnects
         && probe_sozu_generation(
             &agent,
             &mut acked_reconnects,
             &mut shadow,
-            &args.shadow_file,
+            &mut shadow_file,
             &self_metrics,
             &ready,
         )
@@ -1848,6 +1850,7 @@ async fn main() -> Result<()> {
         &stores,
         &agent,
         &mut shadow,
+        &mut shadow_file,
         &mut problem_events,
         &referenced_services,
         &exposure,
@@ -1875,7 +1878,7 @@ async fn main() -> Result<()> {
             &agent,
             &mut acked_reconnects,
             &mut shadow,
-            &args.shadow_file,
+            &mut shadow_file,
             &self_metrics,
             &ready,
         )
@@ -1983,7 +1986,7 @@ async fn main() -> Result<()> {
                 &agent,
                 &mut acked_reconnects,
                 &mut shadow,
-                &args.shadow_file,
+                &mut shadow_file,
                 &self_metrics,
                 &ready,
             )
@@ -1996,6 +1999,10 @@ async fn main() -> Result<()> {
         } else {
             None
         };
+        // Before the early exit below: on a quiet cluster the liveness tick is
+        // the first pass to come, and until the write lands a controller
+        // restart cannot prune.
+        shadow_file.retry(&shadow);
         // A liveness tick that found nothing changed ends here: no rebuild, no
         // reconcile. Only a reset (a full re-apply is due) goes on.
         if !reconciles(wakeup, check, pending_reconcile) {
@@ -2009,6 +2016,7 @@ async fn main() -> Result<()> {
             &stores,
             &agent,
             &mut shadow,
+            &mut shadow_file,
             &mut problem_events,
             &referenced_services,
             &exposure,
@@ -2052,7 +2060,7 @@ async fn main() -> Result<()> {
                 &agent,
                 &mut acked_reconnects,
                 &mut shadow,
-                &args.shadow_file,
+                &mut shadow_file,
                 &self_metrics,
                 &ready,
             )

@@ -4,6 +4,39 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## A failed write of the persisted shadow discards the older file
+
+The controller persists what it last applied to `/run/sozu/shadow.json`, so
+that a restart of its container alone resumes from it. When a write failed (a
+full volume, for instance), the previous file stayed, and still matched the
+running Sōzu. A controller restarted at that point resumed it: a route removed
+since that file was written, and created again while the controller was down,
+diffed to nothing and answered `404` with `/readyz` green until Sōzu restarted.
+
+A failed write now removes the older file, or empties it where it cannot be
+removed, and is retried on every pass of the controller that finds Sōzu
+answering, the liveness tick (`controller.sozuProbeSecs`) included, even with
+nothing to apply. A restart of the controller container alone then depends on
+the last write:
+
+- **it succeeded, at first or on a retry**: the file is resumed, as before;
+- **it failed**: there is no usable file, and the full desired state is
+  re-applied. Nothing wanted is missing, but each route Sōzu already holds is
+  removed and added back, a brief gap, and what went away while the controller
+  was down **stays in Sōzu** until it restarts: a deleted route keeps being
+  served, and the address of a replaced Pod stays a backend of its Service.
+  Restart the whole Pod instead if that matters;
+- **it failed, and the older file could be neither removed nor emptied** (a
+  volume gone read-only): that file is resumed, as before. The warning says so;
+  restart the whole Pod, which starts from a fresh volume.
+
+A run of failures logs one warning when it starts and one `info` line when a
+write succeeds again; `sozu_gw_controller_shadow_write_failures_total` counts
+every failed attempt, so alert on its increase. There is nothing to do when
+upgrading, and the shadow format is unchanged.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The
