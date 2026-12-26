@@ -851,6 +851,52 @@ fn a_reference_without_ready_pods_turns_the_rule_away_and_says_why() {
     assert_eq!(verbs, ["AddBackend tcproute/demo/split"]);
 }
 
+/// A reference whose only pods are terminating but still serve keeps its
+/// share on them, so the rule is served; so does a single reference.
+#[test]
+fn a_reference_whose_last_pods_are_draining_keeps_its_share() {
+    let mut draining = slice("v1", &["10.0.0.1"]);
+    for endpoint in draining.endpoints.iter_mut().flatten() {
+        endpoint.conditions = Some(from_json(
+            json!({ "ready": false, "serving": true, "terminating": true }),
+        ));
+    }
+    let slices = arcs(vec![draining, slice("v2", &["10.0.0.2"])]);
+    for (protocol, port) in [("tcp", TCP), ("udp", UDP)] {
+        for (list, id, expected) in [
+            (
+                vec![("v1", 70), ("v2", 30)],
+                format!("{protocol}route/demo/r"),
+                vec![
+                    (format!("10.0.0.1:{port}"), 7),
+                    (format!("10.0.0.2:{port}"), 3),
+                ],
+            ),
+            (
+                vec![("v1", 1)],
+                format!("demo.v1.{port}"),
+                vec![(format!("10.0.0.1:{port}"), 0)],
+            ),
+        ] {
+            let mut inputs = if protocol == "tcp" {
+                world(vec![tcp("r", &list)], vec![])
+            } else {
+                world(vec![], vec![udp("r", &list)])
+            };
+            inputs.endpointslices = slices.clone();
+            let out = build(&config(), &inputs);
+            assert_eq!(out.ir.l4_frontends[0].cluster_id, id);
+            // A single reference's backends carry no weight.
+            let backends: Vec<_> = backends_of(&out, &id)
+                .into_iter()
+                .map(|(address, weight)| (address, weight.unwrap_or(0)))
+                .collect();
+            assert_eq!(backends, expected);
+            assert_eq!(parent(&out, "r").problems, []);
+        }
+    }
+}
+
 /// Unlike an invalid reference, one whose Service has no ready pod keeps the
 /// rule contending for its socket, as a single reference to such a Service
 /// does: an older rule waiting for its pods takes the port from a younger

@@ -4,6 +4,33 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## Terminating endpoints that still serve are the last resort
+
+A Service whose only pods were being deleted lost all its backends the moment
+they were marked terminating: Sōzu answered `503` (a TCPRoute or UDPRoute
+turned new connections away) while the pods could still accept requests for
+their whole grace period and in-cluster clients of the Service kept being
+served. When a Service port has no ready endpoint, the controller now uses the
+endpoints that are `serving: true` and `terminating: true`, as kube-proxy does,
+on every route kind. One ready endpoint is enough to keep them out, so a
+rolling update that always has a ready pod sees no difference.
+
+- **Scaling a Service to zero, or deleting its last pods, no longer cuts its
+  traffic at once.** The pods keep receiving new requests until they stop
+  passing their readiness probe or are gone, and the `NoReadyEndpoints`
+  Warning Event comes only then. To take a Service out of the gateway
+  immediately, remove its route instead.
+- **A pod that closes its port on SIGTERM while still reported as serving is
+  dialled until its endpoint is withdrawn.** Its clients got a `503` before
+  and still get an error for that time: until its readiness probe has failed
+  often enough or, without a readiness probe, until its containers exit, which
+  can take the whole grace period.
+- **A weighted TCPRoute or UDPRoute rule keeps splitting** while the last pods
+  of one of its Services drain, where it used to stop as a whole
+  (`WeightedRuleNotServed`).
+
+Nothing to change before upgrading.
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The
