@@ -1865,16 +1865,8 @@ fn a_udp_cluster_carries_no_per_ip_cap() {
     let model = ir::Ir {
         clusters: vec![dns, pg],
         l4_frontends: vec![
-            ir::L4Frontend {
-                protocol: ir::L4Protocol::Udp,
-                listener: addr("0.0.0.0:5353"),
-                cluster_id: "dns".into(),
-            },
-            ir::L4Frontend {
-                protocol: ir::L4Protocol::Tcp,
-                listener: addr("0.0.0.0:5432"),
-                cluster_id: "pg".into(),
-            },
+            l4_front(ir::L4Protocol::Udp, addr("0.0.0.0:5353"), "dns"),
+            l4_front(ir::L4Protocol::Tcp, addr("0.0.0.0:5432"), "pg"),
         ],
         ..Default::default()
     };
@@ -1891,6 +1883,22 @@ fn a_udp_cluster_carries_no_per_ip_cap() {
         caps,
         [("dns".into(), None, true), ("pg".into(), Some(10), false)]
     );
+}
+
+/// A layer-4 route as the builder emits it with the controller's defaults.
+fn l4_front(protocol: ir::L4Protocol, listener: SocketAddr, cluster_id: &str) -> ir::L4Frontend {
+    let mut front = ir::L4Frontend {
+        protocol,
+        listener,
+        cluster_id: cluster_id.into(),
+        tcp: ir::TcpListenerSettings::default(),
+        udp: ir::UdpListenerSettings::default(),
+    };
+    if protocol == ir::L4Protocol::Tcp {
+        front.tcp.front_timeout = 3600;
+        front.tcp.back_timeout = 3600;
+    }
+    front
 }
 
 fn tcp_check(interval_secs: u32) -> ir::HealthCheck {
@@ -1910,11 +1918,7 @@ fn checked_pg(check: Option<ir::HealthCheck>) -> ir::Ir {
     ir::Ir {
         clusters: vec![pg],
         backends: vec![backend("pg", "10.0.0.1:5432", None)],
-        l4_frontends: vec![ir::L4Frontend {
-            protocol: ir::L4Protocol::Tcp,
-            listener: addr("0.0.0.0:5432"),
-            cluster_id: "pg".into(),
-        }],
+        l4_frontends: vec![l4_front(ir::L4Protocol::Tcp, addr("0.0.0.0:5432"), "pg")],
         ..Default::default()
     }
 }
@@ -1996,11 +2000,9 @@ fn a_udp_cluster_never_carries_a_health_check() {
     let mut dns = cluster("dns", ir::LbAlgorithm::RoundRobin, false);
     dns.health_check = Some(tcp_check(3));
     model.clusters.push(dns);
-    model.l4_frontends.push(ir::L4Frontend {
-        protocol: ir::L4Protocol::Udp,
-        listener: addr("0.0.0.0:5353"),
-        cluster_id: "dns".into(),
-    });
+    model
+        .l4_frontends
+        .push(l4_front(ir::L4Protocol::Udp, addr("0.0.0.0:5353"), "dns"));
     let checks: Vec<(String, bool)> = checks_of(&tr::ir_to_requests(&model))
         .into_iter()
         .map(|(id, check)| (id, check.is_some()))
@@ -2010,11 +2012,9 @@ fn a_udp_cluster_never_carries_a_health_check() {
     // A TCP cluster that also takes a UDP frontend — one Service port over
     // both — loses its check in place.
     let mut shared = checked_pg(Some(tcp_check(3)));
-    shared.l4_frontends.push(ir::L4Frontend {
-        protocol: ir::L4Protocol::Udp,
-        listener: addr("0.0.0.0:5432"),
-        cluster_id: "pg".into(),
-    });
+    shared
+        .l4_frontends
+        .push(l4_front(ir::L4Protocol::Udp, addr("0.0.0.0:5432"), "pg"));
     let requests = tr::reconcile(&checked_pg(Some(tcp_check(3))), &shared).unwrap();
     let checks = checks_of(&requests);
     assert_eq!(checks.len(), 1, "{}", dump(&requests));
@@ -2049,11 +2049,7 @@ fn ir_to_requests_with_l4_tcp() {
     let model = ir::Ir {
         clusters: vec![cluster("pg", ir::LbAlgorithm::RoundRobin, false)],
         backends: vec![backend("pg", "10.0.0.1:5432", None)],
-        l4_frontends: vec![ir::L4Frontend {
-            protocol: ir::L4Protocol::Tcp,
-            listener: addr("0.0.0.0:5432"),
-            cluster_id: "pg".into(),
-        }],
+        l4_frontends: vec![l4_front(ir::L4Protocol::Tcp, addr("0.0.0.0:5432"), "pg")],
         ..Default::default()
     };
     insta::assert_json_snapshot!(tr::ir_to_requests(&model));
@@ -2085,16 +2081,16 @@ fn ir_to_requests_with_weighted_l4() {
         clusters: vec![tcp, udp],
         backends: tcp_backends.into_iter().chain(udp_backends).collect(),
         l4_frontends: vec![
-            ir::L4Frontend {
-                protocol: ir::L4Protocol::Tcp,
-                listener: addr("0.0.0.0:9300"),
-                cluster_id: "tcproute/demo/split".into(),
-            },
-            ir::L4Frontend {
-                protocol: ir::L4Protocol::Udp,
-                listener: addr("0.0.0.0:5300"),
-                cluster_id: "udproute/demo/split".into(),
-            },
+            l4_front(
+                ir::L4Protocol::Tcp,
+                addr("0.0.0.0:9300"),
+                "tcproute/demo/split",
+            ),
+            l4_front(
+                ir::L4Protocol::Udp,
+                addr("0.0.0.0:5300"),
+                "udproute/demo/split",
+            ),
         ],
         ..Default::default()
     };
@@ -2114,11 +2110,7 @@ fn reconcile_tolerates_exact_duplicate_l4_frontends() {
     // duplicate, exactly like overlapping HTTP frontends: the reconcile must
     // fold them into one AddTcpFrontend, not hard-fail with
     // `StateError::Exists` on every cycle.
-    let l4 = ir::L4Frontend {
-        protocol: ir::L4Protocol::Tcp,
-        listener: addr("0.0.0.0:5432"),
-        cluster_id: "pg".into(),
-    };
+    let l4 = l4_front(ir::L4Protocol::Tcp, addr("0.0.0.0:5432"), "pg");
     let model = ir::Ir {
         clusters: vec![cluster("pg", ir::LbAlgorithm::RoundRobin, false)],
         backends: vec![backend("pg", "10.0.0.1:5432", None)],
@@ -2145,11 +2137,7 @@ fn reconcile_rejects_conflicting_l4_frontends() {
     // Same port, DIFFERENT cluster: a real conflict. It must still fail the
     // reconcile — silently picking a winner would route the port's traffic to
     // an arbitrary Service.
-    let front = |cluster_id: &str| ir::L4Frontend {
-        protocol: ir::L4Protocol::Tcp,
-        listener: addr("0.0.0.0:5432"),
-        cluster_id: cluster_id.into(),
-    };
+    let front = |cluster_id: &str| l4_front(ir::L4Protocol::Tcp, addr("0.0.0.0:5432"), cluster_id);
     let model = ir::Ir {
         clusters: vec![
             cluster("pg", ir::LbAlgorithm::RoundRobin, false),
@@ -2173,11 +2161,7 @@ fn reconcile_adds_then_removes_l4_route() {
     let model = ir::Ir {
         clusters: vec![cluster("pg", ir::LbAlgorithm::RoundRobin, false)],
         backends: vec![backend("pg", "10.0.0.1:5432", None)],
-        l4_frontends: vec![ir::L4Frontend {
-            protocol: ir::L4Protocol::Tcp,
-            listener: addr("0.0.0.0:5432"),
-            cluster_id: "pg".into(),
-        }],
+        l4_frontends: vec![l4_front(ir::L4Protocol::Tcp, addr("0.0.0.0:5432"), "pg")],
         ..Default::default()
     };
     // empty -> model: listener added + activated, plus the TCP frontend.
@@ -2222,6 +2206,107 @@ fn reconcile_adds_then_removes_l4_route() {
         "the listener must be deactivated before it is removed, \
          got deactivate at {deactivate_idx}, remove at {remove_idx}: {rm:#?}"
     );
+}
+
+/// A setting changed on a listener that stays: one in-place update, and
+/// neither of the requests that would close the socket. Upstream's diff
+/// removes such a listener and adds it again; tiered, the add would come
+/// first and the removal would take the listener down.
+#[test]
+fn a_changed_l4_listener_setting_is_one_update_in_place() {
+    let previous = ir::Ir {
+        clusters: vec![
+            cluster("pg", ir::LbAlgorithm::RoundRobin, false),
+            cluster("dns", ir::LbAlgorithm::RoundRobin, false),
+        ],
+        backends: vec![
+            backend("pg", "10.0.0.1:5432", None),
+            backend("dns", "10.0.0.2:53", None),
+        ],
+        l4_frontends: vec![
+            l4_front(ir::L4Protocol::Tcp, addr("0.0.0.0:5432"), "pg"),
+            l4_front(ir::L4Protocol::Udp, addr("0.0.0.0:5353"), "dns"),
+        ],
+        ..Default::default()
+    };
+    type Edit = fn(&mut ir::Ir);
+    let edits: [Edit; 7] = [
+        |ir| ir.l4_frontends[0].tcp.front_timeout = 7200,
+        |ir| ir.l4_frontends[0].tcp.back_timeout = 7200,
+        |ir| ir.l4_frontends[0].tcp.connect_timeout = 5,
+        |ir| ir.l4_frontends[1].udp.front_timeout = 10,
+        |ir| ir.l4_frontends[1].udp.back_timeout = 10,
+        |ir| ir.l4_frontends[1].udp.max_rx_datagram_size = 9000,
+        |ir| ir.l4_frontends[1].udp.max_flows = 2000,
+    ];
+    let state_after = |batch: &[Request]| {
+        let mut state = ConfigState::new();
+        for request in tr::ir_to_requests(&previous).iter().chain(batch) {
+            state
+                .dispatch(request)
+                .unwrap_or_else(|e| panic!("{e}: {}", dump(std::slice::from_ref(request))));
+        }
+        state
+    };
+    let mut all = previous.clone();
+    for edit in edits {
+        let mut desired = previous.clone();
+        edit(&mut desired);
+        edit(&mut all);
+        let batch = tr::reconcile(&previous, &desired).expect("translate");
+        assert_eq!(batch.len(), 1, "{}", dump(&batch));
+        let mut fresh = ConfigState::new();
+        for request in &tr::ir_to_requests(&desired) {
+            fresh.dispatch(request).expect("dispatch");
+        }
+        let after = state_after(&batch);
+        assert_eq!(after.tcp_listeners, fresh.tcp_listeners);
+        assert_eq!(after.udp_listeners, fresh.udp_listeners);
+    }
+    let batch = tr::reconcile(&previous, &all).expect("translate");
+    assert!(tr::reconcile(&all, &all).expect("idem").is_empty());
+    insta::assert_json_snapshot!(batch);
+
+    // The settings of the protocol a route does not speak are not sent.
+    let mut unread = previous.clone();
+    unread.l4_frontends[0].udp.max_flows = 2000;
+    unread.l4_frontends[1].tcp.front_timeout = 7200;
+    assert!(tr::reconcile(&previous, &unread)
+        .expect("translate")
+        .is_empty());
+
+    // Together with a re-point to another cluster, the listener still stays:
+    // the update, then the route moves.
+    let mut moved = all.clone();
+    moved.clusters[0].id = "pg2".into();
+    moved.backends[0].cluster_id = "pg2".into();
+    moved.l4_frontends[0].cluster_id = "pg2".into();
+    let batch = tr::reconcile(&previous, &moved).expect("translate");
+    assert!(
+        matches!(
+            batch[0].request_type,
+            Some(RequestType::UpdateTcpListener(_))
+        ),
+        "{}",
+        dump(&batch)
+    );
+    assert!(
+        !batch.iter().any(|r| matches!(
+            r.request_type,
+            Some(
+                RequestType::AddTcpListener(_)
+                    | RequestType::RemoveListener(_)
+                    | RequestType::ActivateListener(_)
+                    | RequestType::DeactivateListener(_)
+            )
+        )),
+        "{}",
+        dump(&batch)
+    );
+    let after = state_after(&batch);
+    let listener = &after.tcp_listeners.values().next().expect("held");
+    assert!(listener.active);
+    assert_eq!(listener.front_timeout, 7200);
 }
 
 #[test]

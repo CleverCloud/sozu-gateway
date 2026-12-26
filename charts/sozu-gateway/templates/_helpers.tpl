@@ -564,6 +564,112 @@ reads as `false`; an unquoted `on` is not, since nothing says it meant "tcp".
 {{- end -}}
 
 {{/*
+The layer-4 listener settings the chart exposes, under `sozu.tcp` and
+`sozu.udp`: default, smallest and largest value, and the controller variable
+each is rendered into. The controller holds every value to the same range at
+startup. `maxRxDatagramSize` ends at the `buffer_size` the ConfigMap renders,
+to which Sōzu lowers a larger one without a word.
+*/}}
+{{- define "sozu-gateway.layer4Keys" -}}
+{{- $u32 := 4294967295 -}}
+{{- toJson (dict
+  "tcp" (dict
+    "frontTimeoutSeconds" (list 3600 1 $u32 "SOZU_GW_TCP_FRONT_TIMEOUT_SECS")
+    "backTimeoutSeconds" (list 3600 1 $u32 "SOZU_GW_TCP_BACK_TIMEOUT_SECS")
+    "connectTimeoutSeconds" (list 3 1 $u32 "SOZU_GW_TCP_CONNECT_TIMEOUT_SECS"))
+  "udp" (dict
+    "frontTimeoutSeconds" (list 30 1 $u32 "SOZU_GW_UDP_FRONT_TIMEOUT_SECS")
+    "backTimeoutSeconds" (list 30 1 $u32 "SOZU_GW_UDP_BACK_TIMEOUT_SECS")
+    "maxRxDatagramSize" (list 1500 1 16393 "SOZU_GW_UDP_MAX_RX_DATAGRAM_SIZE")
+    "maxFlows" (list 0 0 $u32 "SOZU_GW_UDP_MAX_FLOWS"))) -}}
+{{- end -}}
+
+{{/*
+`sozu.tcp` and `sozu.udp` with every absent or null key defaulted, as JSON:
+`helm upgrade --reuse-values` from a release predating the blocks replays
+values without them.
+*/}}
+{{- define "sozu-gateway.layer4Settings" -}}
+{{- $sozu := .Values.sozu | default dict -}}
+{{- $out := dict -}}
+{{- range $block, $keys := fromJson (include "sozu-gateway.layer4Keys" .) -}}
+  {{- $given := get $sozu $block | default dict -}}
+  {{- $settings := dict -}}
+  {{- range $key, $spec := $keys -}}
+    {{- $value := index $spec 0 -}}
+    {{- if and (hasKey $given $key) (not (kindIs "invalid" (get $given $key))) -}}
+      {{- $value = get $given $key -}}
+    {{- end -}}
+    {{- $_ := set $settings $key (int64 $value) -}}
+  {{- end -}}
+  {{- $_ := set $out $block $settings -}}
+{{- end -}}
+{{- toJson $out -}}
+{{- end -}}
+
+{{/*
+The layer-4 listener settings as the controller's environment. Always
+rendered, so they never depend on the binary's defaults agreeing with the
+chart's.
+*/}}
+{{- define "sozu-gateway.layer4Env" -}}
+{{- $settings := fromJson (include "sozu-gateway.layer4Settings" .) -}}
+{{- range $block, $keys := fromJson (include "sozu-gateway.layer4Keys" .) }}
+{{- range $key, $spec := $keys }}
+- name: {{ index $spec 3 }}
+  value: {{ get (get $settings $block) $key | int64 | quote }}
+{{- end }}
+{{- end }}
+{{- end -}}
+
+{{/*
+Reject, while rendering, a layer-4 listener setting the controller would
+refuse at startup, or an unknown key, which nothing would read. Checked on the
+raw values, as `sozu.healthCheck` is.
+*/}}
+{{- define "sozu-gateway.validateLayer4" -}}
+{{- $sozu := .Values.sozu | default dict -}}
+{{- range $block, $keys := fromJson (include "sozu-gateway.layer4Keys" .) -}}
+  {{- $given := get $sozu $block | default dict -}}
+  {{- if not (kindIs "map" $given) -}}
+    {{- fail (printf "sozu.%s must be a mapping, got %v" $block $given) -}}
+  {{- end -}}
+  {{- range $key, $value := $given -}}
+    {{- if not (hasKey $keys $key) -}}
+      {{- fail (printf "sozu.%s.%s is not a key this chart reads — it reads %s" $block $key (join ", " (keys $keys | sortAlpha))) -}}
+    {{- end -}}
+    {{- if not (kindIs "invalid" $value) -}}
+      {{- $spec := get $keys $key -}}
+      {{- if not (or (kindIs "int" $value) (kindIs "int64" $value) (kindIs "float64" $value)) -}}
+        {{- fail (printf "sozu.%s.%s must be a whole number, got %v (%s)" $block $key $value (kindOf $value)) -}}
+      {{- end -}}
+      {{- if ne (float64 $value) (float64 (int64 $value)) -}}
+        {{- fail (printf "sozu.%s.%s must be a whole number, got %v" $block $key $value) -}}
+      {{- end -}}
+      {{- if or (lt (int64 $value) (int64 (index $spec 1))) (gt (int64 $value) (int64 (index $spec 2))) -}}
+        {{- fail (printf "sozu.%s.%s must be between %d and %d, got %v" $block $key (int64 (index $spec 1)) (int64 (index $spec 2)) $value) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Sōzu's `zombie_check_interval`: how often it sweeps its sessions, and how long
+one may go without any event before the sweep closes it, whatever its
+listener's timeouts say. Its default, 1800, would cut a session the idle
+timeouts allow to stay silent longer, so it follows the largest of them — the
+HTTP ones included, since the sweep is global — with a minute to spare, and
+never goes below that default.
+*/}}
+{{- define "sozu-gateway.zombieCheckInterval" -}}
+{{- $timeouts := (.Values.sozu | default dict).timeouts | default dict -}}
+{{- $tcp := get (fromJson (include "sozu-gateway.layer4Settings" .)) "tcp" -}}
+{{- $longest := max (int64 $tcp.frontTimeoutSeconds) (int64 $tcp.backTimeoutSeconds) (int64 (get $timeouts "front" | default 0)) (int64 (get $timeouts "back" | default 0)) -}}
+{{- min 4294967295 (max 1800 (add $longest 60)) -}}
+{{- end -}}
+
+{{/*
 Whether `controller.watchTimeoutSecs` is set at all — presence, not truthiness.
 The binary defaults the watch bound to 60 and reads `0` as the opt-out, so an
 explicit `0` has to reach the container as `SOZU_GW_WATCH_TIMEOUT_SECS=0`; a

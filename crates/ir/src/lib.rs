@@ -563,6 +563,72 @@ pub struct L4Frontend {
     /// Address Sōzu listens on for this route (e.g. `0.0.0.0:5432`).
     pub listener: SocketAddr,
     pub cluster_id: String,
+    /// The settings of the TCP listener on that address. Read only when
+    /// `protocol` is TCP; the builder leaves the default on a UDP route.
+    #[serde(default)]
+    pub tcp: TcpListenerSettings,
+    /// The settings of the UDP listener on that address. Read only when
+    /// `protocol` is UDP; the builder leaves the default on a TCP route.
+    #[serde(default)]
+    pub udp: UdpListenerSettings,
+}
+
+/// What Sōzu applies to every session of a TCP listener, in seconds.
+///
+/// `Default` is not what the controller asks for by default (see the
+/// builder's `BuildConfig`): it is what every build before these fields sent
+/// for every listener, so a shadow written by one reads back as what Sōzu
+/// holds. Do not change these values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TcpListenerSettings {
+    /// Idle time on the client side. A byte in either direction re-arms both
+    /// idle timers, so the smaller of the two is the one that closes a
+    /// silent session.
+    pub front_timeout: u32,
+    /// Idle time on the backend side.
+    pub back_timeout: u32,
+    /// Time a backend has to accept the connection.
+    pub connect_timeout: u32,
+}
+
+impl Default for TcpListenerSettings {
+    fn default() -> Self {
+        Self {
+            front_timeout: 60,
+            back_timeout: 30,
+            connect_timeout: 3,
+        }
+    }
+}
+
+/// What Sōzu applies to every flow of a UDP listener.
+///
+/// `Default` is what every build before these fields sent, as for
+/// [`TcpListenerSettings`]. Do not change these values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UdpListenerSettings {
+    /// Seconds a flow is kept after the client's last datagram.
+    pub front_timeout: u32,
+    /// Seconds a flow is kept after the backend's last datagram.
+    pub back_timeout: u32,
+    /// Largest datagram payload forwarded, in bytes, in either direction; a
+    /// larger one is dropped. Sōzu caps it at its `buffer_size`.
+    pub max_rx_datagram_size: u32,
+    /// Flows each worker holds at once on the listener; `0` lets Sōzu choose.
+    pub max_flows: u32,
+}
+
+impl Default for UdpListenerSettings {
+    fn default() -> Self {
+        Self {
+            front_timeout: 30,
+            back_timeout: 30,
+            max_rx_datagram_size: 1500,
+            max_flows: 0,
+        }
+    }
 }
 
 /// The complete desired routing state compiled from all our Ingress objects.

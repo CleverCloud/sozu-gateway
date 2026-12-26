@@ -31,6 +31,9 @@ data:
     # are the listeners this covers — layer-4 listeners are created by the
     # controller over the command socket and carry their own values.
     {{- include "sozu-gateway.timeouts" . | nindent 4 }}
+    # Sōzu closes a session without any event for longer than this at its next
+    # sweep, whatever its timeouts: kept above the longest idle timeout.
+    zombie_check_interval = {{ include "sozu-gateway.zombieCheckInterval" . }}
 
     {{- range .Values.exposure }}
     {{- if or (eq .protocol "HTTP") (eq .protocol "HTTPS") }}

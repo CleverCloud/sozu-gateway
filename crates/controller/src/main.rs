@@ -39,11 +39,13 @@ use tracing_subscriber::EnvFilter;
 use sozu_gw_agent::SozuAgentHandle;
 use sozu_gw_builder::{
     build, BuildConfig, ExposedPort, HealthCheckDefault, Inputs, SozuRequestHeaders,
+    DEFAULT_TCP_LISTENER, MAX_UDP_DATAGRAM_SIZE,
 };
 use sozu_gw_gateway_api::{
     BackendTlsPolicy, Gateway, GatewayClass, GrpcRoute, HttpRoute, ListenerSet, ReferenceGrant,
     TcpRoute, UdpRoute,
 };
+use sozu_gw_ir::{TcpListenerSettings, UdpListenerSettings};
 use sozu_gw_translator as tr;
 
 mod changes;
@@ -310,6 +312,75 @@ struct Args {
         action = clap::ArgAction::Set
     )]
     sozu_h2c_prior_knowledge: bool,
+    /// Seconds a TCPRoute session may stay silent before Sōzu closes it,
+    /// counted on the client side. A byte in either direction re-arms this
+    /// timer and the backend one, so the smaller of the two is the limit; TCP
+    /// keepalives do not count. Sōzu takes any value: a zero, which would
+    /// close every session at once, is refused here.
+    ///
+    /// Past 1800, Sōzu's `zombie_check_interval` must be raised above it too
+    /// (the chart does): that sweep closes whatever saw no event for longer.
+    #[arg(
+        long,
+        env = "SOZU_GW_TCP_FRONT_TIMEOUT_SECS",
+        default_value_t = DEFAULT_TCP_LISTENER.front_timeout,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    tcp_front_timeout_secs: u32,
+    /// As `--tcp-front-timeout-secs`, counted on the backend side.
+    #[arg(
+        long,
+        env = "SOZU_GW_TCP_BACK_TIMEOUT_SECS",
+        default_value_t = DEFAULT_TCP_LISTENER.back_timeout,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    tcp_back_timeout_secs: u32,
+    /// Seconds a TCPRoute backend has to accept the connection. Past it the
+    /// session is closed, without trying another backend.
+    #[arg(
+        long,
+        env = "SOZU_GW_TCP_CONNECT_TIMEOUT_SECS",
+        default_value_t = DEFAULT_TCP_LISTENER.connect_timeout,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    tcp_connect_timeout_secs: u32,
+    /// Seconds a UDPRoute flow, one client address and port, is kept after
+    /// the client's last datagram.
+    #[arg(
+        long,
+        env = "SOZU_GW_UDP_FRONT_TIMEOUT_SECS",
+        default_value_t = UdpListenerSettings::default().front_timeout,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    udp_front_timeout_secs: u32,
+    /// Seconds a UDPRoute flow is kept after the backend's last datagram.
+    #[arg(
+        long,
+        env = "SOZU_GW_UDP_BACK_TIMEOUT_SECS",
+        default_value_t = UdpListenerSettings::default().back_timeout,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    udp_back_timeout_secs: u32,
+    /// Largest UDP payload forwarded, in bytes, in either direction; Sōzu
+    /// drops a larger one. It silently caps the value at its `buffer_size`,
+    /// 16393 by default and in the chart, so more than that is refused here.
+    #[arg(
+        long,
+        env = "SOZU_GW_UDP_MAX_RX_DATAGRAM_SIZE",
+        default_value_t = UdpListenerSettings::default().max_rx_datagram_size,
+        value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_UDP_DATAGRAM_SIZE))
+    )]
+    udp_max_rx_datagram_size: u32,
+    /// Flows each Sōzu worker holds at once on one UDP listener; datagrams
+    /// that would open one more are dropped. `0` lets Sōzu choose: 70% of its
+    /// open-file limit, at most its `max_connections`. Another value is taken
+    /// as is, and flows share the session table with HTTP and TCP.
+    #[arg(
+        long,
+        env = "SOZU_GW_UDP_MAX_FLOWS",
+        default_value_t = UdpListenerSettings::default().max_flows
+    )]
+    udp_max_flows: u32,
 }
 
 /// `--default-health-check`.
@@ -330,6 +401,25 @@ fn health_check_default(args: &Args) -> HealthCheckDefault {
             unhealthy_threshold: args.health_check_unhealthy_threshold,
             port: None,
         },
+    }
+}
+
+/// What the `--tcp-*` flags ask of every TCP listener.
+fn tcp_listener_settings(args: &Args) -> TcpListenerSettings {
+    TcpListenerSettings {
+        front_timeout: args.tcp_front_timeout_secs,
+        back_timeout: args.tcp_back_timeout_secs,
+        connect_timeout: args.tcp_connect_timeout_secs,
+    }
+}
+
+/// What the `--udp-*` flags ask of every UDP listener.
+fn udp_listener_settings(args: &Args) -> UdpListenerSettings {
+    UdpListenerSettings {
+        front_timeout: args.udp_front_timeout_secs,
+        back_timeout: args.udp_back_timeout_secs,
+        max_rx_datagram_size: args.udp_max_rx_datagram_size,
+        max_flows: args.udp_max_flows,
     }
 }
 
@@ -1164,6 +1254,8 @@ async fn reconcile(
         health_check: health_check_default(args),
         sozu_request_headers: sozu_request_headers(args),
         h2c_prior_knowledge: args.sozu_h2c_prior_knowledge,
+        tcp_listener: tcp_listener_settings(args),
+        udp_listener: udp_listener_settings(args),
     };
     let policy_status_ready = policy_status_ready(&stores.config_maps);
     // The stores hand out `Arc`s to the cached objects; the builder borrows
@@ -2893,6 +2985,81 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("must be > 0"), "{flag}: {err}");
+        }
+    }
+
+    #[test]
+    fn layer_4_listener_settings_come_from_their_flags() {
+        let args = Args::parse_from(["sozu-gw-controller"]);
+        let defaults = BuildConfig::default();
+        assert_eq!(tcp_listener_settings(&args), defaults.tcp_listener);
+        assert_eq!(udp_listener_settings(&args), defaults.udp_listener);
+        assert_eq!(
+            defaults.tcp_listener,
+            TcpListenerSettings {
+                front_timeout: 3600,
+                back_timeout: 3600,
+                connect_timeout: 3,
+            }
+        );
+        assert_eq!(
+            defaults.udp_listener,
+            UdpListenerSettings {
+                front_timeout: 30,
+                back_timeout: 30,
+                max_rx_datagram_size: 1500,
+                max_flows: 0,
+            }
+        );
+
+        let args = Args::parse_from([
+            "sozu-gw-controller",
+            "--tcp-front-timeout-secs=1",
+            "--tcp-back-timeout-secs=2",
+            "--tcp-connect-timeout-secs=4",
+            "--udp-front-timeout-secs=5",
+            "--udp-back-timeout-secs=6",
+            "--udp-max-rx-datagram-size=16393",
+            "--udp-max-flows=7",
+        ]);
+        assert_eq!(
+            tcp_listener_settings(&args),
+            TcpListenerSettings {
+                front_timeout: 1,
+                back_timeout: 2,
+                connect_timeout: 4,
+            }
+        );
+        assert_eq!(
+            udp_listener_settings(&args),
+            UdpListenerSettings {
+                front_timeout: 5,
+                back_timeout: 6,
+                max_rx_datagram_size: 16393,
+                max_flows: 7,
+            }
+        );
+    }
+
+    #[test]
+    fn a_layer_4_listener_setting_out_of_range_is_refused_at_startup() {
+        for refused in [
+            "--tcp-front-timeout-secs=0",
+            "--tcp-back-timeout-secs=0",
+            "--tcp-connect-timeout-secs=0",
+            "--tcp-front-timeout-secs=4294967296",
+            "--udp-front-timeout-secs=0",
+            "--udp-back-timeout-secs=0",
+            "--udp-max-rx-datagram-size=0",
+            // Sōzu would take it and silently apply its `buffer_size`.
+            "--udp-max-rx-datagram-size=16394",
+            "--udp-max-flows=-1",
+        ] {
+            let err = Args::try_parse_from(["sozu-gw-controller", refused])
+                .expect_err(refused)
+                .to_string();
+            let flag = refused.split('=').next().expect("a flag");
+            assert!(err.contains(flag), "{refused}: {err}");
         }
     }
 

@@ -634,7 +634,11 @@ changes.
   listeners are the exception**: their ports are user-defined, so the IR carries
   `ir::L4Frontend`s and the translator adds + activates the listeners dynamically over the socket —
   `ConfigState::diff` emits `Add{Tcp,Udp}Listener` + `ActivateListener` (and the reverse on removal)
-  for free.
+  for free. Their settings (`ir::TcpListenerSettings`/`UdpListenerSettings`, from the chart's
+  `sozu.tcp`/`sozu.udp`) travel on the `L4Frontend`, and a change goes out as
+  `Update{Tcp,Udp}Listener`: the Remove + Add the diff emits for it would, once tiered, take the
+  listener down. The structs' `Default` is what builds before the fields sent, not the shipped
+  default: it is what an older shadow must read back as, so never change it.
 - **Layer-4 routes are `TCPRoute`/`UDPRoute` on a `protocol: TCP`/`UDP` Gateway listener, and
   conflicts are settled in the builder.** (The cluster-global `tcp/udp-services` ConfigMaps are
   gone — see [docs/UPGRADING.md](docs/UPGRADING.md).) Two routes contesting a socket are settled by

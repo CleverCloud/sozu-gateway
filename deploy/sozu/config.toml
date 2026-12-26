@@ -47,6 +47,11 @@ activate_listeners = true
 # on a silent backend before moving on — and not 1, because Linux retransmits a
 # lost SYN at 1s. TCP listeners created over the socket are not affected.
 connect_timeout = 2
+# Sōzu closes a session without any event for longer than this (its default is
+# 1800) at its next sweep, whatever its timeouts. TCPRoute sessions may stay
+# silent for 3600 s, so it sits above that; the chart derives it from
+# `sozu.tcp` and `sozu.timeouts`.
+zombie_check_interval = 3660
 
 [[listeners]]
 protocol = "http"

@@ -143,7 +143,30 @@ pub struct BuildConfig {
     /// command socket. A gRPC client without TLS speaks nothing else, so an
     /// HTTP listener admits GRPCRoutes only when it is on.
     pub h2c_prior_knowledge: bool,
+    /// The settings of every TCP listener a TCPRoute is served on, and of
+    /// every UDP listener a UDPRoute is: the `--tcp-*` and `--udp-*` flags,
+    /// rendered by the chart from `sozu.tcp` and `sozu.udp`. They are the
+    /// operator's, never a route's; the controller checks their range at
+    /// startup.
+    pub tcp_listener: ir::TcpListenerSettings,
+    pub udp_listener: ir::UdpListenerSettings,
 }
+
+/// The TCP listener settings used unless the operator says otherwise. An idle
+/// database or broker connection is normal, so a session may stay silent for
+/// an hour, where Sōzu's own HTTP-minded defaults (60 s and 30 s) would close
+/// a pooled connection between two checkouts and a slow query before its
+/// answer. The UDP ones are [`ir::UdpListenerSettings::default`].
+pub const DEFAULT_TCP_LISTENER: ir::TcpListenerSettings = ir::TcpListenerSettings {
+    front_timeout: 3600,
+    back_timeout: 3600,
+    connect_timeout: 3,
+};
+
+/// The largest `max_rx_datagram_size` worth asking for. Sōzu receives each
+/// datagram into one buffer and silently lowers a larger setting to its
+/// `buffer_size`: this one, its default and what the chart renders.
+pub const MAX_UDP_DATAGRAM_SIZE: u32 = sozu_command_lib::config::DEFAULT_BUFFER_SIZE as u32;
 
 /// The controller-wide health-check default: the `--default-health-check` and
 /// `--health-check-*` flags, rendered by the chart from `sozu.healthCheck`.
@@ -381,6 +404,8 @@ impl Default for BuildConfig {
             sozu_request_headers: SozuRequestHeaders::default(),
             // Off, as the chart's `sozu.h2cPriorKnowledge` defaults.
             h2c_prior_knowledge: false,
+            tcp_listener: DEFAULT_TCP_LISTENER,
+            udp_listener: ir::UdpListenerSettings::default(),
         }
     }
 }

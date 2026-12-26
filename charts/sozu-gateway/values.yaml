@@ -418,9 +418,9 @@ sozu:
   #
   # These reach the HTTP and HTTPS listeners, which are the ones declared in
   # Sōzu's config file. They do NOT reach layer-4: a TCPRoute or UDPRoute
-  # listener is created by the controller over the command socket and carries
-  # its own fixed budgets. Turning `connect` here changes nothing for a database
-  # behind a TCPRoute.
+  # listener is created by the controller over the command socket and takes its
+  # settings from `tcp` and `udp` below. Turning `connect` here changes nothing
+  # for a database behind a TCPRoute.
   timeouts:
     # How long Sōzu waits for a backend to accept a connection, on the HTTP and
     # HTTPS listeners. Since Sōzu 2.3.0 a connect that times out is a failed
@@ -448,11 +448,61 @@ sozu:
     # over.
     connect: 2
     # Inactivity on the client-facing socket (Sōzu default 60).
+    #
+    # `front` and `back` also bound what is silent on purpose: a WebSocket or
+    # an event stream (SSE) without a byte either way is closed at the smaller
+    # of the two, 30 s by default, and a response that takes longer to start is
+    # answered 504. Raise both together above the longest silence your
+    # applications need: `back` alone stops helping at `front`'s 60 s. They
+    # apply to every HTTP(S) route of the gateway.
     front: null
     # Inactivity on the backend socket (Sōzu default 30).
     back: null
     # Time to receive a whole request since the connection opened (default 10).
     request: null
+
+  # The listeners TCPRoutes are served on. An absent or empty key takes the
+  # value shown here, and every key applies to every TCP entry of `exposure`.
+  # Changing one rolls the Pods.
+  tcp:
+    # Seconds a session may stay silent before it is closed. A byte in either
+    # direction re-arms both timers, so the smaller of the two is the limit:
+    # raise them together. TCP keepalives do not count as traffic. An hour, so
+    # that a pooled database connection, a slow query or a broker subscription
+    # is not cut (Sōzu's own defaults, 60 and 30, are made for HTTP). The other
+    # side of it: a session whose client vanished without closing holds its two
+    # buffers and its place in the connection limit that long, so lower them if
+    # you expect many of those. Sōzu's `zombie_check_interval`, which would
+    # otherwise close a silent session after 30 minutes, is rendered to follow
+    # them.
+    frontTimeoutSeconds: 3600
+    backTimeoutSeconds: 3600
+    # Seconds a backend has to accept the connection. Past it the session is
+    # closed: layer 4 does not try another backend.
+    connectTimeoutSeconds: 3
+  # The listeners UDPRoutes are served on, likewise. A flow is one client
+  # address and port.
+  udp:
+    # Seconds a flow is kept after the last datagram, the client's (front) or
+    # the backend's (back).
+    frontTimeoutSeconds: 30
+    backTimeoutSeconds: 30
+    # Largest datagram forwarded, in bytes of payload, whole datagrams and not
+    # IP fragments. A larger one is dropped in either direction without an
+    # error. At most 16393, the `buffer_size` this chart gives Sōzu.
+    maxRxDatagramSize: 1500
+    # Flows each worker holds at once on one listener; past it, datagrams from
+    # new clients are dropped. 0 lets Sōzu choose: 70% of its open-file limit,
+    # at most the 10,000 `max_connections` this chart renders.
+    #
+    # Each flow is held for the timeouts above even after a single question
+    # and its answer, so N flows serve N / 30 new clients a second per worker
+    # with the defaults. Flows also take room from HTTP and TCP: a worker
+    # refuses new connections once its table holds 20,010 entries, a flow
+    # counting for one and a proxied connection for about two. With several
+    # UDP entries in `exposure`, set a value whose sum over them leaves room
+    # for your connections. Sōzu applies it as is, without a cap.
+    maxFlows: 0
 
   # Active health checks, the default for every Service that does not choose
   # with the `sozu.io/health-check` annotation ("tcp" or "off"; the

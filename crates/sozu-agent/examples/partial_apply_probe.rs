@@ -595,6 +595,8 @@ impl Probe {
                 protocol: ir::L4Protocol::Udp,
                 listener,
                 cluster_id: u.clone(),
+                tcp: Default::default(),
+                udp: Default::default(),
             }],
         };
         let mut random = s.clone();
