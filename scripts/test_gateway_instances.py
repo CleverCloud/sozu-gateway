@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Check automatic Gateway infrastructure and status publication with Helm's own YAML parser."""
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 
 CHART = Path(__file__).resolve().parents[1] / "charts/sozu-gateway"
@@ -42,6 +44,36 @@ def config(resources, name="sozu-gateway-template"):
     return json.loads(select(resources, "ConfigMap", name)["data"]["template.json"])
 
 
+class ScaledDeployment(BaseHTTPRequestHandler):
+    """The little of an apiserver Helm's `lookup` needs to find one Deployment."""
+    ANSWERS = {
+        "/version": {"major": "1", "minor": "36", "gitVersion": "v1.36.0"},
+        "/api": {"kind": "APIVersions", "versions": []},
+        "/apis": {"kind": "APIGroupList", "apiVersion": "v1", "groups": [
+            {"name": "apps", "versions": [{"groupVersion": "apps/v1", "version": "v1"}],
+             "preferredVersion": {"groupVersion": "apps/v1", "version": "v1"}}]},
+        "/apis/apps/v1": {"kind": "APIResourceList", "apiVersion": "v1", "groupVersion": "apps/v1", "resources": [
+            {"name": "deployments", "singularName": "deployment", "namespaced": True,
+             "kind": "Deployment", "verbs": ["get"]}]},
+        "/apis/apps/v1/namespaces/test/deployments/sozu": {
+            "kind": "Deployment", "apiVersion": "apps/v1",
+            "metadata": {"name": "sozu", "namespace": "test"}, "spec": {"replicas": 5}},
+    }
+
+    def do_GET(self):
+        answer = self.ANSWERS.get(self.path.split("?")[0])
+        body = json.dumps(answer or {"kind": "Status", "apiVersion": "v1", "status": "Failure",
+                                     "reason": "NotFound", "code": 404}).encode()
+        self.send_response(200 if answer else 404)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
+
+
 class RenderedChart(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -54,7 +86,7 @@ class RenderedChart(unittest.TestCase):
     def tearDownClass(cls):
         cls.temporary.cleanup()
 
-    def render(self, release="sozu", values_files=(), **values):
+    def render(self, release="sozu", values_files=(), helm_args=(), **values):
         values.setdefault("fullnameOverride", release)
         values.setdefault("metrics", {"enabled": True, "serviceMonitor": {"enabled": True}})
         path = self.chart / "test-values.json"
@@ -62,7 +94,7 @@ class RenderedChart(unittest.TestCase):
         output = subprocess.run([
             "helm", "template", release, str(self.chart), "--namespace", "test",
             *[arg for path in values_files for arg in ("--values", str(path))],
-            "--values", str(path), "--show-only", "templates/assertions.yaml",
+            "--values", str(path), "--show-only", "templates/assertions.yaml", *helm_args,
         ], text=True, capture_output=True, check=True).stdout
         return json.loads(next(line for line in output.splitlines() if line.startswith("{")))["items"]
 
@@ -191,6 +223,47 @@ class GatewayProvisioning(RenderedChart):
         self.assertNotIn("pod_disruption_budget", config(resources))
         self.assertEqual(config(resources)["deployment"]["spec"]["replicas"], 1)
         self.assertIsNotNone(select(resources, "PodDisruptionBudget", "sozu"))
+
+    def test_null_replica_count_leaves_both_deployments_to_an_autoscaler(self):
+        resources = self.render(replicaCount=None, gatewayProvisioning={"enabled": True})
+        self.assertNotIn("replicas", select(resources, "Deployment", "sozu")["spec"])
+        self.assertNotIn("replicas", config(resources)["deployment"]["spec"])
+        # The count is unknown, not one: drains stay budgeted.
+        self.assertIsNotNone(select(resources, "PodDisruptionBudget", "sozu"))
+        self.assertIn("pod_disruption_budget", config(resources))
+        # The generated Gateways can still be given a count of their own.
+        pinned = self.render(replicaCount=None, gatewayProvisioning={"enabled": True, "replicaCount": 3})
+        self.assertNotIn("replicas", select(pinned, "Deployment", "sozu")["spec"])
+        self.assertEqual(config(pinned)["deployment"]["spec"]["replicas"], 3)
+
+    def test_null_replica_count_without_a_bound_renders_no_budget(self):
+        # Rendered before a null count got a budget, so it must not fail now.
+        for pdb in [{"maxUnavailable": None}, None]:
+            with self.subTest(pdb=pdb):
+                resources = self.render(replicaCount=None, pdb=pdb, gatewayProvisioning={"enabled": True})
+                self.assertNotIn("PodDisruptionBudget", {item["kind"] for item in resources})
+                self.assertNotIn("pod_disruption_budget", config(resources))
+        # Zero is a bound, not a missing one.
+        resources = self.render(replicaCount=None, pdb={"maxUnavailable": 0})
+        self.assertEqual(select(resources, "PodDisruptionBudget", "sozu")["spec"]["maxUnavailable"], 0)
+
+    def test_null_replica_count_renders_the_live_one_on_upgrade(self):
+        # Helm would null the count of the previous manifest, which the
+        # apiserver defaults to 1.
+        server = ThreadingHTTPServer(("127.0.0.1", 0), ScaledDeployment)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        live = ("--dry-run=server", "--kubeconfig", "/dev/null",
+                "--kube-apiserver", f"http://127.0.0.1:{server.server_port}")
+        provisioning = {"enabled": True}
+        resources = self.render(helm_args=live, replicaCount=None, gatewayProvisioning=provisioning)
+        self.assertEqual(select(resources, "Deployment", "sozu")["spec"]["replicas"], 5)
+        # Never in the template: the provisioner would hold every Gateway to it.
+        self.assertNotIn("replicas", config(resources)["deployment"]["spec"])
+        # A count in the values still wins over the live one.
+        resources = self.render(helm_args=live, replicaCount=3, gatewayProvisioning=provisioning)
+        self.assertEqual(select(resources, "Deployment", "sozu")["spec"]["replicas"], 3)
 
     def test_metrics_switches_control_generated_scrape_resources(self):
         for metrics, expected in [({"enabled": False}, set()),

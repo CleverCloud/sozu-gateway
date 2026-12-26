@@ -12,11 +12,22 @@
 # 8.0% of fresh connections in two trials, and cost two and three replicas
 # nothing at all. The third replica only paid when a second loss overlapped the
 # first. Raise it above two if you want that margin as well.
+#
+# An explicit `null` leaves the count to an autoscaler you create (the chart
+# ships none): `helm upgrade` then keeps the live count instead of resetting it,
+# and so does the provisioner for generated Gateways, unless
+# gatewayProvisioning.replicaCount sets theirs. A Deployment created without a
+# count starts with one Pod, so give the autoscaler a `minReplicas` of 2 or more.
+# Read docs/UPGRADING.md before switching a running installation: never pass the
+# null together with `--reuse-values` or `--reset-then-reuse-values`, even once it
+# is stored (Helm drops it, and the count is fixed again), and `helm template`
+# output (Argo CD included) cannot read the live count.
 replicaCount: 2
 
 # Disruption budget for the replicas above. Only rendered with more than one
-# replica: over a single Pod a budget can only block every disruption or permit
-# every one of them, and neither is a budget.
+# replica, or with a count left to an autoscaler: over a single Pod a budget can
+# only block every disruption or permit every one of them, and neither is a
+# budget. With a null count, a null `maxUnavailable` renders no budget.
 pdb:
   # `maxUnavailable`, not `minAvailable`: the two agree at two replicas and
   # diverge above it. `minAvailable: 1` on three replicas authorises evicting
@@ -588,8 +599,10 @@ affinity: {}
 # existing shared deployment model.
 gatewayProvisioning:
   enabled: false
-  # Null inherits replicaCount. Every instance also inherits images, resources,
-  # exposure, scheduling, drain, TLS hardening, timeouts and metrics settings.
+  # Null inherits replicaCount, including a null one: the generated Deployments
+  # then carry no count and the provisioner leaves theirs alone. Every instance
+  # also inherits images, resources, exposure, scheduling, drain, TLS hardening,
+  # timeouts and metrics settings.
   replicaCount: null
   # Override selected Service fields for generated Gateways only. An explicit
   # annotations: {} clears the global annotations rather than merging them.

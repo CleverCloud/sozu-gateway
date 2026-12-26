@@ -4,6 +4,56 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## `replicaCount: null` leaves the replica count to an autoscaler
+
+The chart always rendered `spec.replicas`, so every `helm upgrade` put an
+autoscaled gateway back to `replicaCount`, and the provisioner put a generated
+Gateway's Deployment back to its template's count at its next pass. **Nothing
+changes unless you set `replicaCount` to null**:
+
+```yaml
+replicaCount: null
+```
+
+`helm upgrade` then keeps the live count of the default Deployment, and the
+provisioner neither sets nor reverts the count of the generated ones. To pin the
+generated Gateways all the same, give them `gatewayProvisioning.replicaCount`;
+the reverse is not available, since a null there inherits `replicaCount`. The
+chart creates no HorizontalPodAutoscaler: you write one per Deployment, in the
+release namespace, where a generated one is found by its `sozu.io/gateway-uid`
+label. Before switching:
+
+- **Never pass the null together with `--reuse-values` or
+  `--reset-then-reuse-values`.** Helm drops a null laid over a `replicaCount`
+  the release already stores, a stored null included, and the count, the
+  generated Gateways' too, goes back to a fixed one, the chart's default of 2 for
+  instance, at that upgrade or a later one. Switch with all your values in `-f`
+  files, the null among them, and no reuse flag; `helm get values` must then show
+  `replicaCount: null`. Afterwards, either upgrade that way every time, or use
+  `--reset-then-reuse-values` without passing `replicaCount` again: a file that
+  holds the null must not come with it.
+- **A Deployment created without a count starts with one Pod**, the apiserver's
+  default: a first install, and each new Gateway. Give the autoscaler a
+  `minReplicas` of 2 or more. A Deployment without an autoscaler, the default
+  one included, keeps the count it has, or the one you `kubectl scale` it to.
+- **Deployments made from `helm template` output, Argo CD's included, drop to
+  one Pod on the switch** until the autoscaler reacts: the chart reads the live
+  count from the cluster, which such a render cannot, and applying a manifest
+  that no longer holds the field deletes it. Take `spec.replicas` out of the
+  last-applied state first, as Kubernetes
+  [documents](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/#migrating-deployments-and-statefulsets-to-horizontal-autoscaling).
+  The generated Deployments are not concerned: the provisioner never deletes
+  their count.
+- The release manifest holds the count read at the last upgrade: a tool that
+  reverts drift from that manifest must ignore `/spec/replicas`, and
+  `helm rollback` goes back to the count of the revision it restores.
+
+The disruption budgets are rendered with a null count as with any count above
+one, unless `pdb.maxUnavailable` is null too: there is then no budget, where a
+count above one fails the render.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The
@@ -2689,9 +2739,11 @@ Names and ownership distinguish the installation UID and Gateway UID. Recreating
 a Gateway under the same namespace/name creates a new instance; an old worker
 cannot claim the replacement. The provisioner reconciles on Gateway/Class changes
 and checks infrastructure drift every `controller.resyncSecs` (60 by default;
-0 disables periodic checks). Failed operations retry after five seconds. It
-checks current API identity before updating or removing resources and refuses
-to adopt a foreign object with a colliding name.
+0 disables periodic checks), a Deployment's replica count included unless it is
+[left to an autoscaler](#replicacount-null-leaves-the-replica-count-to-an-autoscaler).
+Failed operations retry after five seconds. It checks current API identity
+before updating or removing resources and refuses to adopt a foreign object with
+a colliding name.
 Gateway deletion or loss of class ownership removes that Gateway's generated
 resources. The Helm-managed template ConfigMap owns them within the release
 namespace, so uninstalling the release also triggers Kubernetes garbage

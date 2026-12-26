@@ -967,6 +967,104 @@ fn deployment_path(instance: &Instance) -> String {
     )
 }
 
+/// The template of an installation whose replica count is left to an autoscaler.
+fn config_without_replicas() -> ProvisionConfig {
+    let mut template = config();
+    template.deployment.spec.as_mut().unwrap().replicas = None;
+    template
+}
+
+/// What an autoscaler does between two passes.
+fn scale(state: &Mutex<Mock>, path: &str, replicas: i32, version: &str) {
+    let mut state = state.lock().unwrap();
+    let live = state.objects.get_mut(path).unwrap();
+    live["spec"]["replicas"] = json!(replicas);
+    live["metadata"]["resourceVersion"] = json!(version);
+}
+
+#[tokio::test]
+async fn a_template_without_replicas_leaves_the_count_to_the_autoscaler() {
+    let a = gateway(GATEWAY_A, "a");
+    let (client, state) = mock_client(std::slice::from_ref(&a));
+    let template = config_without_replicas();
+    anchor_config(&state, &template);
+    let provisioner = Provisioner::new(client, template).await.unwrap();
+    let first = reconcile(&provisioner, std::slice::from_ref(&a)).await;
+    assert!(first.failures.is_empty(), "{:?}", first.failures);
+    let path = deployment_path(&first.instances[GATEWAY_A]);
+    assert!(state.lock().unwrap().objects[&path]["spec"]
+        .get("replicas")
+        .is_none());
+    let created = state.lock().unwrap().mutations().len();
+
+    scale(&state, &path, 5, "2");
+    let scaled = reconcile(&provisioner, std::slice::from_ref(&a)).await;
+    assert!(scaled.failures.is_empty(), "{:?}", scaled.failures);
+    assert_eq!(state.lock().unwrap().mutations().len(), created);
+
+    // Any other drift is still repaired, around the count.
+    {
+        let mut state = state.lock().unwrap();
+        let live = state.objects.get_mut(&path).unwrap();
+        live["spec"]["template"]["spec"]["containers"][0]["image"] = json!("wrong:image");
+        live["metadata"]["resourceVersion"] = json!("3");
+    }
+    let repaired = reconcile(&provisioner, &[a]).await;
+    assert!(repaired.failures.is_empty(), "{:?}", repaired.failures);
+    let state = state.lock().unwrap();
+    assert_eq!(
+        state.objects[&path]["spec"]["template"]["spec"]["containers"][0]["image"],
+        "clevercloud/sozu:2.3.7"
+    );
+    assert_eq!(state.objects[&path]["spec"]["replicas"], 5);
+}
+
+/// The merge patch deletes what the previous template set and the new one does
+/// not, and the apiserver defaults a deleted count to 1: the upgrade that hands
+/// the count over would take a busy Gateway down to a single Pod.
+#[tokio::test]
+async fn dropping_replicas_from_the_template_keeps_the_live_count() {
+    let a = gateway(GATEWAY_A, "a");
+    let (client, state) = mock_client(std::slice::from_ref(&a));
+    let provisioner = Provisioner::new(client.clone(), config()).await.unwrap();
+    let first = reconcile(&provisioner, std::slice::from_ref(&a)).await;
+    let path = deployment_path(&first.instances[GATEWAY_A]);
+    scale(&state, &path, 5, "2");
+
+    let template = config_without_replicas();
+    anchor_config(&state, &template);
+    let provisioner = Provisioner::new(client.clone(), template).await.unwrap();
+    let handed_over = reconcile(&provisioner, std::slice::from_ref(&a)).await;
+    assert!(
+        handed_over.failures.is_empty(),
+        "{:?}",
+        handed_over.failures
+    );
+    {
+        let state = state.lock().unwrap();
+        assert_eq!(state.objects[&path]["spec"]["replicas"], 5);
+        let (_, _, patch) = state
+            .requests
+            .iter()
+            .rfind(|(method, path_, _)| method == "PATCH" && *path_ == path)
+            .unwrap();
+        assert!(patch["spec"].get("replicas").is_none(), "{patch}");
+    }
+    let count = state.lock().unwrap().mutations().len();
+    scale(&state, &path, 4, "9");
+    assert!(reconcile(&provisioner, std::slice::from_ref(&a))
+        .await
+        .failures
+        .is_empty());
+    assert_eq!(state.lock().unwrap().mutations().len(), count);
+
+    // A template that sets the count again takes it back.
+    anchor_config(&state, &config());
+    let provisioner = Provisioner::new(client, config()).await.unwrap();
+    assert!(reconcile(&provisioner, &[a]).await.failures.is_empty());
+    assert_eq!(state.lock().unwrap().objects[&path]["spec"]["replicas"], 2);
+}
+
 #[tokio::test]
 async fn server_quantity_normalization_converges_after_create_and_after_process_restart() {
     let a = gateway(GATEWAY_A, "a");

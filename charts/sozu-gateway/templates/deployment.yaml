@@ -8,7 +8,19 @@ metadata:
   labels:
     {{- include "sozu-gateway.labels" . | nindent 4 }}
 spec:
+  {{- if not (kindIs "invalid" .Values.replicaCount) }}
   replicas: {{ .Values.replicaCount }}
+  {{- else if not .gatewayInstance }}
+  {{- /* The count belongs to an autoscaler, so render the live one: Helm nulls a
+         field the previous manifest set and this one omits, and the apiserver
+         defaults a nulled count to 1. Nothing to read on a first install or
+         without a cluster (`helm template`), and never for the provisioning
+         template, whose Deployments the provisioner handles itself. */}}
+  {{- $live := lookup "apps/v1" "Deployment" .Release.Namespace (include "sozu-gateway.fullname" .) }}
+  {{- if hasKey ($live.spec | default dict) "replicas" }}
+  replicas: {{ int64 $live.spec.replicas }}
+  {{- end }}
+  {{- end }}
   # An edge proxy must never dip below capacity during an upgrade: bring one
   # new Pod up (and let readiness gate it on programmed routes) before any
   # old one is taken down.
