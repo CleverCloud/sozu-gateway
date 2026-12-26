@@ -82,10 +82,10 @@ rules:
     verbs: ["update", "patch"]
 {{- end }}
   # Problem reporting as Events on the owning Ingress/Gateway/route
-  # (kubectl describe). patch updates the series count of a repeated event.
+  # (kubectl describe). Each is a new Event: the note of one cannot be changed.
   - apiGroups: ["events.k8s.io"]
     resources: ["events"]
-    verbs: ["create", "patch"]
+    verbs: ["create"]
 {{- if .Values.rbac.allowStatusWrites }}
   # Ingress status reporting. Off by default for least-privilege.
   - apiGroups: ["networking.k8s.io"]

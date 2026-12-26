@@ -27,6 +27,15 @@ configure; what you may notice:
   shows right after the upgrade, check that the controller's role grants
   `create` on `events.k8s.io` Events: the owners of Ingresses have no other
   signal.
+- **An object gets one Event per reason**, whose note lists every problem of
+  that reason (as many as fit 1 KiB, the others counted). Two missing Services
+  used to show as one Event repeated, naming the first only, even once that one
+  was fixed. When the list changes, a new Event gives the new list; the earlier
+  ones keep their text until they expire, so read the newest. Anything that
+  matches on the note, such as an alert, now meets several problems in one.
+- **The chart's ClusterRole no longer grants `patch` on Events**, which only
+  served to count repeats. A controller older than the chart keeps publishing,
+  but its repeated Events are refused.
 
 ---
 

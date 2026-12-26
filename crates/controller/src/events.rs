@@ -9,12 +9,18 @@
 //!
 //! **Spam control:** a global reconcile re-derives every problem on every
 //! pass (debounce, resync), so publishing unconditionally would flood etcd.
-//! Problems are therefore diffed against the previous pass and only *new*
-//! ones publish an Event; an unchanged problem set publishes nothing. (The
-//! kube Recorder additionally aggregates identical events into series
-//! server-side, but only within a short TTL — the diff is the primary
-//! control.) A problem that clears and later reappears re-publishes: that is
-//! a new occurrence, users should see it again.
+//! What an object has to tell is therefore diffed against what was already
+//! published, and an unchanged problem set publishes nothing. A problem that
+//! clears and later reappears re-publishes: that is a new occurrence, users
+//! should see it again.
+//!
+//! **One Event per object and reason**, its note listing the distinct details
+//! of the pass, and a new Event when that note changes. The new one is
+//! needed because the apiserver refuses to change the note of an Event; it is
+//! also why kube's `Recorder` is not used: it tells Events apart without their
+//! note, so for minutes it would publish a second problem of one reason as a
+//! repeat of the first, with the first one's text. The Events already there
+//! expire on their own, the newest says what still stands.
 //!
 //! **Off the reconcile path:** a tenant sets how many problems there are and
 //! the apiserver how long each publication takes, so a pass only hands its
@@ -41,11 +47,16 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use k8s_openapi::api::core::v1::ObjectReference;
-use kube::runtime::events::{Event, EventType, Recorder, Reporter};
-use kube::Client;
+use k8s_openapi::api::events::v1::Event;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{MicroTime, ObjectMeta};
+use k8s_openapi::jiff::Timestamp;
+use kube::api::PostParams;
+use kube::{Api, Client};
 use sozu_gw_builder::{BuildOutput, ListenerSetResult, Problem};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
+
+use crate::status::{more_suffix, share_out};
 
 const GW_API_VERSION: &str = "gateway.networking.k8s.io/v1";
 
@@ -78,12 +89,18 @@ impl Owner {
     }
 }
 
+/// Who the Events say they come from.
+const REPORTER: &str = "sozu-gateway-controller";
+
+/// The most an object name may hold, an Event's included, in bytes.
+const OBJECT_NAME_MAX: usize = 253;
+
 /// One problem, rendered for publication: (Event reason, human message).
 type Rendered = (String, String);
 
 /// The most an Event note may hold, in bytes. The apiserver refuses a longer
 /// one, on every retry alike: a problem quoting a tenant-chosen string whole
-/// would never be shown. Notes are clipped on a character boundary instead.
+/// would never be shown. Details are clipped on a character boundary instead.
 const EVENT_NOTE_MAX: usize = 1024;
 
 /// The longest one publication may take, connecting included. An apiserver
@@ -100,8 +117,8 @@ const FAILURES_PER_NAMESPACE: usize = 3;
 /// that it takes an apiserver failing across namespaces, not one namespace.
 const FAILURES_IN_A_ROW: usize = 10;
 
-/// One problem on its owner: what one Event tells.
-type Told = (Owner, Rendered);
+/// What one Event is about: an object and a reason.
+type Subject = (Owner, String);
 
 /// The reconcile loop's side of the publisher: where a pass leaves its
 /// problems.
@@ -131,20 +148,20 @@ impl ProblemEvents {
 /// The publisher task, with the memory of what it published (the spam
 /// control).
 struct Publisher {
-    recorder: Recorder,
-    /// The problems standing in the last pass taken.
-    wanted: BTreeSet<Told>,
-    /// Those of them the apiserver accepted an Event for.
-    shown: BTreeSet<Told>,
-    /// Those of them never tried yet. A newer pass adds its new problems
+    client: Client,
+    /// The note of each subject in the last pass taken.
+    wanted: BTreeMap<Subject, String>,
+    /// The last note the apiserver accepted for each of them.
+    shown: BTreeMap<Subject, String>,
+    /// Those with a note to publish, not tried yet. A newer pass adds its own
     /// behind the ones already waiting, so an object whose problems change on
     /// every pass cannot keep the others from their turn.
-    waiting: VecDeque<Told>,
+    waiting: VecDeque<Subject>,
     /// Those of them that failed, or that an earlier pass put off with the
     /// failures of their namespace: tried in turn with `waiting`,
     /// longest-waiting first, so neither the ones that never go through nor
     /// new ones on every pass can hide the others.
-    retry: VecDeque<Told>,
+    retry: VecDeque<Subject>,
     /// The next publication is the turn of `retry`. Kept from pass to pass: one
     /// may be cut short after a single publication.
     retry_next: bool,
@@ -155,14 +172,10 @@ struct Publisher {
 
 impl Publisher {
     fn new(client: Client) -> Self {
-        let reporter = Reporter {
-            controller: "sozu-gateway-controller".into(),
-            instance: None,
-        };
         Self {
-            recorder: Recorder::new(client, reporter),
-            wanted: BTreeSet::new(),
-            shown: BTreeSet::new(),
+            client,
+            wanted: BTreeMap::new(),
+            shown: BTreeMap::new(),
             waiting: VecDeque::new(),
             retry: VecDeque::new(),
             retry_next: false,
@@ -178,31 +191,36 @@ impl Publisher {
         }
     }
 
-    /// Make `problems` the ones to tell: forget those that cleared, so they
-    /// are told again if they come back, and queue the new ones.
+    /// Make `problems` the ones to tell: forget the subjects that cleared, so
+    /// they are told again if they come back, and queue those whose note is not
+    /// the one shown.
     fn take_pass(&mut self, problems: ProblemMap) {
-        self.wanted = problems
-            .into_iter()
-            .flat_map(|(owner, rendered)| {
-                rendered
-                    .into_iter()
-                    .map(move |problem| (owner.clone(), problem))
-            })
-            .collect();
-        self.shown.retain(|told| self.wanted.contains(told));
-        self.waiting.retain(|told| self.wanted.contains(told));
-        self.retry.retain(|told| self.wanted.contains(told));
-        let queued: BTreeSet<&Told> = self.waiting.iter().chain(&self.retry).collect();
-        let new: Vec<Told> = self
-            .wanted
-            .iter()
-            .filter(|told| !self.shown.contains(*told) && !queued.contains(told))
+        self.wanted = notes(problems);
+        let Self {
+            wanted,
+            shown,
+            waiting,
+            retry,
+            ..
+        } = self;
+        shown.retain(|subject, _| wanted.contains_key(subject));
+        let due = |subject: &Subject| {
+            wanted
+                .get(subject)
+                .is_some_and(|note| shown.get(subject) != Some(note))
+        };
+        waiting.retain(due);
+        retry.retain(due);
+        let queued: BTreeSet<&Subject> = waiting.iter().chain(&*retry).collect();
+        let new: Vec<Subject> = wanted
+            .keys()
+            .filter(|subject| due(subject) && !queued.contains(subject))
             .cloned()
             .collect();
-        self.waiting.extend(new);
+        waiting.extend(new);
     }
 
-    /// Publish a Warning Event for each problem waiting and, every other time,
+    /// Publish a Warning Event for each subject waiting and, every other time,
     /// for one to retry, each once, until none is left, too many failed, a
     /// newer pass was handed over or the controller stops.
     async fn publish_waiting(&mut self, latest: &watch::Receiver<ProblemMap>) {
@@ -219,25 +237,29 @@ impl Publisher {
             } else {
                 self.waiting.pop_front()
             };
-            let Some(told) = next else {
+            let Some(subject) = next else {
                 break;
             };
-            let namespace = &told.0.namespace;
+            let namespace = &subject.0.namespace;
             if failures.get(namespace).copied().unwrap_or(0) >= FAILURES_PER_NAMESPACE {
-                self.retry.push_back(told);
+                self.retry.push_back(subject);
                 continue;
             }
+            // Every subject queued is wanted: `take_pass` sees to it.
+            let Some(note) = self.wanted.get(&subject).cloned() else {
+                continue;
+            };
             self.retry_next = !retrying;
-            match self.publish(&told).await {
+            match self.publish(&subject, &note).await {
                 Ok(()) => {
                     in_a_row = 0;
-                    self.shown.insert(told);
+                    self.shown.insert(subject, note);
                 }
                 Err(error) => {
                     in_a_row += 1;
                     *failures.entry(namespace.clone()).or_default() += 1;
-                    self.report_failure(&told.0, &error);
-                    failed.push(told);
+                    self.report_failure(&subject.0, &error);
+                    failed.push(subject);
                 }
             }
         }
@@ -267,27 +289,89 @@ impl Publisher {
             %namespace,
             %name,
             error,
-            "failed to publish a problem Event (needs create/patch on events.k8s.io); it is \
+            "failed to publish a problem Event (needs create on events.k8s.io); it is \
              retried on later passes, and further failures are logged at debug until every Event \
              went through"
         );
     }
 
-    async fn publish(&self, (owner, (reason, note)): &Told) -> Result<(), String> {
-        let event = Event {
-            type_: EventType::Warning,
-            reason: reason.clone(),
-            note: Some(note.clone()),
-            action: "Reconcile".into(),
-            secondary: None,
-        };
-        let reference = owner.reference();
-        let publication = self.recorder.publish(&event, &reference);
-        match tokio::time::timeout(PUBLICATION_DEADLINE, publication).await {
-            Ok(published) => published.map_err(|e| e.to_string()),
+    async fn publish(&self, (owner, reason): &Subject, note: &str) -> Result<(), String> {
+        let events: Api<Event> = Api::namespaced(self.client.clone(), &owner.namespace);
+        let event = event(owner, reason, note);
+        let params = PostParams::default();
+        let creation = events.create(&params, &event);
+        match tokio::time::timeout(PUBLICATION_DEADLINE, creation).await {
+            Ok(created) => created.map(drop).map_err(|e| e.to_string()),
             Err(_) => Err(format!("no answer within {PUBLICATION_DEADLINE:?}")),
         }
     }
+}
+
+/// The Warning Event telling `note` on `owner`.
+fn event(owner: &Owner, reason: &str, note: &str) -> Event {
+    let now = Timestamp::now();
+    // Unique as client-go makes it, by the time in hexadecimal. The object's
+    // name can take the whole length by itself, and a cut one must not end on
+    // a separator: `.` starts the next label. Such a name is ASCII; `get`
+    // rather than a slice all the same.
+    let suffix = format!(".{:x}", now.as_nanosecond());
+    let object = owner
+        .name
+        .get(..OBJECT_NAME_MAX - suffix.len())
+        .unwrap_or(&owner.name)
+        .trim_end_matches(['.', '-']);
+    Event {
+        metadata: ObjectMeta {
+            namespace: Some(owner.namespace.clone()),
+            name: Some(format!("{object}{suffix}")),
+            ..Default::default()
+        },
+        action: Some("Reconcile".into()),
+        event_time: Some(MicroTime(now)),
+        note: Some(note.to_string()),
+        reason: Some(reason.to_string()),
+        regarding: Some(owner.reference()),
+        reporting_controller: Some(REPORTER.into()),
+        reporting_instance: Some(REPORTER.into()),
+        type_: Some("Warning".into()),
+        ..Default::default()
+    }
+}
+
+/// The note of each (object, reason) having something to tell.
+fn notes(problems: ProblemMap) -> BTreeMap<Subject, String> {
+    let mut notes = BTreeMap::new();
+    for (owner, rendered) in problems {
+        let mut by_reason: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (reason, detail) in rendered {
+            by_reason.entry(reason).or_default().push(detail);
+        }
+        for (reason, details) in by_reason {
+            notes.insert((owner.clone(), reason), list_note(details));
+        }
+    }
+    notes
+}
+
+/// `details` as one note within [`EVENT_NOTE_MAX`]: as many as fit whole, at
+/// least five sharing the room when they are long, the others counted. The
+/// caller sorts them, so an unchanged list is an unchanged note.
+fn list_note(mut details: Vec<String>) -> String {
+    const AT_LEAST: usize = 5;
+    let all = details.len();
+    let mut whole = 0;
+    let mut length = 0;
+    for detail in &details {
+        // Two bytes separate a detail from the next.
+        length += detail.len() + if whole > 0 { 2 } else { 0 };
+        if length + more_suffix(all - whole - 1).len() > EVENT_NOTE_MAX {
+            break;
+        }
+        whole += 1;
+    }
+    details.truncate(whole.max(AT_LEAST));
+    let suffix = more_suffix(all - details.len());
+    share_out(&details, &suffix, EVENT_NOTE_MAX)
 }
 
 /// The problems to publish, by owner.
@@ -297,10 +381,9 @@ fn add_problems(map: &mut ProblemMap, owner: Owner, problems: &[Problem]) {
     if problems.is_empty() {
         return;
     }
-    let rendered = problems.iter().map(|p| {
-        let note = sozu_gw_builder::clip(&p.to_string(), EVENT_NOTE_MAX).into_owned();
-        (p.reason().to_string(), note)
-    });
+    let rendered = problems
+        .iter()
+        .map(|p| (p.reason().to_string(), p.to_string()));
     map.entry(owner).or_default().extend(rendered);
 }
 
@@ -596,20 +679,72 @@ mod tests {
     }
 
     /// A note past the apiserver's 1024 bytes would be refused on every pass:
-    /// it is clipped on a character boundary instead, the cut marked.
+    /// long details are clipped on a character boundary instead, the cuts
+    /// marked, each keeping its head.
     #[test]
     fn an_oversized_note_is_clipped_to_what_the_apiserver_takes() {
-        let mut out = out_with_ingress_problem("demo/web");
-        out.results[0].problems = vec![Problem::ServiceNotFound {
-            service: format!("demo/{}", "é".repeat(5_000)),
-        }];
-        let map = collect_problems(&out);
-        let (_, problems) = map.first_key_value().unwrap();
-        let (reason, note) = problems.first().unwrap();
-        assert_eq!(reason, "ServiceNotFound");
-        assert!(note.len() <= 1024, "{} bytes", note.len());
-        assert!(note.ends_with('…'), "{note}");
-        assert!(note.contains("demo/é"), "{note}");
+        for count in [1, 2, 5, 40] {
+            let services: Vec<String> = (0..count)
+                .map(|n| format!("demo/{n:02}{}", "é".repeat(5_000)))
+                .collect();
+            let services: Vec<&str> = services.iter().map(String::as_str).collect();
+            let notes = notes(collect_problems(&missing(&[("web", &services)])));
+            let ((_, reason), note) = notes.first_key_value().unwrap();
+            assert_eq!((notes.len(), reason.as_str()), (1, "ServiceNotFound"));
+            assert!(note.len() <= 1024, "{} bytes", note.len());
+            let shown = count.min(5);
+            assert_eq!(note.matches('…').count(), shown, "{note}");
+            for n in 0..shown {
+                assert!(note.contains(&format!("demo/{n:02}é")), "{note}");
+            }
+            assert_eq!(note.ends_with(" (+35 more)"), count == 40, "{note}");
+        }
+    }
+
+    /// Short details are listed as long as they fit whole, the rest counted.
+    #[test]
+    fn a_note_lists_the_details_that_fit_and_counts_the_others() {
+        let services: Vec<String> = (0..2_000).map(|n| format!("demo/{n:04}")).collect();
+        let services: Vec<&str> = services.iter().map(String::as_str).collect();
+        let note = |count: usize| {
+            notes(collect_problems(&missing(&[("web", &services[..count])])))
+                .into_values()
+                .next()
+                .unwrap()
+        };
+        let ten = note(10);
+        assert_eq!(ten.matches("not found").count(), 10, "{ten}");
+        assert!(!ten.contains("more"), "{ten}");
+
+        let many = note(2_000);
+        let listed = many.matches("not found").count();
+        assert!(many.len() <= 1024 && listed > 10, "{many}");
+        assert!(!many.contains('…'), "{many}");
+        assert!(
+            many.ends_with(&format!(" (+{} more)", 2_000 - listed)),
+            "{many}"
+        );
+    }
+
+    /// An object name can take the 253 bytes an Event's name has: cut, and not
+    /// on a separator, which would make the name invalid.
+    #[test]
+    fn an_event_name_fits_whatever_the_object_name() {
+        for name in [
+            "w".repeat(253),
+            format!("{}w", "w-.".repeat(84)),
+            "w".into(),
+        ] {
+            let map = notes(collect_problems(&missing(&[(&name, &["demo/a"])])));
+            let ((owner, reason), note) = map.first_key_value().unwrap();
+            let event_name = event(owner, reason, note).metadata.name.unwrap();
+            assert!(event_name.len() <= 253, "{event_name}");
+            let (object, _) = event_name.rsplit_once('.').unwrap();
+            assert!(
+                object.ends_with('w') && name.starts_with(object),
+                "{object}"
+            );
+        }
     }
 
     #[test]
@@ -731,6 +866,60 @@ mod tests {
         events.hand_over(&missing(&[("web", &["demo/a"])]), &[]);
         settle().await;
         assert_eq!(drain(&mut posts), [web]);
+    }
+
+    /// Two problems of one reason make one Event naming both, never a repeat of
+    /// the first one's text; when the list changes a new Event tells the new
+    /// list, without the problem that was fixed.
+    #[tokio::test(start_paused = true)]
+    async fn problems_of_one_reason_share_an_event_that_follows_their_list() {
+        let (client, mut posts) = apiserver(|_| Some(201));
+        let events = ProblemEvents::spawn(client);
+        for (services, expected) in [
+            (
+                &["demo/api", "demo/web", "demo/api"] as &[&str],
+                r#"backend Service "demo/api" not found; backend Service "demo/web" not found"#,
+            ),
+            (&["demo/web"], r#"backend Service "demo/web" not found"#),
+            (&["demo/typo"], r#"backend Service "demo/typo" not found"#),
+        ] {
+            for posted in [true, false] {
+                events.hand_over(&missing(&[("ing", services)]), &[]);
+                settle().await;
+                let post = posts.try_recv().ok();
+                assert_eq!(post.is_some(), posted, "{services:?}");
+                if let Some(post) = post {
+                    assert_eq!(
+                        (post.method.as_str(), post.note.as_str()),
+                        ("POST", expected)
+                    );
+                }
+                assert!(posts.try_recv().is_err(), "one Event: {services:?}");
+            }
+        }
+    }
+
+    /// The Event carries what the apiserver requires of an `events.k8s.io` one
+    /// and what `kubectl describe` looks it up by.
+    #[test]
+    fn a_problem_event_is_a_complete_warning() {
+        let map = notes(collect_problems(&missing(&[("web", &["demo/a"])])));
+        let ((owner, reason), note) = map.first_key_value().unwrap();
+        let event = serde_json::to_value(event(owner, reason, note)).unwrap();
+        for (field, expected) in [
+            ("/type", "Warning"),
+            ("/reason", "ServiceNotFound"),
+            ("/action", "Reconcile"),
+            ("/note", r#"backend Service "demo/a" not found"#),
+            ("/metadata/namespace", "demo"),
+            ("/regarding/kind", "Ingress"),
+            ("/regarding/uid", "web-uid"),
+            ("/reportingController", "sozu-gateway-controller"),
+            ("/reportingInstance", "sozu-gateway-controller"),
+        ] {
+            assert_eq!(event.pointer(field).unwrap(), expected, "{field}");
+        }
+        assert!(event["eventTime"].is_string());
     }
 
     /// An apiserver that never answers costs one deadline per Event, and the
