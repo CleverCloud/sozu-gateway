@@ -155,9 +155,7 @@ impl Provisioner {
 
         let ours: BTreeSet<_> = classes
             .iter()
-            .filter(|c| {
-                c.spec.controller_name == controller_name && c.metadata.deletion_timestamp.is_none()
-            })
+            .filter(|c| c.spec.controller_name == controller_name)
             .map(|c| c.name_any())
             .collect();
         let mut outcome = ProvisionOutcome::default();
@@ -305,6 +303,10 @@ impl Provisioner {
     /// *negative* would let a class that disappears and comes back mid-cleanup
     /// carry its absence into every later deletion, taking down resources that
     /// had become valid again. The repeated GETs are the price of that.
+    ///
+    /// A class being deleted still owns its Gateways, as it does for routing:
+    /// the finalizer (`class_finalizer`) makes it wait for the last of them,
+    /// and taking their instances down meanwhile would defeat that wait.
     async fn live_owned(&self, gateway: &Gateway, controller_name: &str) -> Result<bool> {
         if gateway.metadata.deletion_timestamp.is_some() {
             return Ok(false);
@@ -314,8 +316,7 @@ impl Provisioner {
         )
         .await
         {
-            Ok(class) => Ok(class.metadata.deletion_timestamp.is_none()
-                && class.spec.controller_name == controller_name),
+            Ok(class) => Ok(class.spec.controller_name == controller_name),
             Err(error) if api_code(&error) == Some(404) => Ok(false),
             Err(error) => Err(error),
         }

@@ -4,6 +4,63 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## A GatewayClass in use waits for its Gateways
+
+The controller now puts the finalizer the Gateway API defines for this,
+`gateway-exists-finalizer.gateway.networking.k8s.io`, on each GatewayClass
+naming it while at least one Gateway names the class, and removes it when none
+does any more. Deleting a class used to succeed at once, and its Gateways went
+down with it: their routes left Sōzu and, under `gatewayProvisioning`, their
+Deployments and Services were deleted, load-balancer addresses included.
+Recreating the class seconds later brought back new Services with new
+addresses. What changes:
+
+- **Deleting a class in use no longer completes until its last Gateway is
+  deleted or names another class.** The class stays, with a
+  `deletionTimestamp`, and everything keeps working meanwhile: routes are
+  served and updated, and provisioned instances stay. `kubectl delete
+  gatewayclass` blocks (it returns with `--wait=false`), and so do `kubectl
+  replace --force` and a GitOps prune or replace of the class. In a script or
+  a pipeline, delete the Gateways before the class or with it.
+- **A deletion cannot be taken back.** Re-applying a class that is
+  being deleted does not cancel it: the class goes with its last Gateway. To
+  recover from a mistaken deletion, create a second GatewayClass with the same
+  `controllerName`, wait until it reads `Accepted: True`, then point each
+  Gateway's `spec.gatewayClassName` at it. A provisioned Gateway keeps its
+  instance and its address, which follow the Gateway and not the class. The
+  old class is released when the last Gateway has moved, and can then be
+  created again.
+- **The chart's ClusterRole grants `patch` on `gatewayclasses`**, under
+  `rbac.allowGatewayStatusWrites` (on by default) like the GatewayClass status
+  the same instance writes. RBAC cannot narrow it to one field or to the
+  classes of this controller. Upgrade the chart with the controller, or add the
+  grant to a role of your own: without it each pass logs `failed to update the
+  GatewayClass finalizer`, and nothing else changes.
+
+The finalizer is written by the default instance only, Ingress-only or not,
+and counts every Gateway of the cluster, those of other instances included. A
+deployment made only of `--gateway-scope` instances does not write it, and
+with `rbac.allowGatewayStatusWrites=false` nobody does: a deleted class is then
+gone at once, as before. Like status, it is written only at the end of a pass
+that left Sōzu up to date: while every pass of the default instance fails
+(`sozu_gw_controller_reconcile_failures_total` keeps rising), a class newly in
+use is not protected yet, and a deleted class whose last Gateway is gone keeps
+waiting until a pass succeeds.
+
+**Nothing removes a finalizer left behind by a controller that is gone.** That
+is so after an uninstall, after a downgrade to a release without this change,
+once `rbac.allowGatewayStatusWrites` is turned off, and after a change of
+`ingressClass.controllerValue`. The class works as before, but deleting it
+then waits for good. Once no Gateway needs it, look at what it holds and drop
+the finalizer yourself (this empties the whole list):
+
+```sh
+kubectl get gatewayclass sozu -o jsonpath='{.metadata.finalizers}'
+kubectl patch gatewayclass sozu --type=merge -p '{"metadata":{"finalizers":null}}'
+```
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The
@@ -2693,13 +2750,14 @@ and checks infrastructure drift every `controller.resyncSecs` (60 by default;
 checks current API identity before updating or removing resources and refuses
 to adopt a foreign object with a colliding name.
 Gateway deletion or loss of class ownership removes that Gateway's generated
-resources. The Helm-managed template ConfigMap owns them within the release
-namespace, so uninstalling the release also triggers Kubernetes garbage
-collection. An absent provisioner delays Gateway cleanup until it returns.
-Recreating the template ConfigMap, including a `fullnameOverride` change,
-changes the installation UID: its old instances are collected and replacements
-receive new names and addresses. Preserve that ConfigMap's identity during
-ordinary upgrades.
+resources; a class deleted while in use is lost only once it is gone, which
+[waits for its Gateways](#a-gatewayclass-in-use-waits-for-its-gateways). The
+Helm-managed template ConfigMap owns them within the release namespace, so
+uninstalling the release also triggers Kubernetes garbage collection. An absent
+provisioner delays Gateway cleanup until it returns. Recreating the template
+ConfigMap, including a `fullnameOverride` change, changes the installation UID:
+its old instances are collected and replacements receive new names and
+addresses. Preserve that ConfigMap's identity during ordinary upgrades.
 Edit the template through Helm. Direct ConfigMap edits leave the running
 provisioner NotReady until a Helm upgrade or a restart of the provisioner
 Deployment reloads the template; it does not reload mounted changes in place.

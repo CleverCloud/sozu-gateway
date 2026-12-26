@@ -133,6 +133,11 @@ data-plane bump.
 
 ## Uninstall
 
+If you use the Gateway API, delete your Gateways first, or move them to another controller's class,
+while the controller still runs: it then removes the finalizer it keeps on a `GatewayClass` in use.
+Uninstalled before that, it leaves the finalizer behind, and deleting the class waits until you
+[remove it by hand](../UPGRADING.md#a-gatewayclass-in-use-waits-for-its-gateways).
+
 ```sh
 helm uninstall sozu-gateway --namespace sozu-system
 kubectl delete namespace sozu-system

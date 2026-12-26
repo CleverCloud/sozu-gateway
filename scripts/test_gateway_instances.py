@@ -302,6 +302,8 @@ class StatusPublication(RenderedChart):
                 writes_gateways = gateway != "false"
                 self.assertEqual(self.granted(resources, "ingresses/status"), writes_ingress)
                 self.assertEqual(self.granted(resources, "gateways/status"), writes_gateways)
+                # The GatewayClass finalizer is written with that status.
+                self.assertEqual(self.granted(resources, "gatewayclasses"), writes_gateways)
                 # Whoever writes Gateway status has the address to put in it.
                 if writes_gateways:
                     self.assertIsNotNone(publish)

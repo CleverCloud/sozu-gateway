@@ -496,6 +496,40 @@ async fn lost_class_ownership_is_checked_live_before_cleanup() {
     );
 }
 
+/// The finalizer holds a deleted class until its last Gateway is gone. That
+/// wait protects nothing unless the Gateways keep their instances through it.
+#[tokio::test]
+async fn a_class_being_deleted_keeps_its_gateways_provisioned_until_it_is_gone() {
+    let a = gateway(GATEWAY_A, "a");
+    let (client, state) = mock_client(std::slice::from_ref(&a));
+    let provisioner = Provisioner::new(client, config()).await.unwrap();
+    reconcile(&provisioner, std::slice::from_ref(&a)).await;
+    let class_path = "/apis/gateway.networking.k8s.io/v1/gatewayclasses/sozu";
+    let mut deleting = serde_json::to_value(class().as_ref()).unwrap();
+    deleting["metadata"]["deletionTimestamp"] = json!("2026-12-26T00:00:00Z");
+    deleting["metadata"]["finalizers"] =
+        json!(["gateway-exists-finalizer.gateway.networking.k8s.io"]);
+    let cached = [Arc::new(serde_json::from_value(deleting.clone()).unwrap())];
+    let mutations = {
+        let mut state = state.lock().unwrap();
+        state.objects.insert(class_path.into(), deleting);
+        state.mutations().len()
+    };
+    let controller = "sozu.io/gateway-controller";
+    let held = provisioner
+        .reconcile(std::slice::from_ref(&a), &cached, controller)
+        .await
+        .unwrap();
+    assert!(held.failures.is_empty(), "{:?}", held.failures);
+    assert!(held.instances.contains_key(GATEWAY_A));
+    assert_eq!(state.lock().unwrap().mutations().len(), mutations);
+
+    state.lock().unwrap().objects.remove(class_path);
+    let gone = provisioner.reconcile(&[a], &[], controller).await.unwrap();
+    assert!(gone.failures.is_empty(), "{:?}", gone.failures);
+    assert_eq!(state.lock().unwrap().mutations().len(), mutations + 3);
+}
+
 /// A memoised *negative* ownership answer would carry one transient absence
 /// into every later deletion of the same pass, taking down resources that had
 /// become valid again by the time they were examined.
