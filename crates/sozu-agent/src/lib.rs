@@ -33,7 +33,7 @@ use sozu_command_lib::proto::command::{
     ResponseStatus, RunState, Status,
 };
 use thiserror::Error;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tracing::{debug, warn};
 
 // Re-exported so callers (the controller) can drive `query_metrics`, and name
@@ -1185,6 +1185,10 @@ enum Job {
     ),
     WorkerPids(oneshot::Sender<Result<BTreeSet<i32>, SozuError>>),
     Generation(oneshot::Sender<Result<SozuGeneration, SozuError>>),
+    /// Panics the worker thread: no input is known to, and what follows a
+    /// panic has to be tested all the same.
+    #[cfg(test)]
+    Panic,
 }
 
 impl Job {
@@ -1198,6 +1202,8 @@ impl Job {
             Job::QueryMetrics(_, reply) => reply.is_closed(),
             Job::WorkerPids(reply) => reply.is_closed(),
             Job::Generation(reply) => reply.is_closed(),
+            #[cfg(test)]
+            Job::Panic => false,
         }
     }
 }
@@ -1208,6 +1214,9 @@ impl Job {
 pub struct SozuAgentHandle {
     tx: mpsc::Sender<Job>,
     reconnects: Arc<AtomicU64>,
+    /// Closed when the worker thread ends: the thread owns the only sender and
+    /// never sends on it. See [`Self::worker_ended`].
+    worker_alive: watch::Receiver<()>,
 }
 
 impl SozuAgentHandle {
@@ -1219,9 +1228,12 @@ impl SozuAgentHandle {
         let (tx, rx) = mpsc::channel::<Job>();
         let reconnects = Arc::new(AtomicU64::new(0));
         let epoch = reconnects.clone();
+        let (alive, worker_alive) = watch::channel(());
         thread::Builder::new()
             .name("sozu-agent".to_string())
             .spawn(move || {
+                // Dropped however the thread ends, a panic's unwinding included.
+                let _alive = alive;
                 let mut agent = SozuAgent::new(path);
                 agent.reconnects = epoch;
                 // Ends when every `SozuAgentHandle` (and thus every Sender) drops.
@@ -1252,11 +1264,27 @@ impl SozuAgentHandle {
                         Job::Generation(reply) => {
                             let _ = reply.send(agent.generation());
                         }
+                        #[cfg(test)]
+                        Job::Panic => panic!("worker thread panic asked for by a test"),
                     }
                 }
                 debug!("sozu-agent worker thread exiting");
             })?;
-        Ok(Self { tx, reconnects })
+        Ok(Self {
+            tx,
+            reconnects,
+            worker_alive,
+        })
+    }
+
+    /// Resolves once the worker thread has ended, and never before. The thread
+    /// otherwise lives as long as any handle, this borrowed one included, so
+    /// it can only have panicked. Nothing restarts it: every call on every
+    /// clone answers [`SozuError::WorkerGone`] from then on, which no retry
+    /// cures.
+    pub async fn worker_ended(&self) {
+        let mut alive = self.worker_alive.clone();
+        while alive.changed().await.is_ok() {}
     }
 
     /// Monotone count of reconnect-and-retry attempts on the command socket
@@ -2888,6 +2916,37 @@ mod tests {
             ),
             "got {err:?}"
         );
+    }
+
+    /// A panic in the worker thread leaves every handle unable to reach Sōzu
+    /// for good, so it must be told apart from an unreachable Sōzu, which a
+    /// retry cures: `worker_ended` resolves for the first and only for it.
+    #[tokio::test]
+    async fn worker_ended_resolves_on_a_worker_panic_and_not_on_a_socket_error() {
+        let handle = SozuAgentHandle::spawn("/nonexistent/sozu.sock").expect("spawn");
+        let watcher = handle.clone();
+        let ended = watcher.worker_ended();
+        tokio::pin!(ended);
+
+        let err = handle.worker_pids().await.unwrap_err();
+        assert!(matches!(err, SozuError::Channel(_)), "got {err:?}");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), ended.as_mut())
+                .await
+                .is_err(),
+            "an unreachable Sōzu does not end the worker thread"
+        );
+
+        handle.tx.send(Job::Panic).expect("queue the panic");
+        tokio::time::timeout(Duration::from_secs(5), ended)
+            .await
+            .expect("the end of the worker thread must be reported");
+        let err = handle.worker_pids().await.unwrap_err();
+        assert!(matches!(err, SozuError::WorkerGone), "got {err:?}");
+        // One that starts waiting only now must not miss it either.
+        tokio::time::timeout(Duration::from_secs(5), handle.worker_ended())
+            .await
+            .expect("an end that already happened must be reported too");
     }
 
     fn http_front(cluster: &str, path: &str) -> RequestHttpFrontend {
