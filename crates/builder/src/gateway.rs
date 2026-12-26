@@ -1285,38 +1285,43 @@ fn wildcard_parent(hostname: &str) -> Option<&str> {
         .map(|(_, parent)| parent)
 }
 
-/// Why `route` must not be attached to the `matching` listeners of one
-/// Gateway: an older route of the other HTTP-family kind holds one of them
-/// for a hostname Sōzu would serve for both ([`KindHolds::meets`]). The
-/// GRPCRoute API forbids merging an HTTPRoute's rules with a GRPCRoute's,
-/// which Sōzu would hold in one route table and rank together, and lets an
-/// implementation accept the older of the two instead (`creationTimestamp`,
-/// then `namespace/name`), which `holds` keeps since routes attach oldest
-/// first. Kinds outside the pair never conflict.
+/// Why a route of `kind`, serving `hosts` on `listener` of `gateway`, must
+/// not be attached to that listener: an older route of the other HTTP-family
+/// kind holds it for a hostname Sōzu would serve for both
+/// ([`KindHolds::meets`]). It says nothing of the Gateway's other listeners:
+/// the Gateway API states the conflict per listener, and a route one listener
+/// accepts is attached. The GRPCRoute API forbids merging an HTTPRoute's
+/// rules with a GRPCRoute's, which Sōzu would hold in one route table and
+/// rank together, and lets an implementation accept the older of the two
+/// instead (`creationTimestamp`, then `namespace/name`), which `holds` keeps
+/// since routes attach oldest first. Kinds outside the pair never conflict.
 fn kind_conflict(
-    route: &HttpFamilyRoute,
+    kind: RouteKind,
     gateway: (&str, &str),
-    matching: &[(&ListenerInfo, Vec<String>)],
+    listener: &str,
+    hosts: &[String],
     holds: &ListenerHolds,
 ) -> Option<Problem> {
-    let other = match route.kind {
+    let other = match kind {
         RouteKind::HttpRoute => RouteKind::GrpcRoute,
         RouteKind::GrpcRoute => RouteKind::HttpRoute,
         RouteKind::TcpRoute | RouteKind::UdpRoute => return None,
     };
-    matching.iter().find_map(|(l, hosts)| {
-        let held = holds
-            .get(&(gateway.0.to_string(), gateway.1.to_string(), l.name.clone()))?
-            .get(&other)?;
-        hosts
-            .iter()
-            .find_map(|hostname| held.meets(hostname))
-            .map(|(hostname, winner)| Problem::RouteKindConflict {
-                listener: l.name.clone(),
-                hostname,
-                winner: winner.to_string(),
-            })
-    })
+    let held = holds
+        .get(&(
+            gateway.0.to_string(),
+            gateway.1.to_string(),
+            listener.to_string(),
+        ))?
+        .get(&other)?;
+    hosts
+        .iter()
+        .find_map(|hostname| held.meets(hostname))
+        .map(|(hostname, winner)| Problem::RouteKindConflict {
+            listener: listener.to_string(),
+            hostname,
+            winner: winner.to_string(),
+        })
 }
 
 /// What attaching one route's rules to one parent leaves for its status.
@@ -1412,7 +1417,7 @@ fn attach_http_family_route(
         // on the route and the listener, never on a rule, so it is settled
         // once here.
         let mut any_withheld = false;
-        let matching: Vec<(&ListenerInfo, Vec<String>)> = candidates
+        let mut matching: Vec<(&ListenerInfo, Vec<String>)> = candidates
             .iter()
             .copied()
             .filter_map(|l| {
@@ -1453,6 +1458,20 @@ fn attach_http_family_route(
                 });
             }
         }
+        // A listener an older route of the other kind holds is lost to this
+        // route, and only that one: on the others it is attached, counted and
+        // holds its hostnames as if the parentRef had named them alone.
+        let mut any_conflict = false;
+        matching.retain(|(l, hosts)| {
+            match kind_conflict(route.kind, (&gw_ns, &pref.name), &l.name, hosts, holds) {
+                Some(problem) => {
+                    outcome.problems.push(problem);
+                    any_conflict = true;
+                    false
+                }
+                None => true,
+            }
+        });
         // Attribute this parent's frontends to the (route, parent) pair so a
         // route-key collision can be reported on its result.
         let source = FrontendSource::Route {
@@ -1471,20 +1490,19 @@ fn attach_http_family_route(
         // HostnameWithoutCertificate, the cause: the hostnames do intersect,
         // and adding or removing a certificate must not read as a hostname
         // mismatch. (The Gateway API lets a controller raise `Accepted` with
-        // reasons of its own.) An older route of the other kind holding a
-        // name there -> RouteKindConflict.
+        // reasons of its own.) Every listener that would serve the route held
+        // by an older route of the other kind -> RouteKindConflict.
         let mut serves = false;
         let (accepted, accepted_reason) = if addressable.is_empty() {
             (false, "NoMatchingParent")
         } else if candidates.is_empty() {
             (false, "NotAllowedByListeners")
+        } else if matching.is_empty() && any_conflict {
+            (false, "RouteKindConflict")
         } else if matching.is_empty() && any_withheld {
             (false, "HostnameWithoutCertificate")
         } else if matching.is_empty() {
             (false, "NoMatchingListenerHostname")
-        } else if let Some(problem) = kind_conflict(route, (&gw_ns, &pref.name), &matching, holds) {
-            outcome.problems.push(problem);
-            (false, "RouteKindConflict")
         } else {
             serves = attach_rules(&matching, &source, &mut outcome);
             // The Gateway API accepts a route as soon as one of its rules
@@ -1513,7 +1531,7 @@ fn attach_http_family_route(
             }
         };
 
-        // An accepted route binds to each candidate listener (programmed or
+        // An accepted route binds to each listener left (programmed or
         // not) — count it toward that listener's attachedRoutes, until
         // arbitrating the frontends takes `Accepted` away (`attachments`).
         // A route whose rules are served there holds its hostnames against a

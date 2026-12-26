@@ -1025,7 +1025,7 @@ fn a_cross_namespace_backend_needs_a_grant_naming_grpc_route() {
 
 /// An HTTPRoute and a GRPCRoute are never merged on one Gateway listener:
 /// when their hostnames intersect there, the older route is attached and the
-/// newer one is not, on that parent, whatever their kinds or names.
+/// newer one is not, whatever their kinds or names.
 #[test]
 fn an_http_route_and_a_grpc_route_sharing_a_listener_and_a_hostname_are_never_merged() {
     let grpc = |created: &str, section: Option<&str>, hostnames: Option<&[&str]>| {
@@ -1116,8 +1116,6 @@ fn an_http_route_and_a_grpc_route_sharing_a_listener_and_a_hostname_are_never_me
         ),
         (other, Some("http"), app, Some("http"), None),
         (app, Some("http"), app, Some("https"), None),
-        // Without a sectionName the GRPCRoute meets the HTTPRoute on `http`.
-        (app, Some("http"), app, None, Some("app.example.com")),
     ] {
         let mut inputs = inputs(vec![grpc("2026-01-01T00:00:00Z", grpc_section, grpc_hosts)]);
         inputs.http_routes = arcs(vec![http_route(
@@ -1166,6 +1164,166 @@ fn an_http_route_and_a_grpc_route_sharing_a_listener_and_a_hostname_are_never_me
     );
     let new = &route(&out, RouteKind::HttpRoute, "new").parents[0];
     assert!(new.accepted && new.problems.is_empty(), "{new:?}");
+}
+
+/// A kind conflict is a listener's: a route without a `sectionName` loses the
+/// listeners an older route of the other kind holds its hostname on, and
+/// those only. It is served, counted and holds its hostnames on the others,
+/// and still tells which listener it lost.
+#[test]
+fn a_kind_conflict_on_one_listener_leaves_the_route_on_the_others() {
+    let app: Option<&[&str]> = Some(&["app.example.com"]);
+    let older = "2025-01-01T00:00:00Z";
+    let newer = "2026-01-01T00:00:00Z";
+    let clusters_on = |out: &BuildOutput, https: bool| -> BTreeSet<String> {
+        out.ir
+            .frontends
+            .iter()
+            .filter(|f| f.tls == https)
+            .filter_map(|f| f.cluster_id.clone())
+            .collect()
+    };
+    let only = |cluster: &str| BTreeSet::from([cluster.to_string()]);
+    let conflict = |listener: &str, winner: &str| Problem::RouteKindConflict {
+        listener: listener.into(),
+        hostname: "app.example.com".into(),
+        winner: winner.into(),
+    };
+
+    for (cfg, case) in [(BuildConfig::default(), "h2c off"), (h2c(), "h2c on")] {
+        // The GRPCRoute holds `https`: the HTTPRoute keeps `http`.
+        let mut objects = inputs(vec![grpc_route_at(
+            "echo",
+            older,
+            Some("https"),
+            app,
+            echo_rule("grpc"),
+        )]);
+        objects.http_routes = arcs(vec![http_route("web", newer, None, app)]);
+        let out = build(&cfg, &objects);
+        let web = &route(&out, RouteKind::HttpRoute, "web").parents[0];
+        assert!(web.accepted, "{case}: {web:?}");
+        assert_eq!(web.accepted_reason, "Accepted", "{case}");
+        assert_eq!(
+            web.problems,
+            [conflict("https", "GRPCRoute demo/echo")],
+            "{case}"
+        );
+        assert_eq!(clusters_on(&out, false), only("demo.api.8080"), "{case}");
+        assert_eq!(clusters_on(&out, true), only("demo.grpc.8080"), "{case}");
+        for name in ["http", "https"] {
+            assert_eq!(listener(&out, name).attached_routes, 1, "{case} {name}");
+        }
+
+        // The HTTPRoute holds `http`: the GRPCRoute keeps `https`, and is
+        // told of `http` only where that listener admits a GRPCRoute.
+        let mut objects = inputs(vec![grpc_route_at(
+            "echo",
+            newer,
+            None,
+            app,
+            echo_rule("grpc"),
+        )]);
+        objects.http_routes = arcs(vec![http_route("web", older, Some("http"), app)]);
+        let out = build(&cfg, &objects);
+        let echo = &route(&out, RouteKind::GrpcRoute, "echo").parents[0];
+        assert!(echo.accepted, "{case}: {echo:?}");
+        let told: &[Problem] = if cfg.h2c_prior_knowledge {
+            &[conflict("http", "HTTPRoute demo/web")]
+        } else {
+            &[]
+        };
+        assert_eq!(echo.problems, told, "{case}");
+        assert_eq!(clusters_on(&out, false), only("demo.api.8080"), "{case}");
+        assert_eq!(clusters_on(&out, true), only("demo.grpc.8080"), "{case}");
+        for name in ["http", "https"] {
+            assert_eq!(listener(&out, name).attached_routes, 1, "{case} {name}");
+        }
+    }
+
+    // A route holds only the listeners it is attached to: the GRPCRoute lost
+    // `http` to an older HTTPRoute, so a newer one attaches there, and loses
+    // `https`, which the GRPCRoute does hold.
+    let mut objects = inputs(vec![grpc_route_at(
+        "echo",
+        "2025-06-01T00:00:00Z",
+        None,
+        app,
+        echo_rule("grpc"),
+    )]);
+    objects.http_routes = arcs(vec![
+        http_route("old", older, Some("http"), app),
+        http_route("new", newer, None, app),
+    ]);
+    let out = build(&h2c(), &objects);
+    let new = &route(&out, RouteKind::HttpRoute, "new").parents[0];
+    assert_eq!(new.problems, [conflict("https", "GRPCRoute demo/echo")]);
+    assert_eq!(clusters_on(&out, true), only("demo.grpc.8080"));
+    assert_eq!(listener(&out, "https").attached_routes, 1);
+
+    // Another listener on the same address is no listener lost: the route
+    // stays attached to it, and the two kinds meet on one Sōzu hostname, as
+    // they do when the parentRef names that listener alone.
+    let mut objects = inputs(vec![grpc_route_at(
+        "echo",
+        older,
+        Some("app"),
+        app,
+        echo_rule("grpc"),
+    )]);
+    objects.gateways = arcs(vec![from_json(json!({
+        "metadata": { "name": "gw", "namespace": "demo" },
+        "spec": { "gatewayClassName": "sozu", "listeners": [
+            { "name": "app", "protocol": "HTTP", "port": 80, "hostname": "app.example.com" },
+            { "name": "any", "protocol": "HTTP", "port": 80 }
+        ]}
+    }))]);
+    for section in [None, Some("any")] {
+        objects.http_routes = arcs(vec![http_route("web", newer, section, app)]);
+        let out = build(&h2c(), &objects);
+        let web = &route(&out, RouteKind::HttpRoute, "web").parents[0];
+        assert!(web.accepted, "{section:?}: {web:?}");
+        let told: &[Problem] = match section {
+            None => &[conflict("app", "GRPCRoute demo/echo")],
+            Some(_) => &[],
+        };
+        assert_eq!(web.problems, told, "{section:?}");
+        assert_eq!(
+            clusters_on(&out, false),
+            BTreeSet::from(["demo.api.8080".into(), "demo.grpc.8080".into()]),
+            "{section:?}"
+        );
+        for name in ["app", "any"] {
+            assert_eq!(listener(&out, name).attached_routes, 1, "{section:?}");
+        }
+    }
+
+    // Every listener lost: not accepted, each conflict told.
+    let mut objects = inputs(vec![grpc_route_at(
+        "echo",
+        older,
+        None,
+        app,
+        echo_rule("grpc"),
+    )]);
+    objects.http_routes = arcs(vec![http_route("web", newer, None, app)]);
+    let out = build(&h2c(), &objects);
+    let web = &route(&out, RouteKind::HttpRoute, "web").parents[0];
+    assert!(!web.accepted, "{web:?}");
+    assert_eq!(web.accepted_reason, "RouteKindConflict");
+    assert_eq!(
+        web.problems,
+        [
+            conflict("http", "GRPCRoute demo/echo"),
+            conflict("https", "GRPCRoute demo/echo"),
+        ]
+    );
+    for https in [false, true] {
+        assert_eq!(clusters_on(&out, https), only("demo.grpc.8080"));
+    }
+    for name in ["http", "https"] {
+        assert_eq!(listener(&out, name).attached_routes, 1, "{name}");
+    }
 }
 
 /// A route one rule of which is refused yet serves its other rules: it

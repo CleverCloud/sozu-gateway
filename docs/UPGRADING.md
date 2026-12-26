@@ -39,8 +39,11 @@ may notice on the first reconcile after the upgrade:
 - **An HTTPRoute and a GRPCRoute are never merged on one Gateway listener.**
   When they share a name there that Sōzu would serve for both (the same name,
   a catch-all, or a wildcard and a name one label under it), the older route
-  keeps the listener and the newer one reads `Accepted: False` /
-  `RouteKindConflict` on that parent, with a Warning Event naming the winner:
+  keeps the listener and the newer one is not attached to it, with a
+  `RouteKindConflict` Warning Event naming the listener and the winner. The
+  newer route keeps the other listeners its parentRef reaches, the parent
+  reading `Accepted: True` with the conflict in that condition's message, and
+  reads `Accepted: False` / `RouteKindConflict` when none is left:
   an HTTPRoute created after a GRPCRoute for the same hostname stops being
   served on that listener, even when one rule of the older route is dropped
   ([`PartiallyInvalid`](#a-route-with-dropped-rules-stays-accepted-partiallyinvalid))
@@ -48,8 +51,11 @@ may notice on the first reconcile after the upgrade:
   while its other rules are served. Serve REST and gRPC on one hostname from
   one route kind, or give them separate hostnames or listeners. GRPCRoutes
   still contend for Sōzu route keys with Ingresses, and with routes of other
-  Gateways sharing the instance's address, oldest object first
-  (`RouteCollision` on the newer one).
+  Gateways, or other listeners of the Gateway, sharing the instance's address:
+  the oldest object keeps a contested key (`RouteCollision` on the newer one).
+  Age settles identical keys only. On a hostname shared that way, a newer
+  route's more specific match, or its header match, is served ahead of an older
+  route's broader one, so an HTTPRoute can take calls from an older GRPCRoute.
 - **A GRPCRoute's status follows the HTTPRoute conventions**: a rule whose
   filter cannot be honoured, or a match Sōzu cannot hold, is dropped and
   listed in `PartiallyInvalid` while another rule is served
@@ -93,9 +99,9 @@ may notice on the first reconcile after the upgrade:
     matches are answered `UNAVAILABLE` nowhere any more (as it does for a
     rule an older route's identical match beats to its Sōzu route key), but
     it still holds the listener against a newer route of the other kind,
-    which reads `RouteKindConflict`: neither serves that hostname there until
-    the `UNAVAILABLE` match is fixed or removed. A route refused whole
-    (`UnavailableMatchRefused`) holds nothing.
+    not attached there (`RouteKindConflict`): neither serves that hostname
+    there until the `UNAVAILABLE` match is fixed or removed. A route refused
+    whole (`UnavailableMatchRefused`) holds nothing.
 - **Some GRPCRoute matches are skipped** where Sōzu could not keep the
   GRPCRoute order in every order it holds routes in: a method named alone or a
   `RegularExpression` beside a higher match to another backend or with other
@@ -1294,11 +1300,11 @@ order would decide between it and this route (`HeaderMatchOverlap` or
 first towards the 64 weighed per hostname, so a newer route's may now read
 `HeaderMatchLimit`. Such a route also holds its listener's name against
 GRPCRoutes ([GRPCRoute is served](#grpcroute-is-served); `*` behind a listener
-without hostname, which meets every name), so a newer GRPCRoute on that
-listener reads `RouteKindConflict` for any name Sōzu would serve for both:
-every name behind a listener without hostname, the listener's own name and
-the names one label under it behind a wildcard listener. List these routes
-before upgrading, with their age and parents, and check each against the
+without hostname, which meets every name), so a newer GRPCRoute is not
+attached to that listener (`RouteKindConflict`) for any name Sōzu would serve
+for both: every name behind a listener without hostname, the listener's own
+name and the names one label under it behind a wildcard listener. List these
+routes before upgrading, with their age and parents, and check each against the
 routes it will compete with; delete one you do not want served, or give it
 the hostnames it should serve:
 
