@@ -4,6 +4,27 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## Changes to Ingresses of another class no longer trigger a reconcile
+
+Any change to any Ingress of the cluster used to run a complete rebuild, another
+controller's Ingresses included. An Ingress now wakes the controller only when
+it is of our class before or after the change (`spec.ingressClassName`, the
+legacy annotation, or no class while ours is the cluster default), so one
+entering or leaving the class, or deleted, is still picked up at once. Nothing
+is routed differently. On such a cluster `sozu_gw_controller_reconciles_total`
+grows more slowly.
+
+With the periodic resync disabled (`controller.resyncSecs: 0`; the default is
+60), those passes used to stand in for it by accident, and no longer do. Other
+controllers' Ingresses no longer refresh
+`sozu_gw_controller_last_successful_reconcile_timestamp_seconds`, so an alert on
+its age needs the resync. They no longer retry a status write that failed,
+which waits for the next pass. With `controller.sozuProbeSecs: 0` as well, they
+no longer trigger the check for a restarted Sōzu that follows a reconnection to
+its command socket (by a metrics scrape, for instance).
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The

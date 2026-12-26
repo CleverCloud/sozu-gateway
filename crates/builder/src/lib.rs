@@ -1956,18 +1956,25 @@ pub(crate) fn meta_nn(namespace: &Option<String>, name: &Option<String>) -> (Str
 
 /// Does this Ingress belong to our IngressClass?
 pub fn is_ours(ingress: &Ingress, cfg: &BuildConfig) -> bool {
+    in_class(ingress, &cfg.class_name, cfg.class_is_default)
+}
+
+/// Does this Ingress belong to the IngressClass `class_name`, which is the
+/// cluster default or not? The controller decides with it which Ingress events
+/// need a rebuild, so they are weighed by the rule the build applies.
+pub fn in_class(ingress: &Ingress, class_name: &str, class_is_default: bool) -> bool {
     if let Some(spec) = &ingress.spec {
         if let Some(class) = &spec.ingress_class_name {
-            return class == &cfg.class_name;
+            return class == class_name;
         }
     }
     if let Some(annotations) = &ingress.metadata.annotations {
         if let Some(class) = annotations.get(LEGACY_CLASS_ANNOTATION) {
-            return class == &cfg.class_name;
+            return class == class_name;
         }
     }
     // No class set anywhere: ours only if our IngressClass is the cluster default.
-    cfg.class_is_default
+    class_is_default
 }
 
 /// Map a Kubernetes `pathType` + `path` to an IR path match. `Err` is a regex

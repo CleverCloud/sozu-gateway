@@ -1,17 +1,18 @@
 //! Sōzu gateway controller binary.
 //!
 //! A singleton controller: it maintains reflector caches for Ingress,
-//! IngressClass, Namespace, Service, EndpointSlice and Secret; any change (or a
-//! periodic resync) triggers one **global** reconcile that rebuilds
-//! the whole desired state from the caches, diffs it against the last-applied
-//! shadow `ConfigState`, and pushes only the minimal mutations to Sōzu.
+//! IngressClass, Namespace, Service, EndpointSlice and Secret; any change that
+//! can matter to it (or a periodic resync) triggers one **global** reconcile
+//! that rebuilds the whole desired state from the caches, diffs it against the
+//! last-applied shadow `ConfigState`, and pushes only the minimal mutations to
+//! Sōzu.
 //! Referenced EndpointSlice changes bypass the debounce used by other watches.
 //!
 //! The pure crates do the work: `builder` (objects → IR), `translator`
 //! (IR → diff → commands), `sozu-agent` (socket I/O). This file is just the
 //! kube-rs wiring and the reconcile loop.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::Hash;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,7 +28,7 @@ use k8s_openapi::api::networking::v1::{Ingress, IngressClass};
 use kube::api::ListParams;
 use kube::runtime::reflector::{
     store::{Writer, WriterDropped},
-    Lookup, Store,
+    Lookup, ObjectRef, Store,
 };
 use kube::runtime::{reflector, watcher, WatchStreamExt};
 use kube::{Api, Client, Resource};
@@ -405,7 +406,7 @@ fn spawn_watch_notified<K, F>(
 ) where
     K: Resource + Clone + DeserializeOwned + std::fmt::Debug + Send + Sync + 'static,
     K::DynamicType: Default + Eq + Hash + Clone + std::fmt::Debug + Unpin,
-    F: Fn(&watcher::Event<K>) + Send + 'static,
+    F: FnMut(&watcher::Event<K>) + Send + 'static,
 {
     // Keep InitDone: a relist publishes its complete cache only at that
     // event, and an empty relist still has to withdraw the previous objects.
@@ -429,7 +430,7 @@ fn spawn_watch_trimmed<K, T, F>(
     K: Resource + Clone + DeserializeOwned + std::fmt::Debug + Send + Sync + 'static,
     K::DynamicType: Default + Eq + Hash + Clone + std::fmt::Debug + Unpin,
     T: FnMut(&mut K) + Send + Unpin + 'static,
-    F: Fn(&watcher::Event<K>) + Send + 'static,
+    F: FnMut(&watcher::Event<K>) + Send + 'static,
 {
     drive_watch(
         watcher(api, cfg)
@@ -443,11 +444,11 @@ fn spawn_watch_trimmed<K, T, F>(
 
 /// Run a reflecting watch stream for the life of the process, notifying on
 /// every event.
-fn drive_watch<K, S, F>(stream: S, kind: &'static str, notify: F)
+fn drive_watch<K, S, F>(stream: S, kind: &'static str, mut notify: F)
 where
     K: Send + 'static,
     S: futures::Stream<Item = Result<watcher::Event<K>, watcher::Error>> + Send + 'static,
-    F: Fn(&watcher::Event<K>) + Send + 'static,
+    F: FnMut(&watcher::Event<K>) + Send + 'static,
 {
     tokio::spawn(async move {
         futures::pin_mut!(stream);
@@ -528,6 +529,98 @@ fn notify_slice_event(
             let _ = tx.try_send(());
         }
         watcher::Event::Init | watcher::Event::InitApply(_) => {}
+    }
+}
+
+/// How an Ingress belongs to our class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClassClaim {
+    /// It names the class.
+    Named,
+    /// It names none: ours while our class is the cluster default.
+    ByDefault,
+}
+
+impl ClassClaim {
+    fn of(ingress: &Ingress, class_name: &str) -> Option<Self> {
+        if sozu_gw_builder::in_class(ingress, class_name, false) {
+            Some(Self::Named)
+        } else if sozu_gw_builder::in_class(ingress, class_name, true) {
+            Some(Self::ByDefault)
+        } else {
+            None
+        }
+    }
+}
+
+/// Which Ingress events wake the reconcile loop: those of an Ingress that is
+/// ours before the event or after it. Every other controller's Ingresses are
+/// watched too, and none of their changes can move the build.
+///
+/// The "before" is remembered here because the event carries only the new
+/// object and the cache already holds it. It is what this watch last saw, not
+/// what the last build served: an Ingress leaving our class while a build that
+/// read it is still running would be in no published set yet, and its route
+/// would stay until the next pass.
+struct IngressPings {
+    class_name: String,
+    /// The claim of each Ingress that has one, not whether it is ours: that
+    /// also depends on the default class, which changes without an event here.
+    claims: HashMap<ObjectRef<Ingress>, ClassClaim>,
+}
+
+impl IngressPings {
+    fn new(class_name: &str) -> Self {
+        Self {
+            class_name: class_name.to_string(),
+            claims: HashMap::new(),
+        }
+    }
+
+    /// Record `event` and tell whether it wakes the loop. The default class is
+    /// read as it stands now, for the object before and after alike: a change
+    /// of it pings through the IngressClass watch, once its cache holds it.
+    fn wakes(
+        &mut self,
+        event: &watcher::Event<Ingress>,
+        ingress_classes: &Store<IngressClass>,
+    ) -> bool {
+        let (before, after) = match event {
+            watcher::Event::Apply(ingress) => self.record(ingress),
+            // The object as it was deleted: ours then counts as ours before.
+            watcher::Event::Delete(ingress) => (
+                self.claims.remove(&ObjectRef::from_obj(ingress)),
+                ClassClaim::of(ingress, &self.class_name),
+            ),
+            watcher::Event::Init => {
+                self.claims.clear();
+                return false;
+            }
+            watcher::Event::InitApply(ingress) => {
+                self.record(ingress);
+                return false;
+            }
+            // A relist may have changed any of them.
+            watcher::Event::InitDone => return true,
+        };
+        [before, after]
+            .into_iter()
+            .flatten()
+            .any(|claim| match claim {
+                ClassClaim::Named => true,
+                ClassClaim::ByDefault => class_is_default(ingress_classes, &self.class_name),
+            })
+    }
+
+    /// Remember the claim of `ingress`; the previous one and the new one.
+    fn record(&mut self, ingress: &Ingress) -> (Option<ClassClaim>, Option<ClassClaim>) {
+        let key = ObjectRef::from_obj(ingress);
+        let after = ClassClaim::of(ingress, &self.class_name);
+        let before = match after {
+            Some(claim) => self.claims.insert(key, claim),
+            None => self.claims.remove(&key),
+        };
+        (before, after)
     }
 }
 
@@ -670,8 +763,8 @@ async fn maybe_tick(interval: Option<&mut tokio::time::Interval>) {
 }
 
 /// Is our IngressClass marked as the cluster default?
-fn class_is_default(stores: &Stores, class_name: &str) -> bool {
-    stores.ingress_classes.state().iter().any(|ic| {
+fn class_is_default(ingress_classes: &Store<IngressClass>, class_name: &str) -> bool {
+    ingress_classes.state().iter().any(|ic| {
         ic.metadata.name.as_deref() == Some(class_name)
             && ic
                 .metadata
@@ -1158,7 +1251,7 @@ async fn reconcile(
     verify_gateway_identity(args, client).await?;
     let cfg = BuildConfig {
         class_name: args.class_name.clone(),
-        class_is_default: class_is_default(stores, &args.class_name),
+        class_is_default: class_is_default(&stores.ingress_classes, &args.class_name),
         controller_name: args.controller_name.clone(),
         exposure: exposure.to_vec(),
         health_check: health_check_default(args),
@@ -1504,13 +1597,21 @@ async fn main() -> Result<()> {
     // The same holds for ListenerSets: only the default instance answers them.
     let answers_listener_sets = args.gateway_scope.answers_listener_sets();
     let (ingresses, w) = reflector::store();
+    let (ingress_classes, classes_w) = reflector::store();
     if serves_ingresses {
-        spawn_watch::<Ingress>(
+        let mut pings = IngressPings::new(&args.class_name);
+        let classes = ingress_classes.clone();
+        let ingress_tx = tx.clone();
+        spawn_watch_notified::<Ingress, _>(
             Api::all(client.clone()),
             watch_all(),
             w,
-            tx.clone(),
             "ingress",
+            move |event| {
+                if pings.wakes(event, &classes) {
+                    let _ = ingress_tx.try_send(());
+                }
+            },
         );
     }
     // Namespaces are watched for their **labels**: that is what
@@ -1524,12 +1625,11 @@ async fn main() -> Result<()> {
         tx.clone(),
         "namespace",
     );
-    let (ingress_classes, w) = reflector::store();
     if serves_ingresses {
         spawn_watch::<IngressClass>(
             Api::all(client.clone()),
             watch_all(),
-            w,
+            classes_w,
             tx.clone(),
             "ingressclass",
         );
@@ -2406,6 +2506,147 @@ mod tests {
         assert!(!config_map_pings(&policies, &config_map("demo", "lease")));
         assert!(!config_map_pings(&policies, &config_map("other", "ca")));
         assert!(!config_map_pings(&[], &config_map("demo", "ca")));
+    }
+
+    /// `demo/web`, routed, with this `spec.ingressClassName` and this legacy
+    /// class annotation.
+    fn ingress(class: Option<&str>, annotation: Option<&str>) -> Ingress {
+        let mut ingress: Ingress = serde_json::from_value(serde_json::json!({
+            "metadata": { "namespace": "demo", "name": "web" },
+            "spec": { "rules": [{ "host": "web.example.com", "http": { "paths": [{
+                "path": "/", "pathType": "Prefix",
+                "backend": { "service": { "name": "web", "port": { "number": 80 } } }
+            }] } }] }
+        }))
+        .unwrap();
+        ingress.spec.as_mut().unwrap().ingress_class_name = class.map(str::to_string);
+        ingress.metadata.annotations =
+            annotation.map(|class| [("kubernetes.io/ingress.class".into(), class.into())].into());
+        ingress
+    }
+
+    /// The class `sozu`, the cluster default or not.
+    fn ingress_class(default: bool) -> IngressClass {
+        serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "sozu", "annotations": {
+                DEFAULT_CLASS_ANNOTATION: default.to_string() } }
+        }))
+        .unwrap()
+    }
+
+    /// Whether the build reads this Ingress at all: the answer the wakeups
+    /// must agree with.
+    fn build_serves(ingress: &Ingress, class_is_default: bool) -> bool {
+        let cfg = BuildConfig {
+            class_name: "sozu".into(),
+            class_is_default,
+            ..Default::default()
+        };
+        let inputs = Inputs {
+            ingresses: vec![Arc::new(ingress.clone())],
+            ..Default::default()
+        };
+        !build(&cfg, &inputs).results.is_empty()
+    }
+
+    #[test]
+    fn an_ingress_event_wakes_the_loop_only_when_ours_before_or_after() {
+        let shapes = [
+            ingress(Some("sozu"), None),
+            ingress(Some("nginx"), None),
+            ingress(None, Some("sozu")),
+            ingress(None, Some("nginx")),
+            // The field wins over the annotation.
+            ingress(Some("nginx"), Some("sozu")),
+            ingress(Some("sozu"), Some("nginx")),
+            ingress(None, None),
+        ];
+        for default in [false, true] {
+            let (classes, mut writer) = reflector::store();
+            writer.apply_watcher_event(&watcher::Event::Apply(ingress_class(default)));
+            for before in &shapes {
+                let ours_before = build_serves(before, default);
+                let created = || {
+                    let mut pings = IngressPings::new("sozu");
+                    let event = watcher::Event::Apply(before.clone());
+                    assert_eq!(
+                        pings.wakes(&event, &classes),
+                        ours_before,
+                        "created {before:?}, default {default}"
+                    );
+                    pings
+                };
+                for after in &shapes {
+                    assert_eq!(
+                        created().wakes(&watcher::Event::Apply(after.clone()), &classes),
+                        ours_before || build_serves(after, default),
+                        "{before:?} became {after:?}, default {default}"
+                    );
+                }
+                let mut pings = created();
+                assert_eq!(
+                    pings.wakes(&watcher::Event::Delete(before.clone()), &classes),
+                    ours_before,
+                    "deleted {before:?}, default {default}"
+                );
+                assert!(pings.claims.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn an_ingress_leaving_our_class_wakes_the_loop_once() {
+        let (classes, _writer) = reflector::store();
+        let mut pings = IngressPings::new("sozu");
+        let ours = watcher::Event::Apply(ingress(Some("sozu"), None));
+        let theirs = watcher::Event::Apply(ingress(Some("nginx"), None));
+        assert!(pings.wakes(&ours, &classes));
+        // Leaving withdraws its routes; what its new controller then does to
+        // it is no business of ours, until it comes back.
+        assert!(pings.wakes(&theirs, &classes));
+        assert!(!pings.wakes(&theirs, &classes));
+        assert!(pings.wakes(&ours, &classes));
+        // The same name in another namespace is another Ingress.
+        let mut other = ingress(Some("nginx"), None);
+        other.metadata.namespace = Some("prod".into());
+        assert!(!pings.wakes(&watcher::Event::Apply(other), &classes));
+    }
+
+    #[test]
+    fn a_classless_ingress_follows_the_default_class_as_it_changes() {
+        let (classes, mut writer) = reflector::store();
+        let mut pings = IngressPings::new("sozu");
+        let classless = watcher::Event::Apply(ingress(None, None));
+        let theirs = watcher::Event::Apply(ingress(Some("nginx"), None));
+        assert!(!pings.wakes(&classless, &classes));
+        // Our class becomes the default, with no event on the Ingress: the
+        // build now serves it, so its next change must wake the loop even
+        // though it is not ours any more afterwards.
+        writer.apply_watcher_event(&watcher::Event::Apply(ingress_class(true)));
+        assert!(pings.wakes(&theirs, &classes));
+        assert!(pings.wakes(&classless, &classes));
+        writer.apply_watcher_event(&watcher::Event::Apply(ingress_class(false)));
+        assert!(!pings.wakes(&theirs, &classes));
+    }
+
+    #[test]
+    fn an_ingress_relist_wakes_once_and_replaces_what_was_seen() {
+        let (classes, _writer) = reflector::store();
+        let mut pings = IngressPings::new("sozu");
+        let mut gone = ingress(Some("sozu"), None);
+        gone.metadata.name = Some("gone".into());
+        assert!(pings.wakes(&watcher::Event::Apply(gone.clone()), &classes));
+
+        // `gone` left during the outage, `web` is listed.
+        assert!(!pings.wakes(&watcher::Event::Init, &classes));
+        let listed = watcher::Event::InitApply(ingress(Some("sozu"), None));
+        assert!(!pings.wakes(&listed, &classes));
+        assert!(pings.wakes(&watcher::Event::InitDone, &classes));
+
+        let theirs = ingress(Some("nginx"), None);
+        assert!(pings.wakes(&watcher::Event::Apply(theirs), &classes));
+        gone.spec.as_mut().unwrap().ingress_class_name = Some("nginx".into());
+        assert!(!pings.wakes(&watcher::Event::Apply(gone), &classes));
     }
 
     #[test]
