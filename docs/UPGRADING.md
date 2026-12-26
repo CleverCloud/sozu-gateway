@@ -4,6 +4,25 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## Statuses are written several objects at a time
+
+The controller used to read and write the status of one object after another
+before it took the next change. A change that touched many statuses, such as
+deleting a Service hundreds of routes point to, could hold back every other
+route and endpoint change by more than a minute. It now handles up to 16
+objects at a time, in the same order of kinds, and with the same requests for
+each object.
+
+Nothing needs to be done. What the apiserver sees is the same number of
+requests in shorter bursts: at most 16 status requests in flight, and as many
+connections, per controller. Each replica, and each instance provisioned for a
+Gateway, is a controller of its own. `--status-write-concurrency`
+(`SOZU_GW_STATUS_WRITE_CONCURRENCY`) changes the bound, and `1` restores the
+former behaviour; `0` is refused at startup. It is a setting of the controller
+binary, with no chart value.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The
