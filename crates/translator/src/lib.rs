@@ -926,11 +926,13 @@ fn strongly_connected(edges: &[Vec<usize>]) -> (Vec<usize>, usize) {
 /// Every backend and frontend of the desired state names a cluster it declares.
 ///
 /// The builder only routes to a Service it resolved, and resolving one inserts
-/// its cluster, so this never fails on its output. It guards the batch shape
-/// [`expand_cluster_removals`] relies on: `ConfigState::diff` would re-add a
-/// frontend still naming a cluster it removes *after* that cluster's
-/// `RemoveCluster` (upstream's "add back" case), while the tiers place the add
-/// first and the 2.3 cascade would then delete it — reported as applied.
+/// its cluster; what it drops at the end is only the clusters no frontend
+/// names, together with their backends. So this never fails on its output. It
+/// guards the batch shape [`expand_cluster_removals`] relies on:
+/// `ConfigState::diff` would re-add a frontend still naming a cluster it
+/// removes *after* that cluster's `RemoveCluster` (upstream's "add back" case),
+/// while the tiers place the add first and the 2.3 cascade would then delete
+/// it — reported as applied.
 /// Refusing the state loudly beats applying it wrong. The previous state, read
 /// back from disk, is not checked: it describes what was applied.
 fn check_cluster_references(desired: &ir::Ir) -> Result<(), TranslatorError> {

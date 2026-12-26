@@ -467,11 +467,11 @@ fn emitted_checks(graph: &ir::Ir) -> BTreeMap<String, bool> {
 }
 
 #[test]
-fn a_route_collision_loser_leaves_its_cluster_unchecked() {
+fn a_route_collision_loser_leaves_no_cluster_to_check() {
     // Two Ingresses claim app.example.com/ for two Services: the older one
     // wins the route key, the newer one routes nothing, and its Service's
-    // cluster — created when its backend resolved, before arbitration — must
-    // not send TCP probes to backends no request can reach.
+    // cluster — created when its backend resolved, before arbitration — is
+    // dropped, so no TCP probe goes to backends no request can reach.
     let (web, web_slice) = http_backend("web", "10.244.0.5");
     let (api, api_slice) = http_backend("api", "10.244.0.6");
     let ingress_to = |name: &str, service: &str, created: &str| -> Ingress {
@@ -511,21 +511,17 @@ fn a_route_collision_loser_leaves_its_cluster_unchecked() {
         newer.problems
     );
     assert_eq!(check_on(&out, "demo.web.80"), Some(&DEFAULT));
-    assert_eq!(check_on(&out, "demo.api.80"), None);
     assert!(health_problems(&newer.problems).is_empty());
     assert_eq!(
         emitted_checks(&out.ir),
-        BTreeMap::from([
-            ("demo.api.80".to_string(), false),
-            ("demo.web.80".to_string(), true),
-        ])
+        BTreeMap::from([("demo.web.80".to_string(), true)])
     );
 }
 
 #[test]
-fn a_rule_whose_every_match_is_skipped_leaves_its_cluster_unchecked() {
+fn a_rule_whose_every_match_is_skipped_leaves_no_cluster_to_check() {
     // A query match is reported and skipped after the backend resolved: the
-    // rule programs no frontend, so its cluster carries nothing to check.
+    // rule programs no frontend, so it leaves no cluster to check.
     let class: GatewayClass = from_json(json!({
         "metadata": { "name": "sozu" },
         "spec": { "controllerName": "sozu.io/gateway-controller" }
@@ -555,18 +551,18 @@ fn a_rule_whose_every_match_is_skipped_leaves_its_cluster_unchecked() {
     };
     let out = build(&with_default_on(), &inputs);
     assert!(out.ir.frontends.is_empty(), "{:?}", out.ir.frontends);
-    assert_eq!(check_of(&out), None);
+    assert_eq!(emitted_checks(&out.ir), BTreeMap::new());
 }
 
 #[test]
-fn a_header_match_skipped_for_precedence_leaves_its_cluster_unchecked() {
+fn a_header_match_skipped_for_precedence_leaves_no_cluster_to_check() {
     // A plain Exact `/foo/bar` outranks a header match on the prefix `/foo`,
     // and Sōzu cannot order the plain route's copy above it in every order,
     // so the header match is skipped after collision resolution
     // (`HeaderMatchOutranksRoute`). Nothing then routes to its Service: no
-    // more than a collision loser may its cluster keep a check — nor through
-    // an identical header match from another route, folded into the skipped
-    // one, which Sōzu would have served through that same frontend.
+    // more than a collision loser's may its cluster stay to be checked — nor
+    // through an identical header match from another route, folded into the
+    // skipped one, which Sōzu would have served through that same frontend.
     let (web, web_slice) = http_backend("web", "10.244.0.5");
     let (api, api_slice) = http_backend("api", "10.244.0.6");
     let class: GatewayClass = from_json(json!({
@@ -628,15 +624,11 @@ fn a_header_match_skipped_for_precedence_leaves_its_cluster_unchecked() {
         canary.parents
     );
     assert_eq!(check_on(&out, "demo.api.80"), Some(&DEFAULT));
-    assert_eq!(check_on(&out, "demo.web.80"), None);
     assert!(route_problems(&out, "canary").is_empty());
     assert!(route_problems(&out, "canary-twin").is_empty());
     assert_eq!(
         emitted_checks(&out.ir),
-        BTreeMap::from([
-            ("demo.api.80".to_string(), true),
-            ("demo.web.80".to_string(), false),
-        ])
+        BTreeMap::from([("demo.api.80".to_string(), true)])
     );
 }
 
@@ -937,10 +929,10 @@ fn a_udp_route_that_loses_its_socket_takes_no_check_away() {
 }
 
 #[test]
-fn a_udp_route_that_loses_its_socket_leaves_its_cluster_unchecked() {
+fn a_udp_route_that_loses_its_socket_leaves_no_cluster_to_check() {
     // `dns-udp` is the only route to `dns` and loses the UDP socket to the
     // older `other-udp`: no frontend names `demo.dns.53.udp`, so no UDP
-    // frontend makes it a UDP cluster either. With a check left on it, the
+    // frontend makes it a UDP cluster either. Left in with its check, the
     // translator would send a TCP-mode `AddCluster` and every worker would
     // TCP-probe backends that only ever serve datagrams.
     for (default_on, annotations) in [
@@ -955,12 +947,9 @@ fn a_udp_route_that_loses_its_socket_leaves_its_cluster_unchecked() {
         let out = build(&l4_config(default_on), &inputs);
         assert_eq!(out.ir.l4_frontends.len(), 1);
         assert_eq!(out.ir.l4_frontends[0].cluster_id, "demo.other.53.udp");
-        assert_eq!(check_on(&out, "demo.dns.53.udp"), None);
-        assert_eq!(check_on(&out, "demo.other.53.udp"), None);
-        assert!(
-            emitted_checks(&out.ir).values().all(|checked| !checked),
-            "{:?}",
-            emitted_checks(&out.ir)
+        assert_eq!(
+            emitted_checks(&out.ir),
+            BTreeMap::from([("demo.other.53.udp".to_string(), false)])
         );
         // It routes nothing, so it is told about its socket, not a check.
         assert!(route_problems(&out, "dns-udp").is_empty());
