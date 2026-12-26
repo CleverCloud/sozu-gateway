@@ -9,7 +9,9 @@
 # HTTP-01 note: the automatic HTTP→HTTPS redirect does NOT break issuance. The
 # redirect only switches on once a cert is loaded for the host; during issuance
 # the Secret doesn't exist yet, so HTTP is served and cert-manager's challenge
-# Ingress (`/.well-known/acme-challenge/...`) is routed normally.
+# Ingress (`/.well-known/acme-challenge/...`) is routed normally. At a renewal
+# the cert is loaded, and that Ingress, which has no `spec.tls`, still answers
+# over HTTP: a challenge path is not redirected for another Ingress's cert.
 #
 # Verify (after issuance):
 #   kubectl -n sozu-demo get secret shop-tls            # populated by cert-manager

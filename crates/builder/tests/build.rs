@@ -1095,6 +1095,331 @@ fn http_only_ingress_is_not_redirected() {
     assert!(out.ir.frontends[0].filters.redirect.is_none());
 }
 
+/// A host split over several Ingresses, only some of which carry the `tls`
+/// entry.
+mod tls_shared_by_a_namespace {
+    use super::*;
+    use sozu_gw_builder::BuildOutput;
+
+    const CHALLENGE: &str = "/.well-known/acme-challenge/token";
+
+    /// Ingress `name` in `ns` routing `paths` (`path`, `pathType`) of `host`
+    /// to Service `web`, with a `tls` entry naming `tls`'s host and Secret.
+    fn ingress(
+        ns: &str,
+        name: &str,
+        host: &str,
+        paths: &[(&str, &str)],
+        tls: Option<(&str, &str)>,
+    ) -> Ingress {
+        let paths: Vec<_> = paths
+            .iter()
+            .map(|(path, path_type)| {
+                json!({ "path": path, "pathType": path_type,
+                    "backend": { "service": { "name": "web", "port": { "number": 80 } } } })
+            })
+            .collect();
+        let tls: Vec<_> = tls
+            .iter()
+            .map(|(host, secret)| json!({ "hosts": [host], "secretName": secret }))
+            .collect();
+        from_json(json!({
+            "apiVersion": "networking.k8s.io/v1", "kind": "Ingress",
+            "metadata": { "name": name, "namespace": ns },
+            "spec": {
+                "ingressClassName": "sozu",
+                "tls": tls,
+                "rules": [{ "host": host, "http": { "paths": paths } }]
+            }
+        }))
+    }
+
+    fn annotated(mut ingress: Ingress, key: &str, value: &str) -> Ingress {
+        ingress.metadata.annotations = Some([(key.to_string(), value.to_string())].into());
+        ingress
+    }
+
+    /// `web`, the Ingress of `demo` that declares TLS for `app.example.com`.
+    fn web() -> Ingress {
+        ingress(
+            "demo",
+            "web",
+            "app.example.com",
+            &[("/", "Prefix")],
+            Some(("app.example.com", "app-tls")),
+        )
+    }
+
+    /// `api`, on the same host without a `tls` entry, in `ns`.
+    fn api(ns: &str) -> Ingress {
+        ingress(ns, "api", "app.example.com", &[("/api", "Prefix")], None)
+    }
+
+    /// `ingresses`, with Service `web` and a loadable Secret `app-tls` in both
+    /// namespaces `demo` and `other`.
+    fn inputs(ingresses: Vec<Ingress>) -> Inputs {
+        let (mut service, mut slice) = (web_service(), web_slice());
+        service.metadata.namespace = Some("other".to_string());
+        slice.metadata.namespace = Some("other".to_string());
+        Inputs {
+            ingresses: arcs(ingresses),
+            services: arcs(vec![web_service(), service]),
+            endpointslices: arcs(vec![web_slice(), slice]),
+            secrets: arcs(vec![
+                tls_secret("demo", "app-tls", CERT_A, KEY_A),
+                tls_secret("other", "app-tls", CERT_A, KEY_A),
+            ]),
+            ..Default::default()
+        }
+    }
+
+    fn build_all(ingresses: Vec<Ingress>) -> BuildOutput {
+        build(&BuildConfig::default(), &inputs(ingresses))
+    }
+
+    /// How the path is served: over HTTPS, and redirected on plain HTTP.
+    /// Every path keeps exactly one plain-HTTP frontend.
+    fn served(out: &BuildOutput, host: &str, path: &str) -> (bool, bool) {
+        let on = |tls: bool| -> Vec<&ir::Frontend> {
+            out.ir
+                .frontends
+                .iter()
+                .filter(|f| {
+                    let (ir::PathMatch::Prefix(p)
+                    | ir::PathMatch::Exact(p)
+                    | ir::PathMatch::Regex(p)) = &f.path;
+                    f.tls == tls && f.hostname == host && p == path
+                })
+                .collect()
+        };
+        let (http, https) = (on(false), on(true));
+        assert_eq!(http.len(), 1, "{path}: {http:?}");
+        assert!(https.len() <= 1, "{path}: {https:?}");
+        assert!(https.iter().all(|f| f.filters.redirect.is_none()));
+        (!https.is_empty(), http[0].filters.redirect.is_some())
+    }
+
+    #[test]
+    fn a_path_of_another_ingress_is_served_over_https_and_redirected() {
+        let out = build_all(vec![web(), api("demo")]);
+        assert_eq!(served(&out, "app.example.com", "/"), (true, true));
+        assert_eq!(served(&out, "app.example.com", "/api"), (true, true));
+        assert!(
+            out.results.iter().all(|r| r.problems.is_empty()),
+            "{:?}",
+            out.results
+        );
+        assert_eq!(out.ir.certificates.len(), 1);
+
+        // The Ingress without the entry may well be read first.
+        let reversed = build_all(vec![api("demo"), web()]);
+        assert_eq!(out.ir, reversed.ir);
+    }
+
+    #[test]
+    fn another_namespace_inherits_nothing() {
+        let out = build_all(vec![web(), api("other")]);
+        assert_eq!(served(&out, "app.example.com", "/"), (true, true));
+        assert_eq!(served(&out, "app.example.com", "/api"), (false, false));
+    }
+
+    /// The HTTPS frontend a covered path gains contends for its route key like
+    /// any other: the oldest claimant holds it, whatever the namespace or kind
+    /// of the rival on that listener, and the loser is told.
+    #[test]
+    fn a_covered_path_contends_for_its_https_route_with_every_namespace() {
+        let aged = |mut ingress: Ingress, created: &str| {
+            ingress.metadata.creation_timestamp = Some(from_json(json!(created)));
+            ingress
+        };
+        let (old, new) = ("2025-01-01T00:00:00Z", "2026-01-01T00:00:00Z");
+        let https_owner = |out: &BuildOutput| -> String {
+            let held: Vec<_> = out
+                .ir
+                .frontends
+                .iter()
+                .filter(|f| f.tls && f.path == ir::PathMatch::Prefix("/api".to_string()))
+                .collect();
+            assert_eq!(held.len(), 1, "{held:?}");
+            held[0].cluster_id.clone().unwrap()
+        };
+        let collides = |problems: &[Problem], owner: &str| {
+            problems
+                .iter()
+                .any(|p| matches!(p, Problem::RouteCollision { winner, .. } if winner == owner))
+        };
+
+        for (api_at, rival_at, owner) in [(old, new, "demo.web.80"), (new, old, "other.web.80")] {
+            let api_wins = owner == "demo.web.80";
+
+            // An Ingress of another namespace, with a `tls` entry of its own.
+            let rival = ingress(
+                "other",
+                "rival",
+                "app.example.com",
+                &[("/api", "Prefix")],
+                Some(("app.example.com", "app-tls")),
+            );
+            let out = build_all(vec![
+                web(),
+                aged(api("demo"), api_at),
+                aged(rival, rival_at),
+            ]);
+            assert_eq!(https_owner(&out), owner);
+            let told = |name: &str| {
+                let result = out.results.iter().find(|r| r.name == name).unwrap();
+                collides(&result.problems, owner)
+            };
+            assert_eq!((told("rival"), told("api")), (api_wins, !api_wins));
+
+            // An HTTPRoute of another namespace, on the HTTPS listener alone.
+            let mut inputs = inputs(vec![web(), aged(api("demo"), api_at)]);
+            inputs.gateway_classes = arcs(vec![from_json(json!({
+                "metadata": { "name": "sozu" },
+                "spec": { "controllerName": BuildConfig::default().controller_name }
+            }))]);
+            inputs.gateways = arcs(vec![from_json(json!({
+                "metadata": { "name": "gw", "namespace": "other" },
+                "spec": { "gatewayClassName": "sozu", "listeners": [{
+                    "name": "https", "protocol": "HTTPS", "port": 443,
+                    "hostname": "app.example.com",
+                    "tls": { "certificateRefs": [{ "name": "app-tls" }] }
+                }]}
+            }))]);
+            inputs.http_routes = arcs(vec![from_json(json!({
+                "metadata": { "name": "rival", "namespace": "other",
+                    "creationTimestamp": rival_at },
+                "spec": { "parentRefs": [{ "name": "gw" }],
+                    "rules": [{
+                        "matches": [{ "path": { "type": "PathPrefix", "value": "/api" } }],
+                        "backendRefs": [{ "name": "web", "port": 80 }]
+                    }]
+                }
+            }))]);
+            let out = build(&BuildConfig::default(), &inputs);
+            assert_eq!(https_owner(&out), owner);
+            let parent = &out.routes[0].parents[0];
+            assert_eq!(parent.accepted, !api_wins, "{parent:?}");
+            assert_eq!(collides(&parent.problems, owner), api_wins);
+        }
+    }
+
+    #[test]
+    fn an_ingress_of_another_class_lends_nothing() {
+        let mut web = web();
+        web.spec.as_mut().unwrap().ingress_class_name = Some("nginx".to_string());
+        let out = build_all(vec![web, api("demo")]);
+        assert_eq!(served(&out, "app.example.com", "/api"), (false, false));
+        assert!(out.ir.certificates.is_empty());
+    }
+
+    #[test]
+    fn a_certificate_that_does_not_load_lends_nothing() {
+        let web = ingress(
+            "demo",
+            "web",
+            "app.example.com",
+            &[("/", "Prefix")],
+            Some(("app.example.com", "missing")),
+        );
+        let out = build_all(vec![web, api("demo")]);
+        assert_eq!(served(&out, "app.example.com", "/api"), (false, false));
+    }
+
+    /// An entry whose own Secret is missing is still reported, while its host
+    /// is served with the certificate the other Ingress loaded.
+    #[test]
+    fn an_entry_that_does_not_load_is_covered_and_still_reported() {
+        let api = ingress(
+            "demo",
+            "api",
+            "app.example.com",
+            &[("/api", "Prefix")],
+            Some(("app.example.com", "missing")),
+        );
+        let out = build_all(vec![web(), api]);
+        assert_eq!(served(&out, "app.example.com", "/api"), (true, true));
+        let api = out.results.iter().find(|r| r.name == "api").unwrap();
+        assert_eq!(
+            api.problems,
+            vec![Problem::SecretNotFound {
+                secret: "missing".to_string()
+            }]
+        );
+    }
+
+    /// A wildcard entry covers one label, as it does within one Ingress.
+    #[test]
+    fn a_wildcard_entry_covers_the_hosts_of_the_namespace() {
+        let wildcard = ingress(
+            "demo",
+            "wildcard",
+            "*.example.com",
+            &[("/", "Prefix")],
+            Some(("*.example.com", "app-tls")),
+        );
+        let deep = ingress("demo", "deep", "a.b.example.com", &[("/", "Prefix")], None);
+        let out = build_all(vec![wildcard, api("demo"), deep]);
+        assert_eq!(served(&out, "app.example.com", "/api"), (true, true));
+        assert_eq!(served(&out, "a.b.example.com", "/"), (false, false));
+    }
+
+    /// The opt-out is read on the Ingress holding the path, not on the one
+    /// holding the certificate.
+    #[test]
+    fn each_ingress_opts_its_own_paths_out_of_the_redirect() {
+        let opt_out = |i| annotated(i, "sozu.io/ssl-redirect", "false");
+        let out = build_all(vec![web(), opt_out(api("demo"))]);
+        assert_eq!(served(&out, "app.example.com", "/"), (true, true));
+        assert_eq!(served(&out, "app.example.com", "/api"), (true, false));
+
+        let out = build_all(vec![opt_out(web()), api("demo")]);
+        assert_eq!(served(&out, "app.example.com", "/"), (true, false));
+        assert_eq!(served(&out, "app.example.com", "/api"), (true, true));
+    }
+
+    /// An ACME server opens an HTTP-01 challenge over plain HTTP, and the
+    /// solver's Ingress carries no `tls` entry: at a renewal, the certificate
+    /// still loaded must not turn its answer into a redirect.
+    #[test]
+    fn an_http_01_challenge_keeps_answering_over_plain_http() {
+        for path_type in ["ImplementationSpecific", "Exact", "Prefix"] {
+            let solver = ingress(
+                "demo",
+                "cm-acme-http-solver",
+                "app.example.com",
+                &[
+                    (CHALLENGE, path_type),
+                    ("/.well-known/acme-challenge", path_type),
+                    ("/.well-known/acme-challenger", path_type),
+                ],
+                None,
+            );
+            let out = build_all(vec![web(), solver]);
+            let at = |path| served(&out, "app.example.com", path);
+            assert_eq!(at(CHALLENGE), (true, false), "{path_type}");
+            assert_eq!(at("/.well-known/acme-challenge"), (true, false));
+            assert_eq!(at("/.well-known/acme-challenger"), (true, true));
+            assert_eq!(at("/"), (true, true));
+        }
+    }
+
+    /// An Ingress with the `tls` entry itself keeps redirecting its challenge
+    /// path, as it always did.
+    #[test]
+    fn an_ingress_covering_its_own_challenge_path_redirects_it() {
+        let own = ingress(
+            "demo",
+            "web",
+            "app.example.com",
+            &[(CHALLENGE, "Exact")],
+            Some(("app.example.com", "app-tls")),
+        );
+        let out = build_all(vec![own]);
+        assert_eq!(served(&out, "app.example.com", CHALLENGE), (true, true));
+    }
+}
+
 /// A build with the given Secret material must report `InvalidCertificate`,
 /// load no cert, and keep the host's frontend plain HTTP (no HTTPS, no
 /// redirect) — the "TLS-ready only with a successfully loaded cert" rule.

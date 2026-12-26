@@ -1,7 +1,8 @@
 # Automatic HTTP -> HTTPS redirect.
 #
 # Any Ingress host that has a loaded TLS cert is redirected from HTTP to HTTPS
-# (301) automatically — no annotation needed. Opt out per Ingress with:
+# (301) automatically — no annotation needed — on the paths of every Ingress of
+# the namespace that routes the host. Opt out per Ingress with:
 #   sozu.io/ssl-redirect: "false"   (keep serving plain HTTP)
 #
 # This needs a TLS Secret `echo-tls` in the namespace, e.g.:

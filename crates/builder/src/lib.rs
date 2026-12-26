@@ -61,8 +61,12 @@ const HEALTH_CHECK_UNHEALTHY_ANNOTATION: &str = "sozu.io/health-check-unhealthy-
 const HEALTH_CHECK_PORT_ANNOTATION: &str = "sozu.io/health-check-port";
 /// Ingress annotation to opt out of the automatic HTTP→HTTPS redirect. The
 /// redirect is on by default for any host that has a loaded TLS cert; set this
-/// to `"false"` to keep serving plain HTTP.
+/// to `"false"` to keep serving plain HTTP. Read on the Ingress holding the
+/// path, whichever Ingress of the namespace loaded the cert.
 const SSL_REDIRECT_ANNOTATION: &str = "sozu.io/ssl-redirect";
+/// Where an ACME server looks for the answer to an HTTP-01 challenge, over
+/// plain HTTP (RFC 8555, section 8.3); see [`is_acme_challenge`].
+const ACME_CHALLENGE_PATH: &str = "/.well-known/acme-challenge";
 
 /// The Gateway API listener protocol one exposed port serves.
 ///
@@ -1337,10 +1341,10 @@ impl std::fmt::Display for Unbounded<'_> {
         match self.0 {
             Problem::SecretNotFound { secret } => write!(f, "TLS Secret {secret:?} not found"),
             Problem::TlsEntryWithoutSecret => {
-                write!(f, "Ingress TLS entry has no secretName; its hosts stay plain HTTP")
+                write!(f, "Ingress TLS entry has no secretName; it enables HTTPS for no host")
             }
             Problem::TlsEntryWithoutHosts { secret } => {
-                write!(f, "Ingress TLS entry for Secret {secret:?} lists no hosts; the certificate was skipped and the rule hosts stay plain HTTP")
+                write!(f, "Ingress TLS entry for Secret {secret:?} lists no hosts; the certificate was skipped and enables HTTPS for no host")
             }
             Problem::InvalidCertificate { secret, reason } => {
                 write!(f, "TLS Secret {secret:?} holds unusable material: {reason}")
@@ -4985,6 +4989,84 @@ fn served_first(candidate: &ir::Certificate, current: &ir::Certificate) -> bool 
     rank(candidate) < rank(current)
 }
 
+/// What the `tls` entries of one Ingress come to.
+#[derive(Default)]
+struct IngressTls {
+    /// The hosts of the entries whose certificate loaded.
+    hosts: BTreeSet<String>,
+    problems: Vec<Problem>,
+}
+
+/// Load the certificates an Ingress declares. Only hosts with a *successfully
+/// loaded* cert become HTTPS-enabled (a frontend without a cert can't
+/// handshake).
+fn load_ingress_tls(
+    cfg: &BuildConfig,
+    index: &Index,
+    ingress: &Ingress,
+    certificates: &mut Vec<ClaimedCert>,
+) -> IngressTls {
+    let (namespace, name) = meta_nn(&ingress.metadata.namespace, &ingress.metadata.name);
+    let mut loaded = IngressTls::default();
+    for tls in ingress.spec.iter().flat_map(|s| s.tls.iter().flatten()) {
+        let hosts: Vec<String> = tls.hosts.clone().unwrap_or_default();
+        let Some(secret_name) = &tls.secret_name else {
+            loaded.problems.push(Problem::TlsEntryWithoutSecret);
+            continue;
+        };
+        // No hosts means nothing to derive SNI names from and no rule
+        // host would turn HTTPS: the cert would load with an empty name
+        // set while the Ingress keeps serving plain HTTP — half-applied
+        // material. Report and skip the entry entirely.
+        if hosts.is_empty() {
+            loaded.problems.push(Problem::TlsEntryWithoutHosts {
+                secret: secret_name.clone(),
+            });
+            continue;
+        }
+        match index.secrets.get(&(namespace.clone(), secret_name.clone())) {
+            None => loaded.problems.push(Problem::SecretNotFound {
+                secret: secret_name.clone(),
+            }),
+            Some(secret) => match extract_cert(
+                secret,
+                cfg.bind_for(ExposedProtocol::Https)
+                    .expect("HTTPS is always exposed"),
+                hosts.clone(),
+            ) {
+                Ok(cert) => {
+                    // A host whose name goes to an older claimant's
+                    // certificate stays HTTPS: the name is served, by
+                    // that certificate.
+                    for h in &hosts {
+                        loaded.hosts.insert(h.clone());
+                    }
+                    certificates.push(ClaimedCert {
+                        cert,
+                        secret: secret_name.clone(),
+                        source: CertificateSource::Ingress {
+                            namespace: namespace.clone(),
+                            name: name.clone(),
+                        },
+                    });
+                }
+                Err(reason) => loaded.problems.push(Problem::InvalidCertificate {
+                    secret: secret_name.clone(),
+                    reason,
+                }),
+            },
+        }
+    }
+    loaded
+}
+
+/// Whether an Ingress path, as written, is the HTTP-01 challenge path or lies
+/// under it: where cert-manager's solver Ingress puts the token it serves.
+fn is_acme_challenge(path: Option<&str>) -> bool {
+    path.and_then(|p| p.strip_prefix(ACME_CHALLENGE_PATH))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// Compile all our-class Ingresses (+ resolved deps) into the IR.
 pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
     let index = Index::build(inputs, &cfg.health_check);
@@ -4996,11 +5078,32 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
     let mut results: Vec<IngressResult> = Vec::new();
     let mut referenced: BTreeSet<String> = BTreeSet::new();
 
-    for ingress in &inputs.ingresses {
-        if !is_ours(ingress, cfg) {
-            continue;
-        }
+    // TLS is settled for all of them before any rule: a host one Ingress has a
+    // loaded certificate for is HTTPS-enabled for every Ingress of its
+    // namespace, so a host split over several objects needs one `tls` entry.
+    // Never across namespaces: a tenant's path is not put behind a certificate
+    // its namespace does not hold.
+    let ours: Vec<(&Ingress, IngressTls)> = inputs
+        .ingresses
+        .iter()
+        .filter(|ingress| is_ours(ingress, cfg))
+        .map(|ingress| {
+            let tls = load_ingress_tls(cfg, &index, ingress, &mut certificates);
+            (ingress.as_ref(), tls)
+        })
+        .collect();
+    let mut namespace_tls_hosts: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (ingress, tls) in &ours {
+        let (namespace, _) = meta_nn(&ingress.metadata.namespace, &ingress.metadata.name);
+        namespace_tls_hosts
+            .entry(namespace)
+            .or_default()
+            .extend(tls.hosts.iter().cloned());
+    }
+
+    for (ingress, own_tls) in ours {
         let (namespace, name) = meta_nn(&ingress.metadata.namespace, &ingress.metadata.name);
+        let tls_hosts = &namespace_tls_hosts[&namespace];
         let uid = obj_uid(&ingress.metadata);
         let mut problems: Vec<Problem> = Vec::new();
         let Some(spec) = &ingress.spec else {
@@ -5035,58 +5138,7 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
             .map(|v| !v.trim().eq_ignore_ascii_case("false"))
             .unwrap_or(true);
 
-        // ---- TLS: load certs; only hosts with a *successfully loaded* cert
-        // become HTTPS-enabled (a frontend without a cert can't handshake) ----
-        let mut tls_ready_hosts: BTreeSet<String> = BTreeSet::new();
-        for tls in spec.tls.iter().flatten() {
-            let hosts: Vec<String> = tls.hosts.clone().unwrap_or_default();
-            let Some(secret_name) = &tls.secret_name else {
-                problems.push(Problem::TlsEntryWithoutSecret);
-                continue;
-            };
-            // No hosts means nothing to derive SNI names from and no rule
-            // host would turn HTTPS: the cert would load with an empty name
-            // set while the Ingress keeps serving plain HTTP — half-applied
-            // material. Report and skip the entry entirely.
-            if hosts.is_empty() {
-                problems.push(Problem::TlsEntryWithoutHosts {
-                    secret: secret_name.clone(),
-                });
-                continue;
-            }
-            match index.secrets.get(&(namespace.clone(), secret_name.clone())) {
-                None => problems.push(Problem::SecretNotFound {
-                    secret: secret_name.clone(),
-                }),
-                Some(secret) => match extract_cert(
-                    secret,
-                    cfg.bind_for(ExposedProtocol::Https)
-                        .expect("HTTPS is always exposed"),
-                    hosts.clone(),
-                ) {
-                    Ok(cert) => {
-                        // A host whose name goes to an older claimant's
-                        // certificate stays HTTPS: the name is served, by
-                        // that certificate.
-                        for h in &hosts {
-                            tls_ready_hosts.insert(h.clone());
-                        }
-                        certificates.push(ClaimedCert {
-                            cert,
-                            secret: secret_name.clone(),
-                            source: CertificateSource::Ingress {
-                                namespace: namespace.clone(),
-                                name: name.clone(),
-                            },
-                        });
-                    }
-                    Err(reason) => problems.push(Problem::InvalidCertificate {
-                        secret: secret_name.clone(),
-                        reason,
-                    }),
-                },
-            }
-        }
+        problems.extend(own_tls.problems);
 
         // ---- Rules: clusters + backends + frontends ----
         for rule in spec.rules.iter().flatten() {
@@ -5166,15 +5218,23 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
                             });
                         }
 
-                        let host_has_tls = tls_covers(&tls_ready_hosts, &host);
+                        let host_has_tls = tls_covers(tls_hosts, &host);
+                        // An HTTP-01 solver's Ingress carries no `tls` entry
+                        // and is asked over plain HTTP: the certificate being
+                        // renewed, loaded by another Ingress, must not turn
+                        // its answer into a redirect. A path whose own Ingress
+                        // covers the host redirects as any other.
+                        let answers_challenge = is_acme_challenge(path.path.as_deref())
+                            && !tls_covers(&own_tls.hosts, &host);
                         // An `ImplementationSpecific` regex keeps reading the
                         // target with its query; see `path_only`.
                         let path_only = path_only(&pm, false);
                         // The plain-HTTP frontend redirects to HTTPS when the host
-                        // has a cert and the redirect isn't opted out; otherwise it
-                        // proxies. The redirect wins over the cluster, so keeping
-                        // `cluster_id` set is harmless.
-                        let http_filters = if host_has_tls && ssl_redirect {
+                        // has a cert, the redirect isn't opted out and the path
+                        // answers no challenge (above); otherwise it proxies. The
+                        // redirect wins over the cluster, so keeping `cluster_id`
+                        // set is harmless.
+                        let http_filters = if host_has_tls && ssl_redirect && !answers_challenge {
                             ir::FrontendFilters {
                                 redirect: Some(ir::Redirect {
                                     scheme: Some(ir::Scheme::Https),
