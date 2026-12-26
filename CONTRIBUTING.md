@@ -68,9 +68,9 @@ You need:
 - **Rust 1.95.0 (stable)**, edition 2021. The floor comes from the dependency tree, not from our own
   code — `sozu-command-lib` sets it. No nightly is required — unlike Sōzu, formatting and lints
   run on the stable toolchain.
-- The **devcontainer** ([`.devcontainer`](.devcontainer)) brings the Rust toolchain, Go, and a
-  Kubernetes stack (kubectl/helm/minikube). It does **not** bring `protoc`, `just`, or a docker
-  daemon, so a fresh container needs:
+- **No dev container configuration is shipped**: `.devcontainer` is gitignored, so one you keep
+  there stays local. In a container of your own, check that it has `protoc`, and `crane` (installed
+  with Go) if it has no docker daemon and you run the e2e suites:
 
   ```bash
   sudo apt-get update && sudo apt-get install -y protobuf-compiler   # the update is required
@@ -82,10 +82,11 @@ You need:
 
 ### Running the e2e suites without docker
 
-`ensure_image` in [`scripts/e2e-lib.sh`](scripts/e2e-lib.sh) calls `docker build`, which the
-devcontainer cannot do. [`scripts/build-image-nodocker.sh`](scripts/build-image-nodocker.sh)
-produces the same image with `crane` and prints an `IMAGE`/`DIGEST` pair; exporting those makes
-`ensure_image` skip the docker path and deploy by digest:
+`ensure_image` in [`scripts/e2e-lib.sh`](scripts/e2e-lib.sh) calls `docker build`, which a
+container without a docker daemon cannot do.
+[`scripts/build-image-nodocker.sh`](scripts/build-image-nodocker.sh) produces the same image
+with `crane` and prints an `IMAGE`/`DIGEST` pair; exporting those makes `ensure_image` skip the
+docker path and deploy by digest:
 
 ```bash
 cargo build --release -p sozu-gw-controller
@@ -121,9 +122,10 @@ status. This protocol is verified against a live Sōzu and documented in
 - **Never reimplement the wire format or invent protobuf fields.** Reuse `sozu-command-lib`'s types
   and conversions (e.g. `addr.into()`, never hand-pack an address). If `PROTOCOL.md` and the code
   disagree, that's a bug to file, not a thing to route around.
-- Raw probe notes from reverse-engineering the socket live in [`.scratch/recon/`](.scratch/recon).
-  All of `.scratch/` is research scaffolding, **not part of the shipped product** — don't import
-  from it.
+- The probes behind `PROTOCOL.md` are the examples of
+  [`crates/sozu-agent`](crates/sozu-agent/examples), and their recorded runs are in
+  [`docs/probes/`](docs/probes). `.scratch/` is gitignored, for local research scaffolding: it is
+  **not part of the shipped product** and absent from a fresh clone — don't import from it.
 - For runtime logs, the controller uses `tracing`; turn up verbosity with `RUST_LOG`, e.g.
   `RUST_LOG=sozu_gw_controller=debug,sozu_gw_agent=debug`. Sōzu's own logging is configured in its
   [`config.toml`](deploy/sozu/config.toml).
@@ -182,7 +184,7 @@ beyond a throwaway cluster):
 ```bash
 just e2e            # Ingress + TLS
 just e2e-gateway    # Gateway API + HTTPRoute filters
-just e2e-l4         # raw TCP/UDP listeners
+just e2e-l4-routes  # TCPRoute + UDPRoute
 just e2e-all        # all three, sharing one built image
 ```
 

@@ -1194,8 +1194,9 @@ struct HttpFamilyRoute<'a> {
 /// The HTTP-family names served on each Gateway listener so far, by
 /// `(gateway namespace, gateway name, listener)` and route kind: what a route
 /// of the other kind is arbitrated against ([`kind_conflict`]). A route holds
-/// a listener's names as soon as one of its rules is programmed there, even
-/// one it reads `Accepted: False` on for another rule.
+/// a listener's names as soon as it is `Accepted` there, even when it programs
+/// nothing (its only backend is missing), or one of its rules is programmed
+/// there, even one it reads `Accepted: False` on for another rule.
 type ListenerHolds = BTreeMap<(String, String, String), BTreeMap<RouteKind, KindHolds>>;
 
 /// The hostnames the routes of one kind serve on one listener
@@ -1516,8 +1517,9 @@ fn attach_http_family_route(
         // An accepted route binds to each candidate listener (programmed or
         // not) — count it toward that listener's attachedRoutes, until
         // arbitrating the frontends takes `Accepted` away (`attachments`).
-        // A route whose rules are served there holds its hostnames against a
-        // newer route of the other kind, accepted or not, and keeps them
+        // It holds its hostnames against a newer route of the other kind, even
+        // when it programs nothing (a missing backend), and so does a route
+        // whose rules are served there without being accepted; both keep them
         // whatever arbitration does: a route rejected for one rule (a value
         // this build does not know) leaves its other rules programmed, which
         // a route of the other kind must not be merged with either.

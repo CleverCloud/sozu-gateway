@@ -2,7 +2,7 @@
 # Build and push the controller image WITHOUT docker.
 #
 # The e2e suites call `docker build` (scripts/e2e-lib.sh, `ensure_image`), which
-# the devcontainer cannot do — it has no docker daemon. This appends the freshly
+# a container without a docker daemon cannot do. This appends the freshly
 # built release binary as a layer onto the same base the Dockerfile uses, with
 # the same path, entrypoint and uid, so what runs on the cluster is what the
 # Dockerfile would have produced.

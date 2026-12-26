@@ -5,9 +5,11 @@
 //! to emit Sōzu protobuf commands. This crate depends on neither `kube` nor the
 //! command socket, so it is unit-testable in isolation.
 //!
-//! Listeners are intentionally **not** modelled here: in Phase 1 they are
-//! declared statically in Sōzu's `config.toml` and activated at boot, so the
-//! controller only manages clusters / frontends / backends / certificates.
+//! HTTP and HTTPS listeners are intentionally **not** modelled here: they are
+//! declared statically in Sōzu's `config.toml` and activated at boot. Layer-4
+//! listeners are not a type of their own either, but the controller does manage
+//! them: the Translator adds, activates and removes one TCP or UDP listener per
+//! address the [`L4Frontend`]s name.
 #![forbid(unsafe_code)]
 
 use std::net::SocketAddr;
@@ -147,6 +149,11 @@ pub struct Cluster {
     pub id: String,
     pub load_balancing: LbAlgorithm,
     pub sticky_session: bool,
+    /// Always `false`: an HTTP→HTTPS redirect is a filter of its frontend
+    /// ([`FrontendFilters`]), never a property of the cluster. The field stays
+    /// for the persisted shadow: it has no `#[serde(default)]`, so a controller
+    /// that knows it cannot parse a shadow written without it, and a downgrade
+    /// would lose the baseline that prunes orphans.
     pub https_redirect: bool,
     /// Max simultaneous connections from one source IP to this cluster; `None`
     /// uses Sōzu's global default. This is a connection cap, not an RPS quota.
@@ -618,7 +625,7 @@ mod tests {
     /// The two routers a generated rule must satisfy: Sōzu 2.2.1 runs
     /// `regex::bytes::Regex::new(value).is_match(target)` unanchored, and 2.3.0
     /// and later wrap the value as `\A(?:value)\z` first (47eb07c). The
-    /// shipped data plane is 2.3.6; the unanchored half is kept so a downgrade
+    /// shipped data plane is 2.3.7; the unanchored half is kept so a downgrade
     /// to 2.2.x routes the same. Each pattern is compiled both ways, on the
     /// `regex` version Sōzu builds against, and must give the same answer on
     /// every target — including a remainder that is not valid UTF-8, which

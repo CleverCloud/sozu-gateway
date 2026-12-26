@@ -3004,7 +3004,8 @@ surplus Pods stay `Pending` and `helm upgrade --wait` never completes. That is
 wrong.** `maxSkew: 1` permits an uneven-by-one distribution; it does not demand a
 node per Pod. Tested directly: five replicas on a four-node cluster all reached
 `Running`, spread 2,1,1,1. A Pod that does stay `Pending` under this constraint is
-short of a node for another reason — taints, resources — not short of skew.
+kept off a node for another reason — taints, resources; that node still counts as
+an empty one, so the constraint can then hold the Pod back from the others.
 
 Lowering the count on a smaller cluster is still reasonable, for capacity rather
 than for schedulability:

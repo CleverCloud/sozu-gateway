@@ -84,7 +84,7 @@ The controller is configured entirely through the Helm chart
 
 | Value | Default | Description |
 | ----- | ------- | ----------- |
-| `replicaCount` | `2` | Data-plane replicas. `topologySpreadConstraints` prefers one per node, and per zone where nodes are labelled |
+| `replicaCount` | `2` | Data-plane replicas. `topologySpreadConstraints` spreads them evenly over the nodes (a hard rule: `maxSkew: 1`, `DoNotSchedule`), and, as a preference only, over the zones where nodes are labelled |
 | `gatewayProvisioning.enabled` | `false` | Automatically create dedicated Deployments and Services for owned Gateways; keep the default instance for Ingress. [Configuration and migration](docs/UPGRADING.md#automatic-gateway-instances) |
 | `image.sozu.tag` | the Sōzu release the controller is built against | Must name Sōzu 2.3.4 or later, or the render fails: `helm upgrade --reuse-values` from a chart up to v0.5.0 keeps its 2.1/2.2 tag, so upgrade with `--reset-then-reuse-values` instead (Helm ignores it beside `--reuse-values`). Read before an `@sha256:` digest; a tag naming no version (`latest`, a commit SHA) is not checked. [Details](docs/UPGRADING.md#the-chart-refuses-a-sōzu-image-older-than-234) |
 | `ingressClass.name` | `sozu` | Name of the created `IngressClass`. The chart creates no `GatewayClass`: create one whose `controllerName` is `ingressClass.controllerValue` (`sozu.io/gateway-controller`) |

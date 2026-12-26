@@ -128,8 +128,11 @@ which the controller cannot drive, so the chart refuses to render it
 A new version bumps both the controller image and the bundled Sōzu version together (they are
 released as a matched pair, because the controller speaks Sōzu's command protocol through a pinned
 `sozu-command-lib`). The chart rolls Pods with `maxUnavailable=0` and defaults to two replicas, which it
-prefers to spread one per node, so the LoadBalancer path stays gap-free during a
-data-plane bump.
+spreads evenly over the nodes, so the LoadBalancer path stays gap-free during a
+data-plane bump. That spread is a hard rule (`topologySpreadConstraints` with `maxSkew: 1` and
+`DoNotSchedule`): replicas beyond the node count stack evenly, but a Pod can stay `Pending` when
+the node it should go to cannot take it, such as a tainted or cordoned one, which still counts
+as an empty node.
 
 ## Uninstall
 

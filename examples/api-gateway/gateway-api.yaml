@@ -84,7 +84,7 @@ spec:
             type: PathPrefix
             value: /
       # Phase 3 filters: inject a request header (echoed back by whoami) and a
-      # response header. Sōzu has no header "append", so `add` is applied as set.
+      # response header. `set` replaces the header; `add` would append a value.
       filters:
         - type: RequestHeaderModifier
           requestHeaderModifier:
