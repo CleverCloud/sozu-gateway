@@ -38,6 +38,8 @@ crane mutate "$IMAGE" \
   -t "$IMAGE" >/dev/null
 
 DIGEST="$(crane digest "$IMAGE")"
-echo "IMAGE=$IMAGE"
-echo "DIGEST=$DIGEST"
+# `export`, so that eval-ing these two lines reaches the e2e scripts, which run as
+# child processes. They must stay the last two lines printed.
+echo "export IMAGE=$IMAGE"
+echo "export DIGEST=$DIGEST"
 rm -rf "$WORK"
