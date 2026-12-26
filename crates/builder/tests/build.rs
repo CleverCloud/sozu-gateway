@@ -472,10 +472,10 @@ fn path_types_map_correctly() {
 /// An Ingress `Prefix`/`Exact` path compiled to a regex is matched against
 /// the request path alone (`REGEX_PATH`), which accepts the same requests
 /// with the same pattern; the root prefix is Sōzu's own `Prefix "/"`, an
-/// `ImplementationSpecific` regex keeps reading the target with its query,
-/// and so does a literal `?`, which a path alone never holds. Every frontend
-/// of a path says the same, the HTTPS one and the HTTP redirect to it
-/// included.
+/// `ImplementationSpecific` regex keeps reading the target with its query (one
+/// without a regex operator is a `Prefix` here too), and so does a literal
+/// `?`, which a path alone never holds. Every frontend of a path says the
+/// same, the HTTPS one and the HTTP redirect to it included.
 #[test]
 fn ingress_paths_are_read_without_the_query_but_regexes_and_literal_queries() {
     use sozu_command_lib::proto::command::{request::RequestType, PathRuleKind};
@@ -499,6 +499,8 @@ fn ingress_paths_are_read_without_the_query_but_regexes_and_literal_queries() {
                     path("/a?b", "Exact"),
                     path("/p?x", "Prefix"),
                     path("/re.*", "ImplementationSpecific"),
+                    path("/my-app", "ImplementationSpecific"),
+                    path("/v1.0", "ImplementationSpecific"),
                 ]}
             }]
         }
@@ -517,7 +519,7 @@ fn ingress_paths_are_read_without_the_query_but_regexes_and_literal_queries() {
         ir::PathMatch::Prefix(p) | ir::PathMatch::Exact(p) => !p.contains('?'),
         ir::PathMatch::Regex(_) => false,
     };
-    assert_eq!(out.ir.frontends.len(), 14, "{:?}", out.ir.frontends);
+    assert_eq!(out.ir.frontends.len(), 18, "{:?}", out.ir.frontends);
     for f in &out.ir.frontends {
         assert_eq!(f.path_only, expected(&f.path), "{f:?}");
     }
@@ -543,8 +545,262 @@ fn ingress_paths_are_read_without_the_query_but_regexes_and_literal_queries() {
             ("^/a\\?b(?:\\?(?-u:.*))?$".to_string(), r),
             ("^/p\\?x(?:[/?](?-u:.*))?$".to_string(), r),
             ("/re.*".to_string(), r),
+            ("^/my-app(?:[/?](?-u:.*))?$".to_string(), q),
+            ("^/v1\\.0(?:[/?](?-u:.*))?$".to_string(), q),
         ])
     );
+}
+
+/// An Ingress with one path per `(path, pathType)`, all on
+/// `app.example.com`; a `None` path is absent, not empty.
+fn ingress_with_paths(paths: &[(Option<&str>, &str)]) -> Ingress {
+    let paths: Vec<_> = paths
+        .iter()
+        .map(|(path, path_type)| {
+            let mut entry = json!({ "pathType": path_type,
+                "backend": { "service": { "name": "web", "port": { "number": 80 } } } });
+            if let Some(path) = path {
+                entry["path"] = json!(path);
+            }
+            entry
+        })
+        .collect();
+    from_json(json!({
+        "apiVersion": "networking.k8s.io/v1", "kind": "Ingress",
+        "metadata": { "name": "paths", "namespace": "demo" },
+        "spec": {
+            "ingressClassName": "sozu",
+            "rules": [{ "host": "app.example.com", "http": { "paths": paths } }]
+        }
+    }))
+}
+
+fn build_ingress(ingress: Ingress) -> sozu_gw_builder::BuildOutput {
+    build(
+        &BuildConfig::default(),
+        &Inputs {
+            ingresses: arcs(vec![ingress]),
+            services: arcs(vec![web_service()]),
+            endpointslices: arcs(vec![web_slice()]),
+            ..Default::default()
+        },
+    )
+}
+
+/// Whether Sōzu's router takes a request `target` with the rule this frontend
+/// compiles to: a raw prefix, or a regex spanning the whole target (`REGEX`)
+/// or the path up to its first `?` (`REGEX_PATH`).
+fn rule_takes(frontend: &ir::Frontend, target: &str) -> bool {
+    let spans = |pattern: &str, subject: &str| {
+        regex::bytes::Regex::new(&format!("\\A(?:{pattern})\\z"))
+            .expect("an admitted pattern compiles")
+            .is_match(subject.as_bytes())
+    };
+    match frontend.sozu_rule() {
+        ir::SozuPathRule::Prefix(prefix) => target.starts_with(&prefix),
+        ir::SozuPathRule::Regex(pattern) => spans(&pattern, target),
+        ir::SozuPathRule::RegexPath(pattern) => {
+            spans(&pattern, target.split('?').next().unwrap_or_default())
+        }
+    }
+}
+
+/// `ImplementationSpecific` paths that are plain text to the builder: real
+/// paths hold hyphens, dots and other punctuation, none of it a pattern.
+const PLAIN_PATHS: [&str; 10] = [
+    "/app",
+    "/app/v1",
+    "/my-app",
+    "/v1.0",
+    "/index.html",
+    "/.well-known/acme-challenge/tok-en_1",
+    "/a~b",
+    "/a&b",
+    "/a#b",
+    "/a%20b:c@d=e,f;g!h'i",
+];
+
+/// An `ImplementationSpecific` path without a regex operator builds what
+/// `pathType: Prefix` builds for it, whole IR included (trailing slash,
+/// `path_only`).
+#[test]
+fn an_implementation_specific_path_without_a_regex_operator_is_a_prefix() {
+    let root = [(None, "/"), (Some(""), "/"), (Some("/"), "/")];
+    let plain = PLAIN_PATHS.map(|path| (Some(path), path));
+    let slashed = [(Some("/app/"), "/app"), (Some("/my-app/"), "/my-app")];
+    for (path, prefix) in root.into_iter().chain(plain).chain(slashed) {
+        let out = build_ingress(ingress_with_paths(&[(path, "ImplementationSpecific")]));
+        assert!(out.results[0].problems.is_empty(), "{:?}", out.results[0]);
+        assert_eq!(out.ir.frontends.len(), 1, "{path:?}");
+        assert_eq!(
+            out.ir.frontends[0].path,
+            ir::PathMatch::Prefix(prefix.to_string()),
+            "{path:?}"
+        );
+        let explicit = build_ingress(ingress_with_paths(&[(path, "Prefix")]));
+        assert_eq!(out.ir, explicit.ir, "{path:?}");
+    }
+}
+
+/// Each regex operator, alone in an otherwise plain path, makes it the regex
+/// its author wrote, read with the query. The ones that do not compile there
+/// are reported, never read as text. A dot beside an operator is part of the
+/// pattern.
+#[test]
+fn an_implementation_specific_path_with_a_regex_operator_is_a_regex() {
+    let build_one = |path: &str| {
+        build_ingress(ingress_with_paths(&[(
+            Some(path),
+            "ImplementationSpecific",
+        )]))
+    };
+    for path in [
+        "/a\\b",
+        "/a^b",
+        "/a$b",
+        "/a|b",
+        "/a?b",
+        "/a*b",
+        "/a+b",
+        "/a]b",
+        "/a}b",
+        "/(app|api)",
+        "/[ab]",
+        "/a{2}",
+        "/v1.0/.*",
+        "/my-app.+",
+        "/v1.?",
+    ] {
+        let out = build_one(path);
+        assert!(out.results[0].problems.is_empty(), "{:?}", out.results[0]);
+        assert_eq!(out.ir.frontends.len(), 1, "{path}");
+        let frontend = &out.ir.frontends[0];
+        assert_eq!(frontend.path, ir::PathMatch::Regex(path.to_string()));
+        assert!(!frontend.path_only, "{path}");
+    }
+    for broken in ["/a(b", "/a)b", "/a[b", "/a{b"] {
+        let out = build_one(broken);
+        assert!(out.ir.frontends.is_empty(), "{:?}", out.ir.frontends);
+        assert!(
+            matches!(
+                &out.results[0].problems[..],
+                [Problem::InvalidPathRegex { path, .. }] if path == broken
+            ),
+            "{:?}",
+            out.results[0].problems
+        );
+    }
+}
+
+/// The Ingress `helm create` scaffolds, as many published charts carry it: one
+/// `path: /` with `pathType: ImplementationSpecific`, written to serve the
+/// whole site.
+#[test]
+fn the_helm_create_ingress_serves_the_whole_site() {
+    let out = build_ingress(from_json(json!({
+        "apiVersion": "networking.k8s.io/v1", "kind": "Ingress",
+        "metadata": {
+            "name": "web-demo", "namespace": "demo",
+            "labels": {
+                "helm.sh/chart": "demo-0.1.0",
+                "app.kubernetes.io/name": "demo",
+                "app.kubernetes.io/instance": "web",
+                "app.kubernetes.io/version": "1.16.0",
+                "app.kubernetes.io/managed-by": "Helm"
+            }
+        },
+        "spec": {
+            "ingressClassName": "sozu",
+            "rules": [{
+                "host": "chart-example.local",
+                "http": { "paths": [
+                    { "path": "/", "pathType": "ImplementationSpecific",
+                      "backend": { "service": { "name": "web", "port": { "number": 80 } } } }
+                ]}
+            }]
+        }
+    })));
+    assert!(out.results[0].problems.is_empty(), "{:?}", out.results[0]);
+    let [frontend] = &out.ir.frontends[..] else {
+        panic!("one frontend expected: {:?}", out.ir.frontends);
+    };
+    assert_eq!(frontend.cluster_id.as_deref(), Some("demo.web.80"));
+    for target in ["/", "/?x=1", "/login", "/static/app.js", "/index.html"] {
+        assert!(rule_takes(frontend, target), "{target}: {frontend:?}");
+    }
+}
+
+/// Below the root, the boundaries are `Prefix`'s own: sub-paths and queries,
+/// never a longer word nor the path further down a target. A dot is a dot.
+#[test]
+fn a_plain_implementation_specific_path_matches_on_element_boundaries() {
+    for path in PLAIN_PATHS {
+        let out = build_ingress(ingress_with_paths(&[(
+            Some(path),
+            "ImplementationSpecific",
+        )]));
+        let frontend = &out.ir.frontends[0];
+        for tail in ["", "/", "?x=1", "/login", "/login?x=1"] {
+            let target = format!("{path}{tail}");
+            assert!(rule_takes(frontend, &target), "{target}");
+        }
+        for target in ["/".to_string(), format!("{path}le"), format!("/x{path}")] {
+            assert!(!rule_takes(frontend, &target), "{target}");
+        }
+        if path.contains('.') {
+            let target = path.replace('.', "x");
+            assert!(!rule_takes(frontend, &target), "{target}");
+        }
+    }
+}
+
+/// One route whichever of the two types spells it: folded when both lead to
+/// one Service, arbitrated and reported when they do not.
+#[test]
+fn a_plain_implementation_specific_path_and_a_prefix_are_one_route() {
+    for path in ["/app", "/my-app", "/v1.0"] {
+        let slashed = format!("{path}/");
+        let out = build_ingress(ingress_with_paths(&[
+            (Some(path), "Prefix"),
+            (Some(&slashed), "ImplementationSpecific"),
+        ]));
+        assert_eq!(out.ir.frontends.len(), 1, "{:?}", out.ir.frontends);
+        assert!(out.results[0].problems.is_empty(), "{:?}", out.results[0]);
+
+        let (svc_a, slice_a) = web_service_in("aaa");
+        let (svc_b, slice_b) = web_service_in("bbb");
+        let owned = |namespace: &str, path_type: &str| {
+            let mut ingress = ingress_with_paths(&[(Some(path), path_type)]);
+            ingress.metadata.namespace = Some(namespace.to_string());
+            ingress
+        };
+        let out = build(
+            &BuildConfig::default(),
+            &Inputs {
+                ingresses: arcs(vec![
+                    owned("bbb", "ImplementationSpecific"),
+                    owned("aaa", "Prefix"),
+                ]),
+                services: arcs(vec![svc_a, svc_b]),
+                endpointslices: arcs(vec![slice_a, slice_b]),
+                ..Default::default()
+            },
+        );
+        assert_eq!(out.ir.frontends.len(), 1, "{:?}", out.ir.frontends);
+        let loser = out
+            .results
+            .iter()
+            .find(|r| r.namespace == "bbb")
+            .expect("bbb result");
+        assert!(
+            matches!(
+                loser.problems.as_slice(),
+                [Problem::RouteCollision { winner, key_only: false, kind_twin: false, .. }]
+                    if winner == "aaa.web.80"
+            ),
+            "{loser:?}"
+        );
+    }
 }
 
 /// Ingress with two `ImplementationSpecific` (regex) paths on one host.

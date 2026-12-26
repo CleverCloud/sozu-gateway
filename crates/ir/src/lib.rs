@@ -38,7 +38,9 @@ pub enum PathMatch {
     Prefix(String),
     /// `pathType: Exact`
     Exact(String),
-    /// `pathType: ImplementationSpecific` → regex
+    /// `pathType: ImplementationSpecific` holding a regex operator
+    /// (without one the builder reads it as a [`PathMatch::Prefix`]), or an
+    /// HTTPRoute `RegularExpression`
     Regex(String),
 }
 

@@ -4,6 +4,76 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## A plain `ImplementationSpecific` path is a prefix
+
+An Ingress path with `pathType: ImplementationSpecific` and no regex
+operator is now read as `pathType: Prefix` of the same path. It used to be
+handed to Sōzu as a regex, which Sōzu anchors at both ends since 2.3.0: the
+`path: /` that `helm create` scaffolds under this type, and that many published
+charts carry, served the exact target `/` and answered `404` to everything
+else, `/?x=1` included, without an Event. On Sōzu 2.2.1, which the v0.5.0 chart
+deploys, regexes were not anchored and that same rule served the whole site; it
+does again.
+
+A path is plain when it holds none of ``\ ^ $ | ? * + ( ) [ ] { }``: `/my-app`,
+`/index.html` and `/.well-known/acme-challenge/token` are. Any other
+`ImplementationSpecific` path stays the anchored regex it was. What changes for
+a plain one:
+
+- **It serves its sub-paths and query strings.** `/app` covers `/app/login` and
+  `/app?x=1`, never `/apple`, and `/app/` is the same path as `/app`. If you
+  relied on the anchored regex to serve `/app` alone, write `pathType: Exact`,
+  which also takes a query string. On a rule with a host, requests under such a
+  path that used to reach that host's `/`, or a wildcard host covering it, now
+  stay with it.
+- **A `.` in it is a dot.** `/v1.0` also matched `/v1x0`, any character in the
+  dot's place, and no longer does. A `.` alone does not make a path a regex; a
+  pattern that wants any character there writes `[^/]`, `.+` or `.*`, which hold
+  an operator.
+- **Beside an overlapping path, the more specific one does not always win**, as
+  between two explicit `Prefix` paths already. The anchored regex `/app` left
+  `/app/v1/x` to a `Prefix` `/app/v1`; both now match it, and Sōzu picks by the
+  order it was given them, not by length
+  ([#80](https://github.com/CleverCloud/sozu-gateway/issues/80)): on a host the
+  last one added, except that `/` there never takes a longer path's requests; on
+  a rule without a host the first one added, `/` included. Paths added together,
+  as in a fresh Pod, go in the alphabetical order of the
+  `namespace.service.port` they lead to; a path added later goes after those
+  Sōzu holds. So whether `/app` or `/app/v1` answers `/app/v1/x` can depend on
+  the names of their Services (measured on 2.3.7, in both orders). If two such
+  paths lead to different Services, write `pathType: Exact` on the shorter one
+  when it should serve nothing below itself, which leaves the longer one its
+  requests whatever the order, or put them on separate hosts.
+- **It is narrower than on 2.2.1**, where the unanchored `/app` also matched
+  `/apple` and `/x/app`.
+- **It is one route with the `Prefix` of the same path**, on an Ingress or an
+  HTTPRoute of the same host. To different Services, the oldest claimant keeps
+  it and the other is reported `RouteCollision`; they used to be two routes.
+  Conversely, an HTTPRoute `RegularExpression` of the same text (`/app`) no
+  longer contends with it: both are programmed, and which of them serves the
+  path `/app` itself is the order Sōzu holds them in
+  ([#80](https://github.com/CleverCloud/sozu-gateway/issues/80)).
+
+To list the paths that change:
+
+```sh
+kubectl get ingress -A -o json | jq -r '.items[]
+  | . as $i | .spec.rules[]? | .host as $h | .http.paths[]?
+  | select(.pathType == "ImplementationSpecific")
+  | select((.path // "/") | test("[\\\\^$|?*+()\\[\\]{}]") | not)
+  | "\($i.metadata.namespace)/\($i.metadata.name) \($h // "*")\(.path // "/")"'
+```
+
+Look for overlapping paths, as above, **before** upgrading: no way of rolling
+out settles which one wins. Rolling the Pods, which a chart upgrade does, adds
+every path together, in the order of the Services' names. A controller restarted
+alone, over a Sōzu still holding the old rules, replaces them on its first
+reconcile and so adds the plain paths after the others. Nothing to do for a
+downgrade beyond the [usual procedure](#downgrading-the-controller): the older
+build reads these paths as anchored regexes again.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The
@@ -2048,9 +2118,11 @@ upgrade.
 as `\A(?:…)\z` and matches it against the whole request target, query string
 included (upstream 47eb07c). The rules the controller generates for `Prefix` and
 `Exact` were already full-span and route as before. An `ImplementationSpecific`
-path or HTTPRoute `RegularExpression` written as a substring or a suffix changes
-meaning — measured on 2.3.2: `/api/v[0-9]+` no longer matches `/api/v1/x` or
-`/api/v1?q=1`, `\.js$` matches nothing, `/q` no longer matches `/q?x=1`. Rewrite
+path holding a regex operator ([without one it is a
+prefix](#a-plain-implementationspecific-path-is-a-prefix)) or HTTPRoute
+`RegularExpression` written as a substring or a suffix changes meaning —
+measured on 2.3.2: `/api/v[0-9]+` no longer matches `/api/v1/x` nor, on an
+Ingress, `/api/v1?q=1`, and `\.js$` matches nothing. Rewrite
 them full-span as the [path-rule entry](#path-rules-are-written-for-sōzu-23s-anchored-router-as-well-as-221)
 below shows. A pattern that compiles bare but not once wrapped — an `(?x)`
 comment that swallows the closing group, nesting within two levels of the
@@ -2472,8 +2544,10 @@ is issued in the new spelling, finds nothing, and is tolerated as already
 gone, leaving the old rule serving. A fresh Sōzu starts clean.
 
 **User regexes are handed to Sōzu verbatim and change meaning with it.** An
-`ImplementationSpecific` path or an HTTPRoute `RegularExpression` match written
-for 2.2.1 as `/api` (substring) or `\.js$` (suffix) stops matching on 2.3.
+`ImplementationSpecific` path holding a regex operator ([without one it is
+a prefix](#a-plain-implementationspecific-path-is-a-prefix)) or an HTTPRoute
+`RegularExpression` match written for 2.2.1 as `/api/v[0-9]+` (substring) or
+`\.js$` (suffix) stops matching on 2.3.
 Full-span patterns — `^/api(?:[/?](?-u:.*))?$`,
 `^(?-u:.*)\.js(?:\?(?-u:.*))?$` — behave identically on both; `(?-u:.*)` rather
 than `.*` so a remainder that is not valid UTF-8 reads the same both ways too.
