@@ -46,6 +46,7 @@ fn cluster(id: &str) -> ir::Cluster {
         retry_after: None,
         http2: false,
         health_check: None,
+        expect_proxy: false,
     }
 }
 
@@ -428,7 +429,10 @@ fn holds(state: &ConfigState) -> BTreeSet<String> {
         }
     }
     for (address, listener) in &state.tcp_listeners {
-        out.insert(format!("tcp listener {address} active={}", listener.active));
+        out.insert(format!(
+            "tcp listener {address} active={} expect_proxy={}",
+            listener.active, listener.expect_proxy
+        ));
     }
     for (address, listener) in &state.udp_listeners {
         out.insert(format!("udp listener {address} active={}", listener.active));
@@ -564,6 +568,30 @@ fn layer4_move() -> Case {
     third.l4_frontends.clear();
     Case {
         name: "layer-4 move",
+        previous,
+        desired,
+        third,
+    }
+}
+
+/// A TCP port starts expecting the PROXY protocol: its listener is patched in
+/// place and its route moves to a cluster carrying the setting. `third`
+/// deletes the route.
+fn proxy_protocol_switch() -> Case {
+    let mut previous = applied();
+    previous.clusters.push(cluster("z"));
+    previous.backends.push(backend("z", "10.0.2.1:5432"));
+    previous.l4_frontends = vec![l4(ir::L4Protocol::Tcp, 5432, "z")];
+    let mut desired = without_cluster(&previous, "z");
+    let third = desired.clone();
+    desired.clusters.push(ir::Cluster {
+        expect_proxy: true,
+        ..cluster("z/proxy")
+    });
+    desired.backends.push(backend("z/proxy", "10.0.2.1:5432"));
+    desired.l4_frontends = vec![l4(ir::L4Protocol::Tcp, 5432, "z/proxy")];
+    Case {
+        name: "PROXY protocol switch",
         previous,
         desired,
         third,
@@ -1641,6 +1669,7 @@ fn wherever_a_batch_stops_the_adopted_baseline_converges() {
         cluster_removal(),
         certificate_rotation(),
         layer4_move(),
+        proxy_protocol_switch(),
         mixed(),
         udp_affinity(),
         header_matches(),

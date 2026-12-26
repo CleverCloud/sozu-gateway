@@ -210,6 +210,16 @@ rbac:
 #           arbitrate with, so it names its owner rather than letting two
 #           Gateways race for it. HTTP/HTTPS multiplex on hostname and stay
 #           shared.
+#   proxyProtocol — optional, false by default, never on UDP: `true` when the
+#           load balancer in front opens every connection with a PROXY protocol
+#           **v2** header, the way to learn client addresses from one that does
+#           not preserve them. Sōzu then takes the client address from the
+#           header (X-Forwarded-For, per-IP caps, access logs) and closes any
+#           connection without one, or with a v1 (text) one. The header is not
+#           authenticated: whoever reaches the port without going through that
+#           load balancer can claim any address, so restrict who can. Turn it
+#           on here and at the load balancer together. See docs/features.md,
+#           "PROXY protocol".
 #
 # Multiple HTTP/HTTPS entries are supported. Each is declared in Sōzu at boot;
 # changing the table rolls the Pods. Gateway API selects (protocol, port), while
@@ -329,8 +339,9 @@ sozu:
   # cluster's cap into a silent per-source flow cap counting every client port
   # as a flow, so the controller sends none there. 0 is
   # unlimited and Sōzu's own default. The IP is the client's only while the
-  # Service preserves it (`externalTrafficPolicy: Local`, below); under
-  # `Cluster` clients arrive as node IPs and share one budget.
+  # Service preserves it (`externalTrafficPolicy: Local`, below) or the load
+  # balancer sends it (`proxyProtocol` on the `exposure` entry); otherwise, under
+  # `Cluster`, clients arrive as node IPs and share one budget.
   # An HTTP request over the cap is answered 429 and Sōzu counts it per Service
   # port, so these rejections show in /metrics only with metrics.perCluster:
   # true, or in the access logs; a TCPRoute session over the cap is closed

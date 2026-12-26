@@ -691,6 +691,7 @@ fn main() -> Result<()> {
             protocol: ExposedProtocol::Http,
             transport: None,
             owner: None,
+            proxy_protocol: false,
         })
         .collect();
     exposure.push(ExposedPort {
@@ -700,6 +701,7 @@ fn main() -> Result<()> {
         protocol: ExposedProtocol::Https,
         transport: None,
         owner: None,
+        proxy_protocol: false,
     });
     let config = BuildConfig {
         controller_name: "sozu.io/gateway-controller".to_string(),

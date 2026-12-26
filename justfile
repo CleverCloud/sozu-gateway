@@ -205,6 +205,15 @@ chart-lint:
     ! helm template {{HELM_RELEASE}} {{CHART}} --set-json 'exposure=[{"name":"https","port":443,"bind":8443,"protocol":"HTTPS","transport":"TCP"}]' > /dev/null 2>&1
     ! helm template {{HELM_RELEASE}} {{CHART}} --set-json 'exposure=[{"name":"http","port":80,"bind":8080,"protocol":"HTTP","transport":"TCP"}]' > /dev/null 2>&1
     helm template {{HELM_RELEASE}} {{CHART}} -f {{CHART}}/ci/multiple-listeners.yaml --show-only templates/configmap.yaml | python3 scripts/check-listener-config.py
+    # The PROXY protocol is off unless an entry asks for it (the fixture above
+    # checks it per listener). A layer-4 entry carries it to the controller,
+    # which creates that listener; UDP has no such header, and a quoted "false"
+    # would read as true.
+    ! helm template {{HELM_RELEASE}} {{CHART}} | grep -qE 'expect_proxy|proxyProtocol'
+    helm template {{HELM_RELEASE}} {{CHART}} --set-json 'exposure=[{"name":"http","port":80,"bind":8080,"protocol":"HTTP","proxyProtocol":false},{"name":"https","port":443,"bind":8443,"protocol":"HTTPS"},{"name":"pg","port":5432,"bind":5432,"protocol":"TCP","proxyProtocol":true}]' | grep -A1 SOZU_GW_EXPOSURE | grep -q 'pg.*proxyProtocol.*true'
+    ! helm template {{HELM_RELEASE}} {{CHART}} --set-json 'exposure=[{"name":"http","port":80,"bind":8080,"protocol":"HTTP","proxyProtocol":false},{"name":"https","port":443,"bind":8443,"protocol":"HTTPS"},{"name":"pg","port":5432,"bind":5432,"protocol":"TCP","proxyProtocol":true}]' | grep -q expect_proxy
+    helm template {{HELM_RELEASE}} {{CHART}} --set-json 'exposure=[{"name":"http","port":80,"bind":8080,"protocol":"HTTP"},{"name":"https","port":443,"bind":8443,"protocol":"HTTPS"},{"name":"dns","port":5353,"bind":5353,"protocol":"UDP","transport":"UDP","proxyProtocol":true}]' 2>&1 | grep -q 'sets proxyProtocol on a UDP listener'
+    helm template {{HELM_RELEASE}} {{CHART}} --set-json 'exposure=[{"name":"http","port":80,"bind":8080,"protocol":"HTTP","proxyProtocol":"false"},{"name":"https","port":443,"bind":8443,"protocol":"HTTPS"}]' 2>&1 | grep -q 'proxyProtocol must be true or false'
     helm template {{HELM_RELEASE}} {{CHART}} --set image.controller.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000 > /dev/null
 
     # Provisioning renders, their inheritance and every rejected option (with

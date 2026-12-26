@@ -114,6 +114,12 @@ pub struct ExposedPort {
     /// letting two Gateways race for it.
     #[serde(default)]
     pub owner: Option<String>,
+    /// The load balancer in front of this port opens every connection with a
+    /// PROXY protocol v2 header, and Sōzu takes the client address from it.
+    /// The chart renders it into Sōzu's config for an HTTP or HTTPS entry; on
+    /// a TCP one the builder carries it into the IR.
+    #[serde(default, rename = "proxyProtocol")]
+    pub proxy_protocol: bool,
 }
 
 /// The exposed ports and class identity the build is parameterised over.
@@ -333,6 +339,24 @@ impl BuildConfig {
         self.exposure.iter().map(|e| e.bind).collect()
     }
 
+    /// Whether the TCP listener at `listener` expects the PROXY protocol.
+    pub(crate) fn tcp_expects_proxy(&self, listener: SocketAddr) -> bool {
+        self.exposure.iter().any(|e| {
+            e.proxy_protocol
+                && e.protocol == ExposedProtocol::Tcp
+                && Self::bind_addr(e.bind) == listener
+        })
+    }
+
+    /// The first entry asking for the PROXY protocol on a listener Sōzu does
+    /// not read it on: only its HTTP, HTTPS and TCP listeners do. Ignoring the
+    /// flag would forward the header as payload, so it is refused.
+    pub fn unsupported_proxy_protocol(&self) -> Option<&ExposedPort> {
+        self.exposure.iter().find(|e| {
+            e.proxy_protocol && matches!(e.protocol, ExposedProtocol::Udp | ExposedProtocol::Tls)
+        })
+    }
+
     /// Pairs of entries that would land on the same bind address.
     ///
     /// The check that matters is on `bind`, not on the advertised
@@ -367,6 +391,7 @@ impl Default for BuildConfig {
                     protocol: ExposedProtocol::Http,
                     transport: None,
                     owner: None,
+                    proxy_protocol: false,
                 },
                 ExposedPort {
                     name: "https".to_string(),
@@ -375,6 +400,7 @@ impl Default for BuildConfig {
                     protocol: ExposedProtocol::Https,
                     transport: None,
                     owner: None,
+                    proxy_protocol: false,
                 },
             ],
             health_check: HealthCheckDefault::default(),
@@ -2940,6 +2966,7 @@ pub(crate) fn add_service_route_as(
         // layer-4 route ignores `appProtocol`.
         http2: false,
         health_check,
+        expect_proxy: false,
     });
     let backend_ids: Vec<String> = addrs
         .iter()

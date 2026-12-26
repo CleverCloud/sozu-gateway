@@ -370,6 +370,7 @@ fn the_builder_admits_exactly_the_checks_sozu_accepts_from_the_translator() {
                 retry_after: None,
                 http2: false,
                 health_check: Some(check.clone()),
+                expect_proxy: false,
             }],
             ..Default::default()
         };
@@ -659,6 +660,7 @@ fn l4_config(default_on: bool) -> BuildConfig {
             protocol,
             transport: Some(transport.to_string()),
             owner: None,
+            proxy_protocol: false,
         });
     }
     cfg

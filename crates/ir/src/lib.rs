@@ -172,6 +172,21 @@ pub struct Cluster {
     /// that carries one ignores the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_check: Option<HealthCheck>,
+    /// The TCP listeners routing here expect a PROXY protocol v2 header ahead
+    /// of the client's bytes. On a plain TCP listener Sōzu reads the header
+    /// because of the *cluster* it routes to (`Cluster.proxy_protocol`), not
+    /// of the listener's own `expect_proxy`, which it consults only with SNI
+    /// routes (2.3.7 `lib/src/tcp.rs`, `create_session`): without it the raw
+    /// header would reach the backend. The translator sets both from this one
+    /// field, so they cannot disagree, and the builder gives such listeners a
+    /// cluster of their own, so a Service port also reached without the header
+    /// is unaffected.
+    ///
+    /// Skipped when `false`, so a cluster that does not set it serialises
+    /// exactly as before; an older controller reading a shadow that carries
+    /// it ignores the field (see `docs/UPGRADING.md`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub expect_proxy: bool,
 }
 
 /// A TCP-connect health check (Sōzu 2.3's `HEALTH_CHECK_MODE_TCP`): a backend

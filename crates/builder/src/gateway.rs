@@ -1112,6 +1112,7 @@ pub(crate) fn build_gateway(
     // resolver, same Gateway admission rules; the port conflicts they can
     // create are settled inside, never left to the translator.
     let (l4_frontends, l4_carriers) = attach_l4_routes(
+        cfg,
         inputs,
         index,
         clusters,
@@ -4422,9 +4423,10 @@ pub(crate) struct L4Carrier {
     pub(crate) protocol: ir::L4Protocol,
     pub(crate) cluster_id: String,
     /// The Service ports the carrier forwards to, as the ids of their own
-    /// clusters: `cluster_id` itself for a single reference; for a weighted
-    /// rule, whose cluster is the route's own, the ports of its references
-    /// with a positive weight ([`weighted::Plan::port_clusters()`]).
+    /// clusters: `cluster_id` itself for a single reference (without the
+    /// suffix [`proxy_cluster_id`] adds); for a weighted rule, whose cluster
+    /// is the route's own, the ports of its references with a positive weight
+    /// ([`weighted::Plan::port_clusters()`]).
     pub(crate) port_clusters: Vec<String>,
     /// `namespace/name` of the backend Service.
     pub(crate) service: String,
@@ -4600,6 +4602,7 @@ fn resolve_l4_backend(
 /// the winner would follow cache iteration order and flip between reconciles.
 #[allow(clippy::too_many_arguments)]
 fn attach_l4_routes(
+    cfg: &BuildConfig,
     inputs: &Inputs,
     index: &Index,
     clusters: &mut BTreeMap<String, ir::Cluster>,
@@ -4609,6 +4612,8 @@ fn attach_l4_routes(
     routes: &mut Vec<RouteResult>,
     attached: &mut BTreeMap<(String, String, String), i32>,
 ) -> (Vec<ir::L4Frontend>, Vec<L4Carrier>) {
+    // What the Ingresses and the HTTP-family routes, built before, proxy to.
+    let http_clusters: BTreeSet<String> = clusters.keys().cloned().collect();
     let mut views: Vec<L4RouteView> = Vec::new();
     views.extend(inputs.tcp_routes.iter().map(|r| L4RouteView::of_tcp(r)));
     views.extend(inputs.udp_routes.iter().map(|r| L4RouteView::of_udp(r)));
@@ -4823,6 +4828,8 @@ fn attach_l4_routes(
         backends,
         routes,
     );
+    let expecting =
+        split_proxy_clusters(cfg, &http_clusters, clusters, backends, &mut l4_frontends);
     let carriers = routing
         .into_iter()
         .filter_map(|i| {
@@ -4832,6 +4839,11 @@ fn attach_l4_routes(
                 .get(&cluster_id)
                 .cloned()
                 .unwrap_or_else(|| vec![cluster_id.clone()]);
+            let cluster_id = if expecting.contains(&(claim.protocol, claim.listener)) {
+                proxy_cluster_id(&cluster_id)
+            } else {
+                cluster_id
+            };
             Some(L4Carrier {
                 protocol: claim.protocol,
                 cluster_id,
@@ -4845,6 +4857,72 @@ fn attach_l4_routes(
         })
         .collect();
     (l4_frontends, carriers)
+}
+
+/// The id of the copy of a cluster that TCP listeners expecting the PROXY
+/// protocol route to. No other cluster id ends that way: a Service port's
+/// holds no `/`, and a weighted rule's exactly two, with a route name, which
+/// cannot hold one, last.
+fn proxy_cluster_id(cluster_id: &str) -> String {
+    format!("{cluster_id}/proxy")
+}
+
+/// Give every TCP frontend on a listener expecting the PROXY protocol a
+/// cluster of its own, and return those listeners' sockets.
+///
+/// Sōzu takes the setting from the cluster ([`ir::Cluster::expect_proxy`]),
+/// while one Service port, or one weighted rule attached to several
+/// listeners, is one cluster whatever listener reaches it. Set there, it
+/// would make Sōzu wait for a header that the clients of the other listeners
+/// never send. So the cluster is copied with its backends, and the original
+/// goes when nothing else routes to it.
+fn split_proxy_clusters(
+    cfg: &BuildConfig,
+    http_clusters: &BTreeSet<String>,
+    clusters: &mut BTreeMap<String, ir::Cluster>,
+    backends: &mut BTreeMap<String, ir::Backend>,
+    l4_frontends: &mut [ir::L4Frontend],
+) -> BTreeSet<(ir::L4Protocol, SocketAddr)> {
+    let mut expecting = BTreeSet::new();
+    let mut copied: BTreeSet<String> = BTreeSet::new();
+    for front in l4_frontends.iter_mut() {
+        if front.protocol != ir::L4Protocol::Tcp || !cfg.tcp_expects_proxy(front.listener) {
+            continue;
+        }
+        expecting.insert((front.protocol, front.listener));
+        let id = proxy_cluster_id(&front.cluster_id);
+        copied.insert(std::mem::replace(&mut front.cluster_id, id));
+    }
+    let routed: BTreeSet<&str> = l4_frontends.iter().map(|f| f.cluster_id.as_str()).collect();
+    for original in &copied {
+        let Some(mut cluster) = clusters.get(original).cloned() else {
+            continue;
+        };
+        let id = proxy_cluster_id(original);
+        cluster.id = id.clone();
+        cluster.expect_proxy = true;
+        clusters.insert(id.clone(), cluster);
+        // Backend ids are `<cluster id>#<address>`.
+        let prefix = format!("{original}#");
+        let members: Vec<ir::Backend> = backends
+            .range(prefix.clone()..)
+            .take_while(|(backend_id, _)| backend_id.starts_with(&prefix))
+            .map(|(_, backend)| backend.clone())
+            .collect();
+        let shared = http_clusters.contains(original) || routed.contains(original.as_str());
+        if !shared {
+            clusters.remove(original);
+        }
+        for mut backend in members {
+            if !shared {
+                backends.remove(&backend.backend_id);
+            }
+            backend.cluster_id = id.clone();
+            backend.backend_id = format!("{id}#{}", backend.address);
+            backends.insert(backend.backend_id.clone(), backend);
+        }
+    }
+    expecting
 }
 
 /// Is a cross-namespace reference allowed by a `ReferenceGrant` in the target

@@ -89,6 +89,7 @@ impl World {
                 protocol,
                 transport: Some(transport.to_string()),
                 owner: None,
+                proxy_protocol: false,
             });
         }
         cfg

@@ -142,6 +142,7 @@ fn config() -> BuildConfig {
         protocol: ExposedProtocol::Tcp,
         transport: Some("TCP".to_string()),
         owner: None,
+        proxy_protocol: false,
     });
     cfg.exposure.push(ExposedPort {
         name: "udp".to_string(),
@@ -150,6 +151,7 @@ fn config() -> BuildConfig {
         protocol: ExposedProtocol::Udp,
         transport: Some("UDP".to_string()),
         owner: None,
+        proxy_protocol: false,
     });
     cfg
 }

@@ -158,6 +158,14 @@ caught here rather than left to `helm install` to reject obscurely.
   {{- if has $e.name $reserved -}}
     {{- fail (printf "exposure entry %d is named %q, which the Pod already uses for a container port — the metrics Service resolves its target by name across every container, Sōzu first, so this would point it at a Sōzu listener. Pick another name" $i $e.name) -}}
   {{- end -}}
+  {{- if hasKey $e "proxyProtocol" -}}
+    {{- if not (kindIs "bool" $e.proxyProtocol) -}}
+      {{- fail (printf "exposure entry %q: proxyProtocol must be true or false, got %v (%s)" $e.name $e.proxyProtocol (kindOf $e.proxyProtocol)) -}}
+    {{- end -}}
+    {{- if and $e.proxyProtocol (not (has $e.protocol (list "HTTP" "HTTPS" "TCP"))) -}}
+      {{- fail (printf "exposure entry %q sets proxyProtocol on a %s listener — Sōzu reads the PROXY protocol on HTTP, HTTPS and TCP listeners only, and would forward the header as payload" $e.name $e.protocol) -}}
+    {{- end -}}
+  {{- end -}}
   {{- $transport := $e.transport | default "TCP" -}}
   {{- if lt (int $e.bind) 1025 -}}
     {{- fail (printf "exposure entry %q binds %d: nothing in the Pod can bind a privileged port — both containers run as uid %v with every capability dropped. Advertise the low port and bind a high one (the defaults map 80 -> 8080 and 443 -> 8443)" $e.name (int $e.bind) $.Values.runAsUser) -}}
