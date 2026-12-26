@@ -19,6 +19,17 @@ rules:
   - apiGroups: ["gateway.networking.k8s.io"]
     resources: ["gatewayclasses", "gateways"]
     verbs: ["get", "list", "watch"]
+{{- if .Values.rbac.allowGatewayStatusWrites }}
+  # A Gateway whose instance cannot be provisioned has nothing else to write
+  # its status.
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["gateways/status"]
+    verbs: ["patch"]
+{{- end }}
+  # The same failure as a Warning Event on the Gateway, in its own namespace.
+  - apiGroups: ["events.k8s.io"]
+    resources: ["events"]
+    verbs: ["create"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -44,7 +55,8 @@ metadata:
     {{- include "sozu-gateway.labels" . | nindent 4 }}
 rules:
   # All generated workloads live beside the installation anchor. Gateway
-  # namespaces never acquire workloads or write grants from this provisioner.
+  # namespaces never acquire workloads from this provisioner; all it can write
+  # there is what the ClusterRole above grants: Events and Gateway status.
   - apiGroups: ["apps"]
     resources: ["deployments"]
     verbs: ["get", "list", "create", "patch", "delete"]

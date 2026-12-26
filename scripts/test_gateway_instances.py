@@ -215,8 +215,11 @@ class GatewayProvisioning(RenderedChart):
         binding = select(resources, "RoleBinding", "sozu-provisioner")
         self.assertEqual(binding["subjects"], [{"kind": "ServiceAccount", "name": "sozu-provisioner", "namespace": "test"}])
         manager_role = select(resources, "ClusterRole", "sozu-provisioner")
-        self.assertEqual(manager_role["rules"], [{"apiGroups": ["gateway.networking.k8s.io"],
-            "resources": ["gatewayclasses", "gateways"], "verbs": ["get", "list", "watch"]}])
+        self.assertEqual(manager_role["rules"], [
+            {"apiGroups": ["gateway.networking.k8s.io"],
+             "resources": ["gatewayclasses", "gateways"], "verbs": ["get", "list", "watch"]},
+            {"apiGroups": ["gateway.networking.k8s.io"], "resources": ["gateways/status"], "verbs": ["patch"]},
+            {"apiGroups": ["events.k8s.io"], "resources": ["events"], "verbs": ["create"]}])
         for role in [r for r in resources if r["kind"] == "ClusterRole"]:
             for rule in role["rules"]:
                 workload = set(rule["resources"]) & {"deployments", "configmaps", "poddisruptionbudgets", "servicemonitors"}
@@ -278,8 +281,8 @@ class StatusPublication(RenderedChart):
     """Gateway addresses follow the Gateway status switch; Ingress status keeps its own."""
 
     @staticmethod
-    def granted(resources, resource):
-        role = select(resources, "ClusterRole", "sozu")
+    def granted(resources, resource, name="sozu"):
+        role = select(resources, "ClusterRole", name)
         return any(resource in rule["resources"] and "patch" in rule["verbs"] for rule in role["rules"])
 
     def test_each_status_switch_writes_only_what_its_grant_covers(self):
@@ -305,6 +308,16 @@ class StatusPublication(RenderedChart):
                 # Whoever writes Gateway status has the address to put in it.
                 if writes_gateways:
                     self.assertIsNotNone(publish)
+
+    def test_provisioner_reports_failures_within_its_grants(self):
+        for writes in (True, False):
+            with self.subTest(writes=writes):
+                resources = self.render(gatewayProvisioning={"enabled": True}, rbac={"allowGatewayStatusWrites": writes})
+                variables = env(select(resources, "Deployment", "sozu-provisioner"), "provisioner")
+                self.assertEqual(variables.get("SOZU_GW_GATEWAY_STATUS_WRITES"), None if writes else "false")
+                self.assertEqual(self.granted(resources, "gateways/status", "sozu-provisioner"), writes)
+                rules = select(resources, "ClusterRole", "sozu-provisioner")["rules"]
+                self.assertTrue(any("events" in rule["resources"] and "create" in rule["verbs"] for rule in rules))
 
     def test_ingress_only_instance_publishes_no_gateway_address(self):
         # With provisioning, each Gateway gets its own instance and Service from

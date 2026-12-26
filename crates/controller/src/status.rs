@@ -10,7 +10,9 @@
 //! the default instance alone, for every Gateway of our class
 //! ([`answer_listener_sets_then_scope`]). And Accepted/ResolvedRefs on each
 //! BackendTLSPolicy, per ancestor Gateway (`status.ancestors`, see
-//! [`policy_ancestors`]).
+//! [`policy_ancestors`]). The provisioner writes one condition here too: a
+//! Gateway's `Programmed`, only while its instance does not exist
+//! ([`write_provisioning_failure`]).
 //!
 //! **Loop-safe:** it reads the current status, reuses `lastTransitionTime` for
 //! conditions whose (status, reason, message) are unchanged, and skips the PATCH
@@ -1195,6 +1197,114 @@ async fn write_gateway(
     Ok(())
 }
 
+/// The `Programmed` reason of a Gateway whose instance could not be
+/// provisioned: the Gateway API's own for a Gateway the infrastructure has no
+/// resources for. No instance ever writes it, which is what tells the
+/// provisioner's condition from an instance's.
+const PROVISIONING_FAILED: &str = "NoResources";
+
+/// Whether a Gateway status holds the provisioner's condition.
+fn holds_provisioning_failure(status: Option<&Value>) -> bool {
+    raw_list(status, "conditions")
+        .unwrap_or_default()
+        .iter()
+        .any(|c| {
+            condition_type(c) == Some("Programmed")
+                && c["status"] == "False"
+                && c["reason"] == PROVISIONING_FAILED
+        })
+}
+
+/// [`holds_provisioning_failure`] on a typed Gateway.
+pub fn reads_provisioning_failure(gateway: &Gateway) -> bool {
+    holds_provisioning_failure(serde_json::to_value(&gateway.status).ok().as_ref())
+}
+
+/// Write `Programmed: False` on a Gateway whose instance could not be
+/// provisioned, and nothing else: whether its listeners are valid, which
+/// `Accepted` tells, is for the instance to say. Only for a Gateway without an
+/// instance, whose own writes this would otherwise fight.
+pub async fn write_provisioning_failure(
+    client: &Client,
+    gateway: &Gateway,
+    message: &str,
+) -> Result<(), kube::Error> {
+    let failed = Desired {
+        type_: "Programmed",
+        status: false,
+        reason: PROVISIONING_FAILED,
+        message: message.to_string(),
+    };
+    write_programmed(client, gateway, |status| {
+        let current = raw_list(status, "conditions").unwrap_or_default();
+        Some(desired_conditions(
+            &[failed],
+            current,
+            gateway.metadata.generation,
+        ))
+    })
+    .await
+}
+
+/// Take [`write_provisioning_failure`]'s condition back to the CRD's `Pending`
+/// once the instance exists. A `Programmed` the instance wrote meanwhile is
+/// left alone, whether this read finds it or the write conflicts with it, and a
+/// Gateway gone meanwhile has nothing left to clear.
+pub async fn clear_provisioning_failure(
+    client: &Client,
+    gateway: &Gateway,
+) -> Result<(), kube::Error> {
+    let cleared = write_programmed(client, gateway, |status| {
+        holds_provisioning_failure(status).then(|| vec![pending_condition("Programmed")])
+    })
+    .await;
+    match cleared {
+        Err(kube::Error::Api(error)) if matches!(error.code, 404 | 409) => Ok(()),
+        result => result,
+    }
+}
+
+/// Merge the condition `decide` wants, given the live status, into a Gateway's
+/// conditions. Every other condition, ours included, is kept as read, and
+/// nothing is written when the list already holds it or when the Gateway is no
+/// longer the one, or at the generation, `gateway` shows.
+async fn write_programmed(
+    client: &Client,
+    gateway: &Gateway,
+    decide: impl FnOnce(Option<&Value>) -> Option<Vec<(&'static str, RawCondition)>>,
+) -> Result<(), kube::Error> {
+    let name = gateway.metadata.name.as_deref().unwrap_or_default();
+    let api = raw_api::<Gateway>(client, gateway.metadata.namespace.as_deref());
+    let live = api.get(name).await?;
+    if live.metadata.uid != gateway.metadata.uid
+        || live.metadata.generation != gateway.metadata.generation
+    {
+        return Ok(());
+    }
+    let status = live.data.get("status");
+    let Some(ours) = decide(status) else {
+        return Ok(());
+    };
+    let current = raw_list(status, "conditions").unwrap_or_default();
+    let conditions = merge_conditions(&[], &ours, current);
+    if conditions == current {
+        return Ok(());
+    }
+    crowded_out(GATEWAY_CONDITIONS, &conditions, "status.conditions")?;
+    let version = live.metadata.resource_version.as_ref().ok_or_else(|| {
+        kube::Error::Service(Box::new(std::io::Error::other(
+            "Gateway has no resourceVersion",
+        )))
+    })?;
+    let patch = json!({
+        "metadata": { "uid": live.metadata.uid, "resourceVersion": version },
+        "status": { "conditions": conditions },
+    });
+    api.patch_status(name, &PatchParams::default(), &Patch::Merge(&patch))
+        .await?;
+    Ok(())
+}
+
 /// What the publish Service can contribute to `status.addresses` right now.
 /// One named state rather than an `Option` whose emptiness re-encodes "pending":
 /// `Programmed` gates on that distinction, and "not configured" and "this type
@@ -2036,22 +2146,27 @@ fn listener_set_releases(
 /// of our refusal, and every condition of a type the API does not define on a
 /// ListenerSet where it was, as read ([`merge_conditions`]).
 fn released_conditions(current: Option<&[RawCondition]>) -> Vec<RawCondition> {
-    let pending = |type_: &'static str| {
-        (
-            type_,
-            json!({
-                "type": type_,
-                "status": "Unknown",
-                "reason": "Pending",
-                "message": "Waiting for controller",
-                "lastTransitionTime": "1970-01-01T00:00:00Z",
-            }),
-        )
-    };
     merge_conditions(
         LISTENER_SET_CONDITIONS,
-        &[pending("Accepted"), pending("Programmed")],
+        &[
+            pending_condition("Accepted"),
+            pending_condition("Programmed"),
+        ],
         current.unwrap_or_default(),
+    )
+}
+
+/// The condition the CRDs default an object no controller answered to.
+fn pending_condition(type_: &'static str) -> (&'static str, RawCondition) {
+    (
+        type_,
+        json!({
+            "type": type_,
+            "status": "Unknown",
+            "reason": "Pending",
+            "message": "Waiting for controller",
+            "lastTransitionTime": "1970-01-01T00:00:00Z",
+        }),
     )
 }
 

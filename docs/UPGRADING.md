@@ -2672,7 +2672,9 @@ internal addresses. Pending LoadBalancers never publish their ClusterIP as an
 external address. NodePort address publication is not implemented.
 
 The provisioner runs separately with one replica and a `Recreate` update strategy.
-Its write permissions cover infrastructure only in the release namespace;
+Its write permissions on infrastructure cover the release namespace only;
+cluster-wide it can only create Events and, with `rbac.allowGatewayStatusWrites`,
+patch the status of Gateways, to tell their owners about a failure (below);
 workers retain their existing routing permissions and cannot create workloads.
 Each worker still keeps its own Kubernetes caches and programs its co-located
 Sōzu through the local command socket. This change automates infrastructure; a
@@ -2692,6 +2694,22 @@ and checks infrastructure drift every `controller.resyncSecs` (60 by default;
 0 disables periodic checks). Failed operations retry after five seconds. It
 checks current API identity before updating or removing resources and refuses
 to adopt a foreign object with a colliding name.
+
+A resource the apiserver refuses, for a quota or by an admission policy, is told
+on the Gateway: a `ProvisioningFailed` Warning Event carries the refusal, and
+while the Gateway has no Deployment yet it also reads `Programmed: False` /
+`NoResources` with the same message, where it used to stay `Unknown` /
+`Pending`. The condition goes back to `Pending` once the Deployment exists, and
+the instance writes it from then on; a refusal beside an existing Deployment is
+told by the Event alone. The message names resources of the release namespace
+and quotes the apiserver, so the Gateway's owner sees both. A refusal whose text
+changes is told again at most once a minute. Pods refused after their Deployment
+was accepted (a CPU or memory quota) are not detected: look at the Deployment's
+own conditions. The chart grants the provisioner `create` on Events and, with
+`rbac.allowGatewayStatusWrites`, `patch` on `gateways/status`, both
+cluster-wide since Gateways live in any namespace; if you manage its role
+yourself, add them, or failures stay in the provisioner's log as before.
+
 Gateway deletion or loss of class ownership removes that Gateway's generated
 resources. The Helm-managed template ConfigMap owns them within the release
 namespace, so uninstalling the release also triggers Kubernetes garbage

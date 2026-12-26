@@ -67,6 +67,11 @@ spec:
             - name: SOZU_GW_WATCH_TIMEOUT_SECS
               value: {{ .Values.controller.watchTimeoutSecs | quote }}
             {{- end }}
+            {{- if not .Values.rbac.allowGatewayStatusWrites }}
+            # No gateways/status grant: a failure is told by its Event alone.
+            - name: SOZU_GW_GATEWAY_STATUS_WRITES
+              value: "false"
+            {{- end }}
             {{- if .Values.controller.kubeReadTimeoutSecs }}
             - name: SOZU_GW_KUBE_READ_TIMEOUT_SECS
               value: {{ .Values.controller.kubeReadTimeoutSecs | quote }}

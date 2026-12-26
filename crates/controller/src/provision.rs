@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sozu_gw_gateway_api::{Gateway, GatewayClass};
 
+mod report;
+
 const INSTALLATION: &str = "sozu.io/installation-uid";
 const GATEWAY_UID: &str = "sozu.io/gateway-uid";
 const GATEWAY_NAMESPACE: &str = "sozu.io/gateway-namespace";
@@ -66,6 +68,9 @@ pub struct Provisioner {
     config: ProvisionConfig,
     installation_uid: String,
     confirmed: Mutex<BTreeMap<(Kind, String), ConfirmedWrite>>,
+    /// The failing Gateways whose owner was told, by Gateway UID.
+    reported: Mutex<BTreeMap<String, report::Reported>>,
+    status_writes: bool,
 }
 
 /// A successful write establishes the API server's accepted representation of
@@ -138,9 +143,18 @@ impl Provisioner {
             config,
             installation_uid,
             confirmed: Mutex::default(),
+            reported: Mutex::default(),
+            status_writes: true,
         };
         provisioner.verify_anchor(&anchor)?;
         Ok(provisioner)
+    }
+
+    /// Off where the `gateways/status` grant is withheld: every write would
+    /// 403. A failure is then told by its Event alone.
+    pub fn with_status_writes(mut self, enabled: bool) -> Self {
+        self.status_writes = enabled;
+        self
     }
 
     pub async fn reconcile(
@@ -247,6 +261,7 @@ impl Provisioner {
         }
         self.confirmed_writes()
             .retain(|_, entry| desired.contains(&entry.gateway_uid));
+        self.reported().retain(|uid, _| desired.contains(uid));
         Ok(outcome)
     }
 
@@ -335,12 +350,32 @@ impl Provisioner {
             return Ok(None);
         }
         let instance = self.instance(&gateway)?;
-        for (kind, resource) in self.resources(&instance)? {
+        match self.ensure_resources(&instance).await {
+            Ok(()) => {
+                self.report_success(&gateway, &instance)
+                    .await
+                    .context("clear the provisioning failure from the Gateway status")?;
+                Ok(Some(instance))
+            }
+            Err(error) => {
+                self.report_failure(&gateway, &instance, &error).await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn ensure_resources(&self, instance: &Instance) -> Result<()> {
+        for (kind, resource) in self.resources(instance)? {
             self.ensure(kind, resource, &instance.gateway_uid)
                 .await
-                .with_context(|| format!("provision {kind:?} for Gateway {namespace}/{name}"))?;
+                .with_context(|| {
+                    format!(
+                        "provision {kind:?} for Gateway {}/{}",
+                        instance.gateway_namespace, instance.gateway_name
+                    )
+                })?;
         }
-        Ok(Some(instance))
+        Ok(())
     }
 
     fn instance(&self, gateway: &Gateway) -> Result<Instance> {

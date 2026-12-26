@@ -50,6 +50,9 @@ fn gateway_path(name: &str) -> String {
     format!("/apis/gateway.networking.k8s.io/v1/namespaces/tenant/gateways/{name}")
 }
 
+const EVENTS: &str = "/apis/events.k8s.io/v1/namespaces/tenant/events";
+const SERVICES: &str = "/api/v1/namespaces/sozu-system/services";
+
 #[derive(Default)]
 struct Mock {
     objects: BTreeMap<String, Value>,
@@ -59,16 +62,63 @@ struct Mock {
     vanish_once: BTreeSet<String>,
     replace_on_patch: Option<(String, Value)>,
     conflict_all_patches: bool,
+    /// The message of a 403, when a test needs it to say something.
+    refusal: Option<String>,
     normalize_quantities: bool,
     next_uid: usize,
 }
 
 impl Mock {
+    /// Writes to the generated infrastructure, what is told on the Gateways
+    /// left out (see `events` and `status_writes`).
     fn mutations(&self) -> Vec<&(String, String, Value)> {
         self.requests
             .iter()
-            .filter(|(method, _, _)| method != "GET")
+            .filter(|(method, path, _)| {
+                method != "GET" && path != EVENTS && !path.ends_with("/status")
+            })
             .collect()
+    }
+
+    fn events(&self) -> Vec<&Value> {
+        self.requests
+            .iter()
+            .filter(|(_, path, _)| path == EVENTS)
+            .map(|(_, _, body)| body)
+            .collect()
+    }
+
+    fn status_writes(&self) -> usize {
+        self.requests
+            .iter()
+            .filter(|(_, path, _)| path.ends_with("/status"))
+            .count()
+    }
+
+    /// The live `Programmed` condition of a Gateway.
+    fn programmed(&self, name: &str) -> Value {
+        self.objects[&gateway_path(name)]["status"]["conditions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|c| c["type"] == "Programmed")
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Write a Gateway's `Programmed` as its own instance would.
+    fn instance_reports(&mut self, name: &str, status: &str, reason: &str) {
+        let live = self.objects.get_mut(&gateway_path(name)).unwrap();
+        live["status"]["conditions"] = json!([
+            {"type":"Accepted","status":"True","reason":"Accepted","message":"","lastTransitionTime":"2026-01-01T00:00:00Z","observedGeneration":1},
+            {"type":"Programmed","status":status,"reason":reason,"message":"from the instance","lastTransitionTime":"2026-01-01T00:00:00Z","observedGeneration":1},
+        ]);
+        let version: u64 = live["metadata"]["resourceVersion"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        live["metadata"]["resourceVersion"] = json!((version + 1).to_string());
     }
 
     fn insert_gateway(&mut self, gateway: &Gateway) {
@@ -179,8 +229,19 @@ fn mock_client(gateways: &[Arc<Gateway>]) -> (Client, Arc<Mutex<Mock>>) {
                 state
                     .requests
                     .push((method.clone(), path.clone(), body.clone()));
-                if state.forbidden.contains(&path) {
-                    (403, status(403))
+                // The status subresource lives on the object itself, but may be
+                // refused alone.
+                let requested = path;
+                let path = requested
+                    .strip_suffix("/status")
+                    .unwrap_or(&requested)
+                    .to_string();
+                if state.forbidden.contains(&requested) || state.forbidden.contains(&path) {
+                    let mut refused = status(403);
+                    if let Some(message) = &state.refusal {
+                        refused["message"] = json!(message);
+                    }
+                    (403, refused)
                 } else if method == "GET" && state.vanish_once.remove(&path) {
                     (404, status(404))
                 } else {
@@ -1167,4 +1228,326 @@ async fn changed_template_invalidates_confirmation_even_when_uid_and_version_are
     assert_eq!(state.lock().unwrap().mutations().len(), 4);
     assert!(reconcile(&provisioner, &[a]).await.failures.is_empty());
     assert_eq!(state.lock().unwrap().mutations().len(), 4);
+}
+
+/// A Gateway as the CRD defaults it, beside a condition of another controller.
+fn waiting_gateway() -> Arc<Gateway> {
+    let mut a = serde_json::to_value(gateway(GATEWAY_A, "a").as_ref()).unwrap();
+    a["status"] = json!({"conditions":[
+        {"type":"Accepted","status":"Unknown","reason":"Pending","message":"Waiting for controller","lastTransitionTime":"1970-01-01T00:00:00Z"},
+        {"type":"example.net/Audited","status":"True","reason":"Audited","message":"","lastTransitionTime":"2026-01-01T00:00:00Z"},
+        {"type":"Programmed","status":"Unknown","reason":"Pending","message":"Waiting for controller","lastTransitionTime":"1970-01-01T00:00:00Z"}
+    ]});
+    Arc::new(serde_json::from_value(a).unwrap())
+}
+
+const QUOTA: &str = "services is forbidden: exceeded quota: load-balancers, \
+    requested: services.loadbalancers=1, used: 2, limited: 2";
+
+/// The instance of a Gateway whose Service is refused never exists, so nothing
+/// else can tell its owner why the Gateway is not served.
+#[tokio::test]
+async fn a_refused_service_is_told_on_the_gateway_until_it_is_provisioned() {
+    let a = waiting_gateway();
+    let (client, state) = mock_client(std::slice::from_ref(&a));
+    let provisioner = Provisioner::new(client.clone(), config()).await.unwrap();
+    {
+        let mut state = state.lock().unwrap();
+        state.forbidden.insert(SERVICES.into());
+        state.refusal = Some(QUOTA.into());
+    }
+    for _ in 0..3 {
+        let result = reconcile(&provisioner, std::slice::from_ref(&a)).await;
+        assert!(result.failures.contains_key(GATEWAY_A));
+    }
+    {
+        let state = state.lock().unwrap();
+        let events = state.events();
+        assert_eq!(events.len(), 1, "an unchanged failure is told once");
+        assert_eq!(events[0]["type"], "Warning");
+        assert_eq!(events[0]["reason"], "ProvisioningFailed");
+        assert_eq!(events[0]["regarding"]["kind"], "Gateway");
+        assert_eq!(events[0]["regarding"]["uid"], GATEWAY_A);
+        let note = events[0]["note"].as_str().unwrap();
+        assert!(note.contains("provision Service for Gateway tenant/a"));
+        assert!(note.ends_with(QUOTA), "{note}");
+
+        assert_eq!(state.status_writes(), 1, "the write must not repeat itself");
+        let programmed = state.programmed("a");
+        assert_eq!(programmed["status"], "False");
+        assert_eq!(programmed["reason"], "NoResources");
+        assert_eq!(programmed["message"], note);
+        assert_eq!(programmed["observedGeneration"], 1);
+        // Nothing else of the status is the provisioner's.
+        let before = serde_json::to_value(&a.status).unwrap();
+        let after = &state.objects[&gateway_path("a")]["status"]["conditions"];
+        assert_eq!(after[0], before["conditions"][0]);
+        assert_eq!(after[1], before["conditions"][1]);
+        assert_eq!(after.as_array().unwrap().len(), 3);
+    }
+
+    // Provisioned by a process that never saw the failure: what the Gateway
+    // reads decides, not what this process remembers.
+    state.lock().unwrap().forbidden.clear();
+    let restarted = Provisioner::new(client, config()).await.unwrap();
+    for _ in 0..2 {
+        let result = reconcile(&restarted, std::slice::from_ref(&a)).await;
+        assert!(result.failures.is_empty(), "{:?}", result.failures);
+    }
+    let state = state.lock().unwrap();
+    assert_eq!(
+        state.objects[&gateway_path("a")]["status"]["conditions"],
+        serde_json::to_value(&a.status).unwrap()["conditions"],
+        "back to what the CRD defaults, for the instance to answer"
+    );
+    assert_eq!(state.status_writes(), 2);
+    assert_eq!(state.events().len(), 1);
+}
+
+/// From the moment its Deployment exists, the instance writes the status: a
+/// resource refused then is told by the Event alone.
+#[tokio::test]
+async fn a_failure_beside_a_running_instance_leaves_its_status_alone() {
+    let a = gateway(GATEWAY_A, "a");
+    let (client, state) = mock_client(std::slice::from_ref(&a));
+    let provisioner = Provisioner::new(client, config()).await.unwrap();
+    let name = reconcile(&provisioner, std::slice::from_ref(&a))
+        .await
+        .instances[GATEWAY_A]
+        .name
+        .clone();
+    {
+        let mut state = state.lock().unwrap();
+        state.instance_reports("a", "True", "Programmed");
+        state.objects.remove(&format!("{SERVICES}/{name}"));
+        state.forbidden.insert(SERVICES.into());
+    }
+    for _ in 0..2 {
+        let result = reconcile(&provisioner, std::slice::from_ref(&a)).await;
+        assert!(result.failures.contains_key(GATEWAY_A));
+    }
+    let state = state.lock().unwrap();
+    assert_eq!(state.events().len(), 1);
+    assert_eq!(state.status_writes(), 0);
+    assert_eq!(state.programmed("a")["message"], "from the instance");
+}
+
+/// Only the provisioner's own condition is cleared: an instance's `False` is
+/// news of the Gateway, not of its provisioning.
+#[tokio::test]
+async fn success_never_clears_a_condition_the_instance_wrote() {
+    let a = gateway(GATEWAY_A, "a");
+    let (client, state) = mock_client(std::slice::from_ref(&a));
+    let provisioner = Provisioner::new(client, config()).await.unwrap();
+    state
+        .lock()
+        .unwrap()
+        .instance_reports("a", "False", "AddressNotAssigned");
+    assert!(reconcile(&provisioner, &[a]).await.failures.is_empty());
+    let state = state.lock().unwrap();
+    assert_eq!(state.status_writes(), 0);
+    assert_eq!(state.programmed("a")["reason"], "AddressNotAssigned");
+}
+
+/// A refusal whose text differs on every attempt must not turn the retries
+/// into a stream of writes, each waking the next pass; what it says now still
+/// gets told, and a spec change at once.
+#[tokio::test(start_paused = true)]
+async fn a_failure_that_changes_its_words_is_told_at_a_bounded_rate() {
+    let a = gateway(GATEWAY_A, "a");
+    let (client, state) = mock_client(std::slice::from_ref(&a));
+    let provisioner = Provisioner::new(client, config()).await.unwrap();
+    state.lock().unwrap().forbidden.insert(SERVICES.into());
+    let pass = |attempt: usize| {
+        state.lock().unwrap().refusal = Some(format!("denied, request {attempt}"));
+        reconcile(&provisioner, std::slice::from_ref(&a))
+    };
+    for attempt in 0..10 {
+        pass(attempt).await;
+    }
+    {
+        let state = state.lock().unwrap();
+        assert_eq!((state.events().len(), state.status_writes()), (1, 1));
+    }
+    tokio::time::advance(report::REPORT_INTERVAL).await;
+    pass(10).await;
+    {
+        let state = state.lock().unwrap();
+        let events = state.events();
+        assert_eq!((events.len(), state.status_writes()), (2, 2));
+        assert!(events[1]["note"].as_str().unwrap().ends_with("request 10"));
+        let message = &state.programmed("a")["message"];
+        assert!(message.as_str().unwrap().ends_with("request 10"));
+    }
+    state
+        .lock()
+        .unwrap()
+        .objects
+        .get_mut(&gateway_path("a"))
+        .unwrap()["metadata"]["generation"] = json!(2);
+    pass(11).await;
+    let state = state.lock().unwrap();
+    assert_eq!(state.programmed("a")["observedGeneration"], 2);
+}
+
+/// An admission webhook sets the length of its refusal; the apiserver refuses
+/// an Event note over 1 KiB and a condition message over 32 KiB.
+#[tokio::test]
+async fn an_oversized_refusal_is_clipped_to_what_the_apiserver_takes() {
+    let a = gateway(GATEWAY_A, "a");
+    let (client, state) = mock_client(std::slice::from_ref(&a));
+    let provisioner = Provisioner::new(client, config()).await.unwrap();
+    {
+        let mut state = state.lock().unwrap();
+        state.forbidden.insert(SERVICES.into());
+        state.refusal = Some("é".repeat(50_000));
+    }
+    for _ in 0..2 {
+        reconcile(&provisioner, std::slice::from_ref(&a)).await;
+    }
+    let state = state.lock().unwrap();
+    assert!(state.events()[0]["note"].as_str().unwrap().len() <= 1024);
+    let programmed = state.programmed("a");
+    let message = programmed["message"].as_str().unwrap();
+    assert!(message.len() <= 8 * 1024 && message.ends_with('…'));
+    assert_eq!(state.status_writes(), 1);
+}
+
+/// Telling is best-effort: without the grants (an older chart's role), or with
+/// status writes off, provisioning goes on as before.
+#[tokio::test]
+async fn reporting_never_gets_in_the_way_of_provisioning() {
+    let a = gateway(GATEWAY_A, "a");
+    let b = gateway(GATEWAY_B, "b");
+    let (client, state) = mock_client(&[a.clone(), b.clone()]);
+    let provisioner = Provisioner::new(client.clone(), config()).await.unwrap();
+    let name = provisioner.instance(&a).unwrap().name;
+    {
+        let mut state = state.lock().unwrap();
+        state.objects.insert(format!("{SERVICES}/{name}"), json!({"apiVersion":"v1","kind":"Service","metadata":{"name":name,"namespace":"sozu-system","uid":"foreign","resourceVersion":"1"}}));
+        state.forbidden.insert(EVENTS.into());
+    }
+    let quiet = provisioner.with_status_writes(false);
+    let result = reconcile(&quiet, &[a, b]).await;
+    assert!(result.failures[GATEWAY_A].contains("refusing to adopt"));
+    assert!(result.instances.contains_key(GATEWAY_B));
+    let state = state.lock().unwrap();
+    assert_eq!(state.events().len(), 1, "tried, and refused");
+    assert_eq!(state.status_writes(), 0);
+}
+
+/// A process whose template was replaced mid-pass fails every Gateway for a
+/// reason of its own, which its successor does not share.
+#[tokio::test]
+async fn an_outdated_process_tells_the_gateways_nothing() {
+    let a = gateway(GATEWAY_A, "a");
+    let (client, state) = mock_client(std::slice::from_ref(&a));
+    let provisioner = Provisioner::new(client, config()).await.unwrap();
+    let mut current = config();
+    current.deployment.spec.as_mut().unwrap().replicas = Some(3);
+    anchor_config(&state, &current);
+    let error = provisioner
+        .ensure_gateway(&a, "sozu.io/gateway-controller")
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("template changed"));
+    let state = state.lock().unwrap();
+    assert_eq!((state.events().len(), state.status_writes()), (0, 0));
+}
+
+/// Beside a running instance the Event is all the owner is told, so one the
+/// apiserver refused is tried again, at the reporting rate.
+#[tokio::test(start_paused = true)]
+async fn an_undelivered_event_is_tried_again_at_a_bounded_rate() {
+    let a = gateway(GATEWAY_A, "a");
+    let (client, state) = mock_client(std::slice::from_ref(&a));
+    let provisioner = Provisioner::new(client, config()).await.unwrap();
+    let name = reconcile(&provisioner, std::slice::from_ref(&a))
+        .await
+        .instances[GATEWAY_A]
+        .name
+        .clone();
+    {
+        let mut state = state.lock().unwrap();
+        state.objects.remove(&format!("{SERVICES}/{name}"));
+        state.forbidden.insert(SERVICES.into());
+        state.forbidden.insert(EVENTS.into());
+    }
+    for _ in 0..3 {
+        reconcile(&provisioner, std::slice::from_ref(&a)).await;
+    }
+    {
+        let mut state = state.lock().unwrap();
+        assert_eq!(state.events().len(), 1);
+        state.forbidden.remove(EVENTS);
+    }
+    for _ in 0..3 {
+        tokio::time::advance(report::REPORT_INTERVAL).await;
+        reconcile(&provisioner, std::slice::from_ref(&a)).await;
+    }
+    assert_eq!(
+        state.lock().unwrap().events().len(),
+        2,
+        "tried again until delivered, then no more"
+    );
+}
+
+/// `NoResources` stops being true when the Deployment is created, even if a
+/// resource after it is refused in the same pass.
+#[tokio::test(start_paused = true)]
+async fn the_condition_is_handed_back_at_once_when_a_later_resource_fails() {
+    let a = waiting_gateway();
+    let monitored = config_with_optional_resources();
+    let (client, state) = mock_client(std::slice::from_ref(&a));
+    anchor_config(&state, &monitored);
+    let provisioner = Provisioner::new(client, monitored).await.unwrap();
+    {
+        let mut state = state.lock().unwrap();
+        state.forbidden.insert(SERVICES.into());
+        state
+            .forbidden
+            .insert("/apis/monitoring.coreos.com/v1/namespaces/sozu-system/servicemonitors".into());
+    }
+    reconcile(&provisioner, std::slice::from_ref(&a)).await;
+    {
+        let mut state = state.lock().unwrap();
+        assert_eq!(state.programmed("a")["reason"], "NoResources");
+        state.forbidden.remove(SERVICES);
+    }
+    for _ in 0..2 {
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let result = reconcile(&provisioner, std::slice::from_ref(&a)).await;
+        assert!(result.failures[GATEWAY_A].contains("provision ServiceMonitor"));
+        let state = state.lock().unwrap();
+        assert_eq!(state.programmed("a")["reason"], "Pending");
+        assert_eq!(state.status_writes(), 2);
+    }
+}
+
+/// An instance that cannot be scheduled never overwrites the condition, and
+/// without the periodic resync only a failed pass brings another one.
+#[tokio::test]
+async fn a_condition_that_could_not_be_cleared_asks_for_a_retry() {
+    let a = waiting_gateway();
+    let (client, state) = mock_client(std::slice::from_ref(&a));
+    let provisioner = Provisioner::new(client, config()).await.unwrap();
+    state.lock().unwrap().forbidden.insert(SERVICES.into());
+    reconcile(&provisioner, std::slice::from_ref(&a)).await;
+    let refused = format!("{}/status", gateway_path("a"));
+    {
+        let mut state = state.lock().unwrap();
+        state.forbidden.remove(SERVICES);
+        state.forbidden.insert(refused.clone());
+    }
+    let result = reconcile(&provisioner, std::slice::from_ref(&a)).await;
+    assert!(result.failures[GATEWAY_A].contains("clear the provisioning failure"));
+    {
+        let mut state = state.lock().unwrap();
+        assert_eq!(state.mutations().len(), 4, "every resource was provisioned");
+        assert_eq!(state.programmed("a")["reason"], "NoResources");
+        state.forbidden.remove(&refused);
+    }
+    let result = reconcile(&provisioner, std::slice::from_ref(&a)).await;
+    assert!(result.failures.is_empty(), "{:?}", result.failures);
+    assert_eq!(state.lock().unwrap().programmed("a")["reason"], "Pending");
 }

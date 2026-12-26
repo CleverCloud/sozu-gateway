@@ -32,6 +32,7 @@ use k8s_openapi::api::core::v1::ObjectReference;
 use kube::runtime::events::{Event, EventType, Recorder, Reporter};
 use kube::Client;
 use sozu_gw_builder::{BuildOutput, ListenerSetResult, Problem};
+use sozu_gw_gateway_api::Gateway;
 use tracing::debug;
 
 const GW_API_VERSION: &str = "gateway.networking.k8s.io/v1";
@@ -74,6 +75,50 @@ type Rendered = (String, String);
 /// lost for good. Notes are clipped on a character boundary instead.
 const EVENT_NOTE_MAX: usize = 1024;
 
+fn recorder(client: Client) -> Recorder {
+    let reporter = Reporter {
+        controller: "sozu-gateway-controller".into(),
+        instance: None,
+    };
+    Recorder::new(client, reporter)
+}
+
+/// Tell the owner of `gateway`, on the Gateway, that its instance could not be
+/// provisioned. The caller decides when it is news, and is told whether the
+/// apiserver took the Event.
+///
+/// A recorder of its own each time: one that remembers its last Event on an
+/// object repeats that Event with its old note, and a failure that changed
+/// would never be shown.
+pub async fn publish_provisioning_failure(client: &Client, gateway: &Gateway, note: &str) -> bool {
+    let owner = Owner {
+        api_version: GW_API_VERSION,
+        kind: "Gateway",
+        namespace: gateway.metadata.namespace.clone().unwrap_or_default(),
+        name: gateway.metadata.name.clone().unwrap_or_default(),
+        uid: gateway.metadata.uid.clone(),
+    };
+    let event = Event {
+        type_: EventType::Warning,
+        reason: "ProvisioningFailed".into(),
+        note: Some(sozu_gw_builder::clip(note, EVENT_NOTE_MAX).into_owned()),
+        action: "Provision".into(),
+        secondary: None,
+    };
+    let published = recorder(client.clone())
+        .publish(&event, &owner.reference())
+        .await;
+    if let Err(e) = &published {
+        debug!(
+            namespace = %owner.namespace,
+            name = %owner.name,
+            error = %e,
+            "failed to publish provisioning event (best-effort; needs events.k8s.io create RBAC)"
+        );
+    }
+    published.is_ok()
+}
+
 /// Publisher with the memory of the previous pass (the spam control).
 pub struct ProblemEvents {
     recorder: Recorder,
@@ -82,12 +127,8 @@ pub struct ProblemEvents {
 
 impl ProblemEvents {
     pub fn new(client: Client) -> Self {
-        let reporter = Reporter {
-            controller: "sozu-gateway-controller".into(),
-            instance: None,
-        };
         Self {
-            recorder: Recorder::new(client, reporter),
+            recorder: recorder(client),
             seen: BTreeMap::new(),
         }
     }
