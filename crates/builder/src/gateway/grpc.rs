@@ -79,8 +79,8 @@ use sozu_gw_ir as ir;
 use super::{
     as_rule_filters, emit_frontends, fail_ref, header_matches, record_whole_drop,
     resolve_rule_backend, rule_backend_servable, shown_backend_ref, unknown_header_type,
-    BackendRefView, DroppedRule, HeaderMatchSpec, HeaderMatchType, ListenerInfo, MatchRefusal,
-    ParentOutcome, ParsedFilters, RouteKind, RouteMatch,
+    unresolved_reason, BackendRefView, DroppedRule, HeaderMatchSpec, HeaderMatchType, ListenerInfo,
+    MatchRefusal, ParentOutcome, ParsedFilters, RouteKind, RouteMatch,
 };
 use crate::{
     admit_path, FrontendSource, HeaderRegexes, HttpBackendProtocol, Index, Inputs, Problem,
@@ -353,7 +353,7 @@ pub(super) fn attach_rule(
         // A rule its filter takes out reaches no backend: whether one of its
         // backendRefs could be served is checked aside, without reading the
         // pods behind it ([`refs_servable`]), and nothing of them is declared
-        // or told unless none can.
+        // or told unless none can, but an `ExternalName` Service.
         let mut problems = Vec::new();
         let (mut resolved_refs, mut resolved_refs_reason) = (true, "ResolvedRefs");
         let mut aside_referenced = BTreeSet::new();
@@ -367,6 +367,20 @@ pub(super) fn attach_rule(
             &mut resolved_refs,
             &mut resolved_refs_reason,
         ) {
+            // Its declared port counts as servable, yet correcting the filter
+            // would not make the rule work: told now, as on an HTTPRoute.
+            for problem in problems {
+                if matches!(problem, Problem::ExternalNameServiceUnsupported { .. }) {
+                    fail_ref(
+                        &mut outcome.resolved_refs,
+                        &mut outcome.resolved_refs_reason,
+                        unresolved_reason(&problem),
+                    );
+                    if !outcome.problems.contains(&problem) {
+                        outcome.problems.push(problem);
+                    }
+                }
+            }
             // Dropped as on an HTTPRoute, its matches never reduced: a value
             // this build does not know in one of them still rejects the
             // route, looked for here.
