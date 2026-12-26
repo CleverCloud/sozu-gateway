@@ -5179,11 +5179,21 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
                                 redirect: Some(ir::Redirect {
                                     scheme: Some(ir::Scheme::Https),
                                     status: ir::RedirectStatus::MovedPermanently,
-                                    // Scheme only: the host and path are the
-                                    // request's own, which is the point.
+                                    // The host and path are the request's
+                                    // own, which is the point.
                                     hostname: None,
                                     path: None,
-                                    port: None,
+                                    // Sōzu names no port of its own, which
+                                    // reads as 443: the one clients dial has
+                                    // to be given when it is another. That is
+                                    // the advertised port of the entry the
+                                    // HTTPS frontend below is on, never its
+                                    // bind. At 443 the `Location` is already
+                                    // right, and the frontend stays the one
+                                    // Sōzu holds.
+                                    port: cfg
+                                        .advertised_for(ExposedProtocol::Https)
+                                        .filter(|port| *port != 443),
                                 }),
                                 ..Default::default()
                             }
