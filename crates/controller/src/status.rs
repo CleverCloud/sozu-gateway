@@ -57,7 +57,7 @@ use sozu_gw_builder::{
     build_listener_sets, clip, AddressType, BackendTlsPolicyResult, BuildConfig, DroppedRule,
     ExposedPort, ExposedProtocol, GatewayClassResult, GatewayResult, IngressResult, Inputs,
     ListenerSetRefusal, ListenerSetResult, PolicyAncestorResult, Problem, RequestedAddress,
-    RouteKind, RouteResult,
+    RouteKind, RouteParentResult, RouteResult,
 };
 use sozu_gw_gateway_api::gateway::{GatewayStatusAddresses, GatewayStatusListenersSupportedKinds};
 use sozu_gw_gateway_api::gatewayclass::GatewayClassStatusSupportedFeatures;
@@ -95,12 +95,35 @@ struct Desired {
 /// pattern), so each problem shown is clipped rather than left to push the
 /// message past what the CRDs accept.
 fn problems_message(problems: &[&Problem], fallback: &str) -> String {
+    leading_message(problems, |_| false, fallback)
+}
+
+/// [`problems_message`], the problems `leads` picks shown first: those that
+/// decide the condition, which the cap must not leave out of its message.
+/// Services without a ready pod come last, since they come and go with their
+/// pods and must not take the place of what lasts.
+fn leading_message(
+    problems: &[&Problem],
+    leads: impl Fn(&Problem) -> bool,
+    fallback: &str,
+) -> String {
     if problems.is_empty() {
         return fallback.to_string();
     }
-    let mut lines: Vec<String> = problems.iter().map(|p| p.to_string()).collect();
-    lines.sort();
-    lines.dedup();
+    let mut ranked: Vec<(u8, String)> = problems
+        .iter()
+        .map(|p| {
+            let rank = match p {
+                p if leads(p) => 0,
+                Problem::NoReadyEndpoints { .. } if !p.fails_resolved_refs() => 2,
+                _ => 1,
+            };
+            (rank, p.to_string())
+        })
+        .collect();
+    ranked.sort();
+    ranked.dedup();
+    let mut lines: Vec<String> = ranked.into_iter().map(|(_, line)| line).collect();
     const MAX_SHOWN: usize = 5;
     let extra = lines.len().saturating_sub(MAX_SHOWN);
     lines.truncate(MAX_SHOWN);
@@ -1422,6 +1445,30 @@ impl_route_parents!(TcpRoute);
 impl_route_parents!(UdpRoute);
 impl_route_parents!(GrpcRoute);
 
+/// The problems of an accepted parent that no other condition of it tells:
+/// what the route asks for and does not get. They stay in its status because
+/// the Warning Event is published once and expires, after which the route
+/// would read plainly accepted. A dropped rule's reasons are told with the
+/// rule in `PartiallyInvalid`, unless a rule still served lacks the same
+/// filter (`kept_filter_gaps`), and what a backendRef resolves to in
+/// `ResolvedRefs` while it is `False`; everything else is listed, a kind of
+/// problem added later included. [`problems_message`] sorts and dedupes them,
+/// so the patch stays a no-op.
+fn accepted_caveats(parent: &RouteParentResult) -> Vec<&Problem> {
+    parent
+        .problems
+        .iter()
+        .filter(|problem| parent.resolved_refs || !problem.fails_resolved_refs())
+        .filter(|problem| {
+            parent.kept_filter_gaps.contains(problem)
+                || !parent
+                    .dropped_rules
+                    .iter()
+                    .any(|dropped| dropped.problems.contains(problem))
+        })
+        .collect()
+}
+
 /// The `status.parents[]` we want on a route: every entry owned by another
 /// controller or Gateway instance kept as read, plus our resolved parents,
 /// each keeping the conditions of types other than ours that it already holds.
@@ -1474,25 +1521,17 @@ fn route_parents(
                 type_: "Accepted",
                 status: parent.accepted,
                 reason: parent.accepted_reason,
-                // What an accepted route asks for and does not get stays in
-                // its status: the Warning Event is published once and
-                // expires, after which the route would read plainly
-                // accepted. Sorted and deduped, so the patch stays a no-op.
-                // A retry gap that took its rule out is told with that rule
-                // in `PartiallyInvalid` instead.
                 message: if parent.accepted {
-                    let caveats: Vec<_> = parent_problems
-                        .iter()
-                        .copied()
-                        .filter(|problem| match problem {
-                            Problem::L4RouteConflict { .. } => true,
-                            Problem::RetryUnsupported { gap } => !gap.skips_rule(),
-                            _ => false,
-                        })
-                        .collect();
-                    problems_message(&caveats, "Route accepted by sozu-gateway")
+                    problems_message(&accepted_caveats(parent), "Route accepted by sozu-gateway")
                 } else {
-                    problems_message(&parent_problems, "Route does not bind to this parent")
+                    leading_message(
+                        &parent_problems,
+                        |problem| {
+                            parent.hostnames_refused
+                                && matches!(problem, Problem::InvalidHostname { .. })
+                        },
+                        "Route does not bind to this parent",
+                    )
                 },
             },
             Desired {
@@ -2497,7 +2536,6 @@ async fn write_one_ingress(
 mod tests {
     use super::*;
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
-    use sozu_gw_builder::RouteParentResult;
 
     /// A condition as `metav1.Condition`, to read its fields in assertions.
     fn typed(condition: &RawCondition) -> Condition {
@@ -2520,6 +2558,8 @@ mod tests {
             resolved_refs_reason: "ResolvedRefs",
             problems: vec![],
             dropped_rules: vec![],
+            hostnames_refused: false,
+            kept_filter_gaps: vec![],
         }
     }
 
@@ -2851,6 +2891,279 @@ mod tests {
             condition(&backoff[0], "PartiallyInvalid").is_none(),
             "never beside Accepted: False, and the one written before is gone"
         );
+    }
+
+    /// What the builder makes of an HTTPRoute `web` with these hostnames and
+    /// rules, on a Gateway with one HTTP listener. Only the Services `web` and
+    /// `web0` to `web5` exist, none with a ready pod.
+    fn built_route(hostnames: &[&str], rules: serde_json::Value) -> RouteResult {
+        fn object<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> Arc<T> {
+            Arc::new(serde_json::from_value(v).unwrap())
+        }
+        let service = |name: String| {
+            object(json!({
+                "metadata": { "name": name, "namespace": "demo" },
+                "spec": { "ports": [{ "port": 80 }] }
+            }))
+        };
+        let inputs = sozu_gw_builder::Inputs {
+            gateway_classes: vec![object(json!({
+                "metadata": { "name": "sozu" },
+                "spec": { "controllerName": "sozu.io/gateway-controller" }
+            }))],
+            gateways: vec![object(json!({
+                "metadata": { "name": "gw", "namespace": "demo" },
+                "spec": { "gatewayClassName": "sozu",
+                    "listeners": [{ "name": "http", "protocol": "HTTP", "port": 80 }] }
+            }))],
+            http_routes: vec![object(json!({
+                "metadata": { "name": "web", "namespace": "demo" },
+                "spec": { "parentRefs": [{ "name": "gw" }],
+                    "hostnames": hostnames, "rules": rules }
+            }))],
+            services: std::iter::once("web".to_string())
+                .chain((0..6).map(|i| format!("web{i}")))
+                .map(service)
+                .collect(),
+            ..Default::default()
+        };
+        sozu_gw_builder::build(&sozu_gw_builder::BuildConfig::default(), &inputs)
+            .routes
+            .remove(0)
+    }
+
+    /// The one parent status written for `route` over `current`.
+    fn written(route: &RouteResult, current: &[RouteParentStatus]) -> Vec<RouteParentStatus> {
+        route_parents(
+            "sozu.io/gateway-controller",
+            route,
+            current,
+            Some(1),
+            &GatewayScope::default(),
+        )
+    }
+
+    /// Six rules, each to a Service of its own.
+    fn six_rules(service: &str) -> Vec<serde_json::Value> {
+        (0..6)
+            .map(|i| {
+                json!({
+                    "matches": [{ "path": { "type": "PathPrefix", "value": format!("/{i}") } }],
+                    "backendRefs": [{ "name": format!("{service}{i}"), "port": 80 }]
+                })
+            })
+            .collect()
+    }
+
+    /// What an accepted route is served without is told in its `Accepted`
+    /// message, whatever it is; what `PartiallyInvalid` or a
+    /// `ResolvedRefs: False` is about stays there. Built from real objects,
+    /// so a problem the builder reports in a new place is covered as it
+    /// reaches the status.
+    #[test]
+    fn the_accepted_message_lists_what_no_other_condition_tells() {
+        let route = built_route(
+            &["ok.example.com", "xn--a.example.com"],
+            json!([
+                { "matches": [{ "path": { "type": "PathPrefix", "value": "/v1" } }],
+                  "filters": [
+                    { "type": "URLRewrite", "urlRewrite": { "path": {
+                        "type": "ReplacePrefixMatch", "replacePrefixMatch": "/" } } }],
+                  "timeouts": { "request": "1s" },
+                  "backendRefs": [{ "name": "web", "port": 80 }] },
+                { "matches": [{ "path": { "type": "PathPrefix", "value": "/cors" } }],
+                  "filters": [{ "type": "CORS", "cors": {} }],
+                  "backendRefs": [{ "name": "web", "port": 80 }] },
+                { "matches": [{ "path": { "type": "PathPrefix", "value": "/gone" } }],
+                  "backendRefs": [{ "name": "missing", "port": 80 }] }
+            ]),
+        );
+
+        let first = written(&route, &[]);
+        let accepted = condition(&first[0], "Accepted").unwrap();
+        assert_eq!(
+            (accepted.status.as_str(), accepted.reason.as_str()),
+            ("True", "Accepted")
+        );
+        for told in [
+            "\"web\" has no ready endpoints",
+            "\"xn--a.example.com\" cannot be parsed",
+            "rule.timeouts",
+            "ReplacePrefixMatch",
+        ] {
+            assert!(
+                accepted.message.contains(told),
+                "{told}: {}",
+                accepted.message
+            );
+        }
+        for elsewhere in ["CORS", "missing"] {
+            assert!(
+                !accepted.message.contains(elsewhere),
+                "{elsewhere}: {}",
+                accepted.message
+            );
+        }
+        let invalid = condition(&first[0], "PartiallyInvalid").unwrap();
+        assert!(invalid.message.contains("CORS"), "{}", invalid.message);
+        let refs = condition(&first[0], "ResolvedRefs").unwrap();
+        assert_eq!(refs.status, "False");
+        assert!(refs.message.contains("\"missing\""), "{}", refs.message);
+
+        assert_eq!(written(&route, &first), first, "a second pass is a no-op");
+    }
+
+    /// A route refused because Sōzu can parse none of its hostnames says so
+    /// however many other problems compete for the message.
+    #[test]
+    fn a_route_refused_for_its_hostnames_names_them_first() {
+        for service in ["web", "missing"] {
+            let route = built_route(&["xn--a.example.com"], json!(six_rules(service)));
+            let status = written(&route, &[]);
+            let accepted = condition(&status[0], "Accepted").unwrap();
+            assert_eq!(
+                (accepted.status.as_str(), accepted.reason.as_str()),
+                ("False", "UnsupportedValue")
+            );
+            assert!(
+                accepted
+                    .message
+                    .starts_with("hostname \"xn--a.example.com\" cannot be parsed"),
+                "{}",
+                accepted.message
+            );
+            assert!(accepted.message.ends_with("(+2 more)"));
+        }
+    }
+
+    /// One refused because every rule is dropped, which also has a few such
+    /// hostnames, was not refused for them: they are not put first.
+    #[test]
+    fn hostnames_that_refuse_nothing_do_not_hide_the_dropped_rule() {
+        let bad: Vec<String> = (0..6).map(|i| format!("xn--a.{i}.example.com")).collect();
+        let mut names: Vec<&str> = bad.iter().map(String::as_str).collect();
+        names.push("ok.example.com");
+        let rules = json!([{
+            "matches": [{ "headers": [{ "name": "Content Type", "value": "x" }] }],
+            "backendRefs": [{ "name": "web", "port": 80 }]
+        }]);
+        let route = built_route(&names, rules);
+        let status = written(&route, &[]);
+        let accepted = condition(&status[0], "Accepted").unwrap();
+        assert_eq!(accepted.status, "False");
+        assert!(
+            accepted.message.starts_with("header match"),
+            "{}",
+            accepted.message
+        );
+    }
+
+    /// Services without a ready pod come and go: they never take the place
+    /// of what the route is lastingly served without.
+    #[test]
+    fn unready_services_do_not_crowd_out_the_other_caveats() {
+        let mut rules = six_rules("web");
+        rules[0]["retry"] = json!({ "attempts": 3 });
+        rules[0]["filters"] = json!([{ "type": "URLRewrite", "urlRewrite": { "path": {
+            "type": "ReplacePrefixMatch", "replacePrefixMatch": "/" } } }]);
+        let status = written(&built_route(&["ok.example.com"], json!(rules)), &[]);
+        let accepted = condition(&status[0], "Accepted").unwrap();
+        assert_eq!(accepted.status, "True");
+        for told in ["attempts", "ReplacePrefixMatch", "(+3 more)"] {
+            assert!(
+                accepted.message.contains(told),
+                "{told}: {}",
+                accepted.message
+            );
+        }
+    }
+
+    /// A rule served without a filter says so even when a dropped rule, told
+    /// in `PartiallyInvalid`, has the very same one, in whichever order.
+    #[test]
+    fn a_served_rule_keeps_the_caveat_a_dropped_rule_shares() {
+        let rule = |path: &str, filters: serde_json::Value| {
+            json!({
+                "matches": [{ "path": { "type": "PathPrefix", "value": path } }],
+                "filters": filters,
+                "backendRefs": [{ "name": "web", "port": 80 }]
+            })
+        };
+        let mirror = json!({ "type": "RequestMirror",
+            "requestMirror": { "backendRef": { "name": "web", "port": 80 } } });
+        let cors = json!({ "type": "CORS", "cors": {} });
+        let served = rule("/served", json!([mirror]));
+        let dropped = rule("/dropped", json!([mirror, cors]));
+        let plain = rule("/plain", json!([]));
+        for (rules, told) in [
+            (json!([served, dropped]), true),
+            (json!([dropped, served]), true),
+            (json!([plain, dropped]), false),
+        ] {
+            let status = written(&built_route(&["ok.example.com"], rules), &[]);
+            let accepted = condition(&status[0], "Accepted").unwrap();
+            assert_eq!(accepted.status, "True");
+            assert_eq!(
+                accepted.message.contains("RequestMirror"),
+                told,
+                "{}",
+                accepted.message
+            );
+            assert!(!accepted.message.contains("CORS"), "{}", accepted.message);
+            let invalid = condition(&status[0], "PartiallyInvalid").unwrap();
+            assert!(
+                invalid.message.contains("RequestMirror"),
+                "{}",
+                invalid.message
+            );
+        }
+    }
+
+    /// The order the builder finds caveats in, and how often, never reaches
+    /// the message, or each pass would patch the route again.
+    #[test]
+    fn accepted_caveats_are_stable_across_reconciles() {
+        let mut served = parent(None, true);
+        served.problems = vec![
+            Problem::TimeoutsUnsupported,
+            Problem::HeaderMatchLimit {
+                hostname: "a.example.com".into(),
+                limit: 64,
+            },
+            Problem::HostnameWithoutCertificate {
+                hostname: "a.b.example.com".into(),
+                listener: "https".into(),
+            },
+            Problem::FilterUnsupported {
+                kind: "RequestMirror".into(),
+            },
+        ];
+        let mut r = route(vec![served]);
+        let status = |r: &RouteResult, current: &[RouteParentStatus]| {
+            route_parents(
+                "sozu.io/gateway-controller",
+                r,
+                current,
+                Some(3),
+                &GatewayScope::default(),
+            )
+        };
+        let mut first = status(&r, &[]);
+        for condition in &mut first[0].conditions {
+            condition["lastTransitionTime"] = json!("2026-01-01T00:00:00Z");
+        }
+        let message = condition(&first[0], "Accepted").unwrap().message;
+        for told in [
+            "rule.timeouts",
+            "more than 64 header matches",
+            "\"a.b.example.com\"",
+            "RequestMirror",
+        ] {
+            assert!(message.contains(told), "{told}: {message}");
+        }
+        r.parents[0].problems.reverse();
+        r.parents[0].problems.push(Problem::TimeoutsUnsupported);
+        assert_eq!(status(&r, &first), first);
     }
 
     #[test]

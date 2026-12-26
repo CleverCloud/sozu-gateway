@@ -327,6 +327,7 @@ pub(super) fn attach_rule(
     // can be served — whose error answer wins over dropping its matches,
     // which would leave its calls to another rule.
     let filter_reasons: Vec<Problem> = outcome.problems[filter_problems..].to_vec();
+    let filter_gaps = filter_reasons.clone();
     if extension_ref {
         fail_ref(
             &mut outcome.resolved_refs,
@@ -505,12 +506,10 @@ pub(super) fn attach_rule(
         }
     }
 
-    if let Some(cause) = unavailable.filter(|_| !route_matches.is_empty()) {
-        let problem = Problem::AnsweredUnavailable { cause };
-        if !outcome.problems.contains(&problem) {
-            outcome.problems.push(problem);
-        }
+    if !unprogrammable && !route_matches.is_empty() {
+        outcome.kept_filter_gaps.extend(filter_gaps);
     }
+    let before = frontends.len();
     emit_frontends(
         frontends,
         candidates,
@@ -521,6 +520,14 @@ pub(super) fn attach_rule(
         source,
         &mut outcome.problems,
     );
+    // Told only where a match does answer: not when every hostname is refused,
+    // nor on listeners that serve nothing.
+    if let Some(cause) = unavailable.filter(|_| frontends.len() > before) {
+        let problem = Problem::AnsweredUnavailable { cause };
+        if !outcome.problems.contains(&problem) {
+            outcome.problems.push(problem);
+        }
+    }
 }
 
 /// Record `rule` as dropped whole, for `reasons`, its matches searched for a
