@@ -84,8 +84,8 @@ You need:
 
 `ensure_image` in [`scripts/e2e-lib.sh`](scripts/e2e-lib.sh) calls `docker build`, which the
 devcontainer cannot do. [`scripts/build-image-nodocker.sh`](scripts/build-image-nodocker.sh)
-produces the same image with `crane` and prints an `IMAGE`/`DIGEST` pair; exporting those makes
-`ensure_image` skip the docker path and deploy by digest:
+produces the same image with `crane` and ends by printing `export IMAGE=…` and `export DIGEST=…`;
+evaluating those two lines makes `ensure_image` skip the docker path and deploy by digest:
 
 ```bash
 cargo build --release -p sozu-gw-controller
