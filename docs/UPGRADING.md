@@ -4,6 +4,22 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## An Ingress path shadowed by an earlier one is reported
+
+When one Ingress lists the same match twice on one host, the first path serves
+it. A later one naming another Service or port gets none of those requests,
+and nothing said so. It is easy to miss, since `Prefix` paths `/foo` and
+`/foo/` are one match. Such an Ingress now gets a Warning Event,
+`DuplicateMatch`, naming the backend that serves and the one that does not.
+
+Routing is unchanged, so an Ingress that gets the Event after the upgrade was
+already served this way. Remove the later path, or give it a match of its own.
+Repeating a path with the same Service port is still not reported, and neither
+is an HTTPRoute whose rules repeat a match: the Gateway API gives it to the
+first one.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The

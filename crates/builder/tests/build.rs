@@ -1711,6 +1711,241 @@ fn identical_duplicate_routes_are_benign_and_unreported() {
     }
 }
 
+/// Build Ingress `demo/dup` on `app.example.com` with `paths`, each a
+/// `(pathType, path, Service, port)`, beside the Services `web` (80 named
+/// `http`, and 81) and `api` (80). `tls` gives the host a certificate.
+fn build_paths(
+    paths: &[(&str, &str, &str, serde_json::Value)],
+    tls: bool,
+) -> sozu_gw_builder::BuildOutput {
+    let paths: Vec<_> = paths
+        .iter()
+        .map(|(path_type, path, service, port)| {
+            json!({ "path": path, "pathType": path_type,
+                    "backend": { "service": { "name": service, "port": port } } })
+        })
+        .collect();
+    let mut ingress: Ingress = from_json(json!({
+        "apiVersion": "networking.k8s.io/v1", "kind": "Ingress",
+        "metadata": { "name": "dup", "namespace": "demo" },
+        "spec": {
+            "ingressClassName": "sozu",
+            "rules": [{ "host": "app.example.com", "http": { "paths": paths } }]
+        }
+    }));
+    if tls {
+        ingress.spec.as_mut().expect("spec").tls = Some(from_json(json!([
+            { "hosts": ["app.example.com"], "secretName": "app-tls" }
+        ])));
+    }
+    let service = |name: &str, ports: serde_json::Value| -> Service {
+        from_json(json!({
+            "apiVersion": "v1", "kind": "Service",
+            "metadata": { "name": name, "namespace": "demo" },
+            "spec": { "ports": ports }
+        }))
+    };
+    let slice = |name: &str, ports: serde_json::Value| -> EndpointSlice {
+        from_json(json!({
+            "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
+            "metadata": { "name": format!("{name}-abc"), "namespace": "demo",
+                "labels": { "kubernetes.io/service-name": name } },
+            "addressType": "IPv4",
+            "ports": ports,
+            "endpoints": [{ "addresses": ["10.244.0.5"], "conditions": { "ready": true } }]
+        }))
+    };
+    let inputs = Inputs {
+        ingresses: arcs(vec![ingress]),
+        services: arcs(vec![
+            service(
+                "web",
+                json!([{ "name": "http", "port": 80 }, { "name": "alt", "port": 81 }]),
+            ),
+            service("api", json!([{ "name": "http", "port": 80 }])),
+        ]),
+        endpointslices: arcs(vec![
+            slice(
+                "web",
+                json!([{ "name": "http", "port": 8080 }, { "name": "alt", "port": 8081 }]),
+            ),
+            slice("api", json!([{ "name": "http", "port": 8080 }])),
+        ]),
+        secrets: arcs(vec![tls_secret("demo", "app-tls", CERT_A, KEY_A)]),
+        ..Default::default()
+    };
+    build(&BuildConfig::default(), &inputs)
+}
+
+fn duplicate_match(path: &str, winner: &str, shadowed: &str, slash_folded: bool) -> Problem {
+    Problem::DuplicateMatch {
+        hostname: "app.example.com".to_string(),
+        path: path.to_string(),
+        winner: winner.to_string(),
+        shadowed: shadowed.to_string(),
+        slash_folded,
+    }
+}
+
+#[test]
+fn a_path_shadowed_within_its_ingress_is_reported() {
+    // `/foo` and `/foo/` are one `Prefix` match: the first entry serves it,
+    // and the backends listed after it get none of its requests. Each is
+    // named once, however many entries repeat it.
+    let port = || json!({ "number": 80 });
+    let out = build_paths(
+        &[
+            ("Prefix", "/foo", "web", port()),
+            ("Prefix", "/foo/", "api", port()),
+            ("Prefix", "/foo", "api", port()),
+            ("Prefix", "/foo", "web", json!({ "number": 81 })),
+        ],
+        false,
+    );
+    assert_eq!(out.ir.frontends.len(), 1, "one frontend per match");
+    assert_eq!(
+        out.ir.frontends[0].cluster_id.as_deref(),
+        Some("demo.web.80"),
+        "the first entry keeps the match"
+    );
+    assert_eq!(
+        out.results[0].problems,
+        vec![
+            duplicate_match("/foo", "demo.web.80", "demo.api.80", true),
+            duplicate_match("/foo", "demo.web.80", "demo.web.81", true),
+        ]
+    );
+    assert_eq!(out.results[0].problems[0].reason(), "DuplicateMatch");
+    assert_eq!(
+        out.results[0].problems[0].to_string(),
+        "host+path app.example.com/foo is listed more than once in this Ingress, with different \
+         backends: demo.web.80, listed earlier, serves it and demo.api.80 gets none of its \
+         requests (a trailing slash does not tell two Prefix paths apart)"
+    );
+}
+
+#[test]
+fn a_shadowed_path_on_a_tls_host_is_reported_once_by_its_backends() {
+    // The HTTP frontends both answer the HTTPS redirect and differ in nothing
+    // a client sees; the HTTPS ones carry the difference.
+    let out = build_paths(
+        &[
+            ("Exact", "/foo", "web", json!({ "number": 80 })),
+            ("Exact", "/foo", "api", json!({ "number": 80 })),
+        ],
+        true,
+    );
+    assert_eq!(out.ir.frontends.len(), 2, "the redirect and the HTTPS one");
+    assert_eq!(
+        out.results[0].problems,
+        vec![duplicate_match("/foo", "demo.web.80", "demo.api.80", false)]
+    );
+}
+
+#[test]
+fn a_shadowed_path_is_told_of_the_trailing_slash_only_where_it_is_ignored() {
+    let port = || json!({ "number": 80 });
+    for (path_type, path, hinted) in [
+        ("Prefix", "/foo", true),
+        ("Prefix", "/", false),
+        ("Exact", "/foo/", false),
+        ("ImplementationSpecific", "/r.*", false),
+    ] {
+        let out = build_paths(
+            &[
+                (path_type, path, "web", port()),
+                (path_type, path, "api", port()),
+            ],
+            false,
+        );
+        let [problem @ Problem::DuplicateMatch { .. }] = out.results[0].problems.as_slice() else {
+            panic!("{path_type} {path}: {:?}", out.results[0].problems);
+        };
+        assert_eq!(
+            problem.to_string().contains("trailing slash"),
+            hinted,
+            "{path_type} {path}: {problem}"
+        );
+    }
+}
+
+#[test]
+fn a_repeated_path_that_shadows_nothing_is_not_reported() {
+    let number = || json!({ "number": 80 });
+    for (case, paths, frontends) in [
+        (
+            "one Service port by number and by name",
+            [
+                ("Prefix", "/foo", "web", number()),
+                ("Prefix", "/foo/", "web", json!({ "name": "http" })),
+            ],
+            1,
+        ),
+        (
+            "an Exact path keeps its trailing slash",
+            [
+                ("Exact", "/foo", "web", number()),
+                ("Exact", "/foo/", "api", number()),
+            ],
+            2,
+        ),
+        (
+            "Exact and Prefix are two matches",
+            [
+                ("Exact", "/foo", "web", number()),
+                ("Prefix", "/foo", "api", number()),
+            ],
+            2,
+        ),
+    ] {
+        let out = build_paths(&paths, false);
+        assert_eq!(out.ir.frontends.len(), frontends, "{case}");
+        assert!(
+            out.results[0].problems.is_empty(),
+            "{case}: {:?}",
+            out.results[0].problems
+        );
+    }
+
+    // An earlier entry that programs nothing does not hold the match.
+    let out = build_paths(
+        &[
+            ("Prefix", "/foo", "ghost", number()),
+            ("Prefix", "/foo/", "api", number()),
+        ],
+        false,
+    );
+    assert_eq!(
+        out.ir.frontends[0].cluster_id.as_deref(),
+        Some("demo.api.80")
+    );
+    assert!(
+        matches!(
+            out.results[0].problems.as_slice(),
+            [Problem::ServiceNotFound { .. }]
+        ),
+        "{:?}",
+        out.results[0].problems
+    );
+}
+
+#[test]
+fn a_shadowed_path_report_names_both_backends_whatever_the_path_length() {
+    // An Ingress path has no length bound, an Event note has one.
+    let service = |c: &str| format!("{}.{}.65535.tcp", "n".repeat(63), c.repeat(63));
+    let message = Problem::DuplicateMatch {
+        hostname: "h".repeat(253),
+        path: format!("/{}", "é".repeat(5000)),
+        winner: service("a"),
+        shadowed: service("b"),
+        slash_folded: true,
+    }
+    .to_string();
+    assert!(message.len() <= 900, "{} bytes", message.len());
+    assert!(message.contains(&service("a")), "{message}");
+    assert!(message.contains(&service("b")), "{message}");
+}
+
 #[test]
 fn referenced_services_cover_resolved_and_unresolved_backends() {
     // The EndpointSlice ping filter feeds on this set: a Service must be in it
