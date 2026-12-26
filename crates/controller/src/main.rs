@@ -971,6 +971,35 @@ fn missing_gateway_crds(served: [bool; 4]) -> Vec<&'static str> {
         .collect()
 }
 
+/// Hands each watch a kube client of its own.
+///
+/// kube's connector speaks HTTP/1 only, so a running WATCH occupies its
+/// connection until it ends. A `Client` and its clones share one connection
+/// pool, and the pool can take back a connection whose response is still
+/// streaming: hyper's readiness signal can be raised again just before the
+/// request it announced goes out, and the pool then reads the connection as
+/// idle as soon as the response head is in. The next request drawn from that
+/// pool waits behind the stream, up to a whole watch timeout, and nothing
+/// reports it: the request has no response yet, so the watcher has no stream
+/// for its idle timeout to guard. A watcher never has two requests in flight,
+/// so in a pool of its own there is no other request to hold up.
+///
+/// Each client is built from the config, credentials included: with a
+/// kubeconfig naming an `exec` plugin, that plugin runs for every watch.
+struct WatchClients(kube::Config);
+
+impl WatchClients {
+    /// The cluster-wide API of one kind, for the one watcher that drives it.
+    fn api<K>(&self) -> Result<Api<K>>
+    where
+        K: Resource<DynamicType = ()>,
+    {
+        let client = Client::try_from(self.0.clone())
+            .with_context(|| format!("create the kube client of the {} watch", K::kind(&())))?;
+        Ok(Api::all(client))
+    }
+}
+
 /// Clamp a kube `Config` to one-shot-call timeouts (see the `ops_client`
 /// construction in `main`): connecting or waiting minutes on a single
 /// GET/PATCH is never right for best-effort calls made inline in the
@@ -1060,7 +1089,7 @@ async fn verify_gateway_identity(args: &Args, client: &Client) -> Result<()> {
 async fn run_provisioner(
     args: &Args,
     path: &str,
-    watch_client: Client,
+    watch_clients: WatchClients,
     ops_client: Client,
     ready: Arc<AtomicBool>,
 ) -> Result<()> {
@@ -1071,7 +1100,7 @@ async fn run_provisioner(
     let (tx, mut rx) = mpsc::channel(64);
     let (gateways, writer) = reflector::store();
     spawn_watch(
-        Api::<Gateway>::all(watch_client.clone()),
+        watch_clients.api::<Gateway>()?,
         watch_config(args.watch_timeout_secs),
         writer,
         tx.clone(),
@@ -1079,7 +1108,7 @@ async fn run_provisioner(
     );
     let (classes, writer) = reflector::store();
     spawn_watch(
-        Api::<GatewayClass>::all(watch_client),
+        watch_clients.api::<GatewayClass>()?,
         watch_config(args.watch_timeout_secs),
         writer,
         tx,
@@ -1438,17 +1467,17 @@ async fn main() -> Result<()> {
     let ready = Arc::new(AtomicBool::new(false));
     health::spawn(args.health_listen, ready.clone());
 
-    let client = {
+    let watch_clients = {
         let mut cfg = kube::Config::infer()
             .await
-            .context("create kube client (in-cluster or kubeconfig)")?;
+            .context("infer kube config (in-cluster or kubeconfig)")?;
         if args.kube_read_timeout_secs > 0 {
             cfg.read_timeout = Some(Duration::from_secs(args.kube_read_timeout_secs));
         }
-        Client::try_from(cfg).context("create kube client (in-cluster or kubeconfig)")?
+        WatchClients(cfg)
     };
-    // Second client for one-shot calls (status writes, Events, probes), with
-    // tight timeouts. The default client has **no read timeout at all** —
+    // One client for all one-shot calls (status writes, Events, probes), with
+    // tight timeouts. A default client has **no read timeout at all** —
     // `kube::Config` sets `read_timeout: None` in every constructor, and the
     // ~295 s often attributed to it is the *watcher's* idle timeout
     // (`timeoutSeconds` + a 5 s margin), which guards watch streams and nothing
@@ -1464,7 +1493,7 @@ async fn main() -> Result<()> {
         Client::try_from(cfg).context("create bounded ops client")?
     };
     if let Some(path) = &args.provision_template {
-        return run_provisioner(&args, path, client, ops_client, ready).await;
+        return run_provisioner(&args, path, watch_clients, ops_client, ready).await;
     }
     let agent = SozuAgentHandle::spawn(&args.socket).context("spawn sozu-agent")?;
 
@@ -1505,20 +1534,14 @@ async fn main() -> Result<()> {
     let answers_listener_sets = args.gateway_scope.answers_listener_sets();
     let (ingresses, w) = reflector::store();
     if serves_ingresses {
-        spawn_watch::<Ingress>(
-            Api::all(client.clone()),
-            watch_all(),
-            w,
-            tx.clone(),
-            "ingress",
-        );
+        spawn_watch::<Ingress>(watch_clients.api()?, watch_all(), w, tx.clone(), "ingress");
     }
     // Namespaces are watched for their **labels**: that is what
     // `allowedRoutes.namespaces.selector` selects on, and a label edit changes
     // which routes a listener admits, so it has to wake the loop.
     let (namespaces, w) = reflector::store();
     spawn_watch::<Namespace>(
-        Api::all(client.clone()),
+        watch_clients.api()?,
         watch_all(),
         w,
         tx.clone(),
@@ -1527,7 +1550,7 @@ async fn main() -> Result<()> {
     let (ingress_classes, w) = reflector::store();
     if serves_ingresses {
         spawn_watch::<IngressClass>(
-            Api::all(client.clone()),
+            watch_clients.api()?,
             watch_all(),
             w,
             tx.clone(),
@@ -1535,19 +1558,13 @@ async fn main() -> Result<()> {
         );
     }
     let (services, w) = reflector::store();
-    spawn_watch::<Service>(
-        Api::all(client.clone()),
-        watch_all(),
-        w,
-        tx.clone(),
-        "service",
-    );
+    spawn_watch::<Service>(watch_clients.api()?, watch_all(), w, tx.clone(), "service");
     let (endpointslices, w) = reflector::store();
     let ping_set = referenced_services.clone();
     let slice_tx = tx.clone();
     let slice_endpoint_tx = endpoint_tx.clone();
     spawn_watch_notified::<EndpointSlice, _>(
-        Api::all(client.clone()),
+        watch_clients.api()?,
         watch_all(),
         w,
         "endpointslice",
@@ -1562,7 +1579,7 @@ async fn main() -> Result<()> {
     // maximal blast radius. The field selector bounds both.
     let (secrets, w) = reflector::store();
     spawn_watch::<Secret>(
-        Api::all(client.clone()),
+        watch_clients.api()?,
         watch_all().fields("type=kubernetes.io/tls"),
         w,
         tx.clone(),
@@ -1586,28 +1603,28 @@ async fn main() -> Result<()> {
     if gateway_api_enabled {
         info!("Gateway API detected; watching gateway.networking.k8s.io resources");
         spawn_watch::<GatewayClass>(
-            Api::all(client.clone()),
+            watch_clients.api()?,
             watch_all(),
             gc_w,
             tx.clone(),
             "gatewayclass",
         );
         spawn_watch::<Gateway>(
-            Api::all(client.clone()),
+            watch_clients.api()?,
             watch_all(),
             gw_w,
             tx.clone(),
             "gateway",
         );
         spawn_watch::<HttpRoute>(
-            Api::all(client.clone()),
+            watch_clients.api()?,
             watch_all(),
             hr_w,
             tx.clone(),
             "httproute",
         );
         spawn_watch::<ReferenceGrant>(
-            Api::all(client.clone()),
+            watch_clients.api()?,
             watch_all(),
             rg_w,
             tx.clone(),
@@ -1616,7 +1633,7 @@ async fn main() -> Result<()> {
         // Layer-4 route kinds, each watched only when its CRD is served.
         if gw_api.tcp_routes {
             spawn_watch::<TcpRoute>(
-                Api::all(client.clone()),
+                watch_clients.api()?,
                 watch_all(),
                 tcp_w,
                 tx.clone(),
@@ -1627,7 +1644,7 @@ async fn main() -> Result<()> {
         }
         if gw_api.udp_routes {
             spawn_watch::<UdpRoute>(
-                Api::all(client.clone()),
+                watch_clients.api()?,
                 watch_all(),
                 udp_w,
                 tx.clone(),
@@ -1638,7 +1655,7 @@ async fn main() -> Result<()> {
         }
         if gw_api.grpc_routes {
             spawn_watch::<GrpcRoute>(
-                Api::all(client.clone()),
+                watch_clients.api()?,
                 watch_all(),
                 grpc_w,
                 tx.clone(),
@@ -1649,7 +1666,7 @@ async fn main() -> Result<()> {
         }
         if gw_api.listener_sets && answers_listener_sets {
             spawn_watch::<ListenerSet>(
-                Api::all(client.clone()),
+                watch_clients.api()?,
                 watch_all(),
                 ls_w,
                 tx.clone(),
@@ -1668,7 +1685,7 @@ async fn main() -> Result<()> {
     // would be served in cleartext.
     if gw_api.backend_tls_policies {
         spawn_watch::<BackendTlsPolicy>(
-            Api::all(client.clone()),
+            watch_clients.api()?,
             watch_all(),
             btls_w,
             tx.clone(),
@@ -1685,7 +1702,7 @@ async fn main() -> Result<()> {
         let policies = backend_tls_policies.clone();
         let cm_tx = tx.clone();
         spawn_watch_trimmed::<ConfigMap, _, _>(
-            Api::all(client.clone()),
+            watch_clients.api()?,
             watch_all().page_size(CONFIG_MAP_PAGE_SIZE),
             cm_w,
             "configmap",
@@ -2500,6 +2517,48 @@ mod tests {
         for t in [cfg.connect_timeout, cfg.read_timeout, cfg.write_timeout] {
             assert!(t.expect("bounded") <= Duration::from_secs(30));
         }
+    }
+
+    /// Two watches must never draw from one connection pool: a request of one
+    /// could then wait behind the running stream of the other. Requests sent
+    /// one after the other reuse the connection of a shared pool, so counting
+    /// the connections tells the pools apart without having to hit the race.
+    #[tokio::test]
+    async fn each_watch_has_its_own_connections() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted = connections.clone();
+        // An apiserver of empty lists, keeping its connections alive.
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                accepted.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let body = r#"{"metadata":{"resourceVersion":"1"},"items":[]}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let mut request = Vec::new();
+                    while matches!(stream.read_buf(&mut request).await, Ok(n) if n > 0) {
+                        if request.ends_with(b"\r\n\r\n") {
+                            request.clear();
+                            stream.write_all(response.as_bytes()).await.unwrap();
+                        }
+                    }
+                });
+            }
+        });
+
+        let clients = WatchClients(kube::Config::new(url.parse().unwrap()));
+        let services = clients.api::<Service>().unwrap();
+        let classes = clients.api::<GatewayClass>().unwrap();
+        let page = kube::api::ListParams::default();
+        services.list(&page).await.unwrap();
+        classes.list(&page).await.unwrap();
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
