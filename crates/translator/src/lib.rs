@@ -30,7 +30,7 @@
 #![forbid(unsafe_code)]
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::net::SocketAddr;
 
 use sozu_command_lib::certificate::{parse_pem, split_certificate_chain};
@@ -1024,13 +1024,66 @@ fn drop_superseded_backend_removes(requests: Vec<Request>) -> Vec<Request> {
 // Diff building blocks
 // ----------------------------------------------------------------------------
 
+/// A backend as `ConfigState::diff` pairs the two sides: cluster id, then
+/// backend id. The address is not part of it.
+type BackendId<'a> = (&'a str, &'a str);
+
+fn backend_id(b: &ir::Backend) -> BackendId<'_> {
+    (&b.cluster_id, &b.backend_id)
+}
+
+/// The backends `a` and `b` hold alike, for [`routing_state`] to leave out of
+/// both.
+///
+/// `ConfigState` scans and sorts a cluster's whole backend list again on every
+/// add, so folding one costs the square of the largest Service, on every pass,
+/// a resync that changes nothing included. Left out of both sides, a backend
+/// takes no part in their diff or comparison, and changes nothing else in it:
+/// - an id counts as unchanged only when every entry under it is equal on
+///   both sides, so whatever the diff pairs, it still pairs, or it would have
+///   paired equals;
+/// - its cluster is declared on both sides, so it is neither removed with it
+///   nor refused for naming a cluster that is missing (`ClusterNotFound`);
+/// - no other object is accepted, refused or compared by a cluster's
+///   backends: Sōzu looks at them only for a `unix_path`, which the IR never
+///   sets.
+fn unchanged_backends<'a>(a: &'a ir::Ir, b: &'a ir::Ir) -> HashSet<BackendId<'a>> {
+    fn declared(ir: &ir::Ir) -> HashSet<&str> {
+        ir.clusters.iter().map(|c| c.id.as_str()).collect()
+    }
+    fn by_id(ir: &ir::Ir) -> HashMap<BackendId<'_>, Vec<&ir::Backend>> {
+        let mut out: HashMap<BackendId, Vec<&ir::Backend>> = HashMap::new();
+        for backend in &ir.backends {
+            out.entry(backend_id(backend)).or_default().push(backend);
+        }
+        out
+    }
+    let (in_a, in_b, held) = (declared(a), declared(b), by_id(b));
+    by_id(a)
+        .into_iter()
+        .filter(|(id, backends)| {
+            in_a.contains(id.0) && in_b.contains(id.0) && held.get(id) == Some(backends)
+        })
+        .map(|(id, _)| id)
+        .collect()
+}
+
 /// Fold the IR's routing graph (clusters/backends/frontends, NO certificates)
-/// into a `ConfigState`. Certificates are handled separately, so they never
-/// enter the `ConfigState::diff` path.
-fn routing_state(ir: &ir::Ir) -> Result<ConfigState, TranslatorError> {
+/// into a `ConfigState`, but for the backends `unchanged` names
+/// ([`unchanged_backends`]). Certificates are handled separately, so they
+/// never enter the `ConfigState::diff` path.
+fn routing_state(
+    ir: &ir::Ir,
+    unchanged: &HashSet<BackendId>,
+) -> Result<ConfigState, TranslatorError> {
     let mut requests: Vec<Request> = Vec::new();
     requests.extend(cluster_requests(ir));
-    requests.extend(ir.backends.iter().map(backend_request));
+    requests.extend(
+        ir.backends
+            .iter()
+            .filter(|b| !unchanged.contains(&backend_id(b)))
+            .map(backend_request),
+    );
     requests.extend(http_frontend_requests(ir));
     // L4: listeners (active=true, so diff derives ActivateListener) + frontends.
     // No explicit ActivateListener here — dispatching it would need the listener
@@ -1179,17 +1232,27 @@ pub fn ir_to_requests(ir: &ir::Ir) -> Vec<Request> {
     canonicalize(requests)
 }
 
+/// The routing half of [`reconcile`], in no particular order: the diff of the
+/// two sides, neither holding the backends `unchanged` names.
+fn routing_requests(
+    previous: &ir::Ir,
+    desired: &ir::Ir,
+    unchanged: &HashSet<BackendId>,
+) -> Result<Vec<Request>, TranslatorError> {
+    let previous_state = routing_state(previous, unchanged)?;
+    Ok(drop_superseded_backend_removes(expand_cluster_removals(
+        &previous_state,
+        previous_state.diff(&routing_state(desired, unchanged)?),
+    )))
+}
+
 /// Minimal, dependency-safe requests to converge a `previous` applied IR towards
 /// the `desired` IR. Idempotent: `reconcile(&ir, &ir)` is empty. The controller
 /// keeps `previous` as its shadow and swaps it to `desired` only after a
 /// successful apply.
 pub fn reconcile(previous: &ir::Ir, desired: &ir::Ir) -> Result<Vec<Request>, TranslatorError> {
     check_cluster_references(desired)?;
-    let previous_state = routing_state(previous)?;
-    let routing = drop_superseded_backend_removes(expand_cluster_removals(
-        &previous_state,
-        previous_state.diff(&routing_state(desired)?),
-    ));
+    let routing = routing_requests(previous, desired, &unchanged_backends(previous, desired))?;
     let mut requests: Vec<(CertRank, Request)> = routing
         .into_iter()
         .map(|req| (CertRank::Gains, req))
@@ -1291,5 +1354,82 @@ mod transfer_order_tests {
             .collect();
         let order = transfer_order(&backwards);
         assert!(order.iter().enumerate().all(|(i, &p)| p == LENGTH - 1 - i));
+    }
+}
+
+#[cfg(test)]
+mod unchanged_backend_tests {
+    use super::*;
+
+    /// Every state over two clusters of these backend entries: `a#80` at two
+    /// weights, alone or together, another of `a`'s and one of `b`'s. The
+    /// builder never writes one id twice, but a shadow is read back from
+    /// disk. A state may leave a cluster undeclared, as a shadow could.
+    fn states() -> Vec<ir::Ir> {
+        let cluster = |id: &str| ir::Cluster {
+            id: id.to_string(),
+            load_balancing: ir::LbAlgorithm::RoundRobin,
+            sticky_session: false,
+            https_redirect: false,
+            max_connections_per_ip: None,
+            retry_after: None,
+            http2: false,
+            health_check: None,
+        };
+        let backend = |cluster: &str, port: u16, weight: Option<i32>| ir::Backend {
+            cluster_id: cluster.to_string(),
+            backend_id: format!("{cluster}#{port}"),
+            address: SocketAddr::from(([10, 0, 0, 1], port)),
+            weight,
+            sticky_id: None,
+        };
+        let entries = [
+            backend("a", 80, None),
+            backend("a", 80, Some(5)),
+            backend("a", 81, None),
+            backend("b", 80, None),
+        ];
+        let mut out = Vec::new();
+        for clusters in [vec!["a", "b"], vec!["b"], vec!["a"]] {
+            for mask in 0..1 << entries.len() {
+                out.push(ir::Ir {
+                    clusters: clusters.iter().map(|id| cluster(id)).collect(),
+                    backends: (0..entries.len())
+                        .filter(|i| mask & (1 << i) != 0)
+                        .map(|i| entries[i].clone())
+                        .collect(),
+                    ..Default::default()
+                });
+            }
+        }
+        out
+    }
+
+    /// Leaving the unchanged backends out sends exactly what diffing all of
+    /// them sends, and fails where it fails.
+    #[test]
+    fn leaving_them_out_changes_no_request() {
+        let states = states();
+        let mut left_out = 0;
+        for previous in &states {
+            for desired in &states {
+                if check_cluster_references(desired).is_err() {
+                    continue;
+                }
+                let unchanged = unchanged_backends(previous, desired);
+                left_out += unchanged.len();
+                let requests = |unchanged: &HashSet<BackendId>| {
+                    routing_requests(previous, desired, unchanged)
+                        .map(canonicalize)
+                        .map_err(|e| e.to_string())
+                };
+                assert_eq!(
+                    requests(&unchanged),
+                    requests(&HashSet::new()),
+                    "{previous:?} -> {desired:?}"
+                );
+            }
+        }
+        assert!(left_out > 0);
     }
 }

@@ -896,8 +896,7 @@ fn on_cpu<T>(f: impl FnOnce() -> T) -> (T, std::time::Duration) {
 /// pods behind it: such a rule programs nothing, so it costs no more than
 /// its reference, in a build that runs inline in the global reconcile. Many
 /// of them to one Service cost the same whether it has one pod or
-/// thousands. (A served rule still reads its Service's pods, once per rule,
-/// as an HTTPRoute rule does.)
+/// thousands. (Served rules read their Service's pods once per build.)
 #[test]
 fn rules_a_filter_takes_out_never_resolve_the_pods_of_their_backend() {
     const ROUTES: usize = 100;

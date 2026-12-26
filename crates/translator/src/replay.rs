@@ -2,7 +2,7 @@
 //! the requests Sōzu acknowledged replayed onto it, adopted only when it
 //! describes exactly what those requests left in Sōzu.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 
 use sozu_command_lib::proto::command::{
@@ -11,7 +11,7 @@ use sozu_command_lib::proto::command::{
 use sozu_command_lib::state::{ConfigState, StateError};
 use sozu_gw_ir as ir;
 
-use crate::{hex, plain, routing_state};
+use crate::{hex, plain, routing_state, unchanged_backends, BackendId};
 
 /// [`apply_acknowledged`], when the IR it returns describes exactly the
 /// routing state Sōzu holds after `acknowledged`; `None` when it cannot be
@@ -41,6 +41,9 @@ use crate::{hex, plain, routing_state};
 /// simulation runs on the linked `sozu-command-lib`, so it models a data
 /// plane of that version's family; a request whose acknowledgement it cannot
 /// explain makes it give up rather than guess, which keeps `previous`.
+/// Backends the replay left as they were and no acknowledged request names
+/// are the same on both sides, and are left out of both, for their cost
+/// ([`unchanged_backends`]).
 ///
 /// Certificates are not part of a routing state, and a certificate request
 /// is left out of the simulation; the replay keys them as Sōzu does. An
@@ -58,8 +61,14 @@ pub fn replay_if_exact(
         return Some(previous.clone());
     }
     let replayed = apply_acknowledged(previous, desired, acknowledged);
-    let simulated = simulate(previous, acknowledged)?;
-    let described = comparable(routing_state(&replayed).ok()?);
+    let mut untouched = unchanged_backends(previous, &replayed);
+    for request in acknowledged {
+        if let Some(id) = named_backend(request) {
+            untouched.remove(&id);
+        }
+    }
+    let simulated = simulate(previous, &untouched, acknowledged)?;
+    let described = comparable(routing_state(&replayed, &untouched).ok()?);
     (described == simulated).then_some(replayed)
 }
 
@@ -255,6 +264,15 @@ fn fingerprint_of(pem: &str) -> Option<String> {
 
 fn certificate_key(c: &ir::Certificate) -> CertificateKey {
     fingerprint_of(&c.certificate).map(|fp| (plain(c.listener), fp))
+}
+
+/// The backend `request` adds or removes, if it does either.
+fn named_backend(request: &Request) -> Option<BackendId<'_>> {
+    match request.request_type.as_ref()? {
+        RequestType::AddBackend(b) => Some((&b.cluster_id, &b.backend_id)),
+        RequestType::RemoveBackend(b) => Some((&b.cluster_id, &b.backend_id)),
+        _ => None,
+    }
 }
 
 fn names_a_certificate(request: &Request) -> bool {
@@ -500,11 +518,15 @@ impl<'a> Replay<'a> {
 // ----------------------------------------------------------------------------
 
 /// The main process's routing state once the agent got `acknowledged`
-/// acknowledged from one holding `previous`'s, in the form [`comparable`]
-/// gives it. `None` when that state cannot be built or a request's
-/// acknowledgement cannot be explained.
-fn simulate(previous: &ir::Ir, acknowledged: &[Request]) -> Option<ConfigState> {
-    let mut state = routing_state(previous).ok()?;
+/// acknowledged from one holding `previous`'s, without the backends
+/// `untouched` names, in the form [`comparable`] gives it. `None` when that
+/// state cannot be built or a request's acknowledgement cannot be explained.
+fn simulate(
+    previous: &ir::Ir,
+    untouched: &HashSet<BackendId>,
+    acknowledged: &[Request],
+) -> Option<ConfigState> {
+    let mut state = routing_state(previous, untouched).ok()?;
     for request in acknowledged {
         if names_a_certificate(request) {
             continue;

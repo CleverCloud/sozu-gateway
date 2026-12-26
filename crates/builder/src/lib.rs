@@ -7,8 +7,10 @@
 //! reporting. No `kube` client, no socket — so it is fully unit-testable.
 #![forbid(unsafe_code)]
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Secret, Service, ServicePort};
@@ -2377,6 +2379,11 @@ pub(crate) struct Index<'a> {
     pub(crate) secrets: BTreeMap<(String, String), &'a Secret>,
     /// (namespace, service-name) -> slices
     pub(crate) slices: BTreeMap<(String, String), Vec<&'a EndpointSlice>>,
+    /// What [`resolve_backends`] read behind each Service port so far, by the
+    /// id of the port's cluster ([`service_port`] gives each entry its own).
+    /// Every route, rule and path naming the port asks again, and reading the
+    /// slices each time would cost a build routes times pods.
+    endpoints: RefCell<BTreeMap<String, PortEndpoints>>,
     /// The controller-wide health-check default, read wherever a Service's
     /// cluster settings are ([`add_service_route`]).
     pub(crate) health_check: &'a HealthCheckDefault,
@@ -2415,9 +2422,19 @@ impl<'a> Index<'a> {
             namespace_labels,
             secrets,
             slices,
+            endpoints: RefCell::default(),
             health_check,
         }
     }
+}
+
+/// What the EndpointSlices of a Service hold for one of its ports.
+#[derive(Clone)]
+struct PortEndpoints {
+    /// The ready pod addresses, sorted and free of duplicates.
+    addresses: Rc<[SocketAddr]>,
+    /// Whether an FQDN slice was left out.
+    fqdn_ignored: bool,
 }
 
 /// A Service port's protocol, `TCP` when unset (the apiserver's default).
@@ -2669,17 +2686,43 @@ fn slice_port<'s>(ports: &'s [EndpointPort], svc_port: &ServicePort) -> Option<&
 /// Resolve an Ingress backend (service + port) to (cluster_id, pod addresses).
 /// Non-fatal findings (an ignored FQDN slice) are appended to `problems`;
 /// the `Err` variant is reserved for failures that leave nothing to program.
-/// The addresses are sorted and free of duplicates.
+/// The addresses are sorted and free of duplicates, and read from the slices
+/// once per build ([`Index::endpoints`]).
 pub(crate) fn resolve_backends(
     index: &Index,
     namespace: &str,
     service: &str,
     port_ref: &PortRef,
     problems: &mut Vec<Problem>,
-) -> Result<(String, i32, Vec<SocketAddr>), Problem> {
+) -> Result<(String, i32, Rc<[SocketAddr]>), Problem> {
     let (svc_port, cluster_id) = service_port(index, namespace, service, port_ref)?;
+    let endpoints = index
+        .endpoints
+        .borrow_mut()
+        .entry(cluster_id.clone())
+        .or_insert_with(|| port_endpoints(index, namespace, service, svc_port))
+        .clone();
+    // Told to every object naming the Service, not only the first.
+    if endpoints.fqdn_ignored {
+        let problem = Problem::FqdnEndpointsUnsupported {
+            service: service.to_string(),
+        };
+        if !problems.contains(&problem) {
+            problems.push(problem);
+        }
+    }
+    Ok((cluster_id, svc_port.port, endpoints.addresses))
+}
 
+/// Read the ready pod addresses behind `svc_port` from the Service's slices.
+fn port_endpoints(
+    index: &Index,
+    namespace: &str,
+    service: &str,
+    svc_port: &ServicePort,
+) -> PortEndpoints {
     let mut addrs = Vec::new();
+    let mut fqdn_ignored = false;
     if let Some(slices) = index
         .slices
         .get(&(namespace.to_string(), service.to_string()))
@@ -2690,12 +2733,7 @@ pub(crate) fn resolve_backends(
             // a misleading NoReadyEndpoints. Report it and skip the slice;
             // IPv4/IPv6 slices for the same Service keep resolving.
             if slice.address_type == "FQDN" {
-                let problem = Problem::FqdnEndpointsUnsupported {
-                    service: service.to_string(),
-                };
-                if !problems.contains(&problem) {
-                    problems.push(problem);
-                }
+                fqdn_ignored = true;
                 continue;
             }
             let pod_port = slice
@@ -2731,7 +2769,10 @@ pub(crate) fn resolve_backends(
 
     addrs.sort();
     addrs.dedup();
-    Ok((cluster_id, svc_port.port, addrs))
+    PortEndpoints {
+        addresses: addrs.into(),
+        fqdn_ignored,
+    }
 }
 
 /// Parse the `sozu.io/load-balancing` annotation value. Unknown values (and the
@@ -2929,7 +2970,14 @@ pub(crate) fn add_service_route_as(
         }
         None
     });
-    clusters.entry(cluster_id.clone()).or_insert(ir::Cluster {
+    // The id names one Service port and variant, and nothing takes a backend
+    // out before every route is built: the first reference already added the
+    // cluster's backends, and spelling every id again for each path would
+    // cost a build paths times pods.
+    if clusters.contains_key(&cluster_id) {
+        return Ok((cluster_id, !addrs.is_empty()));
+    }
+    let cluster = ir::Cluster {
         id: cluster_id.clone(),
         load_balancing: s.load_balancing,
         sticky_session: s.sticky_session,
@@ -2940,19 +2988,16 @@ pub(crate) fn add_service_route_as(
         // layer-4 route ignores `appProtocol`.
         http2: false,
         health_check,
-    });
+    };
+    clusters.insert(cluster_id.clone(), cluster);
     let backend_ids: Vec<String> = addrs
         .iter()
         .map(|addr| format!("{cluster_id}#{addr}"))
         .collect();
-    // Keyed on the cluster's own setting, not this call's: the first reference
-    // to a cluster fixes it (`or_insert` above), and a sticky cluster needs a
-    // sticky id on every backend.
-    let sticky = clusters
-        .get(&cluster_id)
-        .is_some_and(|cluster| cluster.sticky_session);
+    // A sticky cluster needs a sticky id on every backend.
     let service_uid = svc.and_then(|s| s.metadata.uid.as_deref()).unwrap_or("");
-    let mut sticky_ids = sticky
+    let mut sticky_ids = s
+        .sticky_session
         .then(|| sticky_ids(service_uid, &backend_ids))
         .map(Vec::into_iter);
     for (addr, backend_id) in addrs.iter().zip(backend_ids) {
@@ -5532,6 +5577,55 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
         routes: gw.routes,
         backend_tls_policies,
         referenced_services: referenced,
+    }
+}
+
+#[cfg(test)]
+mod endpoint_reads {
+    use super::*;
+
+    /// A Service port's slices are read once per build: every later lookup,
+    /// however it names the port, shares the first one's addresses. Another
+    /// port of the Service keeps its own.
+    #[test]
+    fn a_service_port_is_read_once() {
+        let service: Service = serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "web", "namespace": "demo" },
+            "spec": { "ports": [
+                { "name": "http", "port": 80 },
+                { "name": "admin", "port": 81 }
+            ] }
+        }))
+        .expect("valid Service");
+        let slice: EndpointSlice = serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "web-1", "namespace": "demo",
+                "labels": { "kubernetes.io/service-name": "web" } },
+            "addressType": "IPv4",
+            "ports": [
+                { "name": "http", "port": 8080, "protocol": "TCP" },
+                { "name": "admin", "port": 8081, "protocol": "TCP" }
+            ],
+            "endpoints": [{ "addresses": ["10.0.0.1"], "conditions": { "ready": true } }]
+        }))
+        .expect("valid EndpointSlice");
+        let inputs = Inputs {
+            services: vec![Arc::new(service)],
+            endpointslices: vec![Arc::new(slice)],
+            ..Default::default()
+        };
+        let health_check = HealthCheckDefault::default();
+        let index = Index::build(&inputs, &health_check);
+        let read = |port: PortRef| {
+            resolve_backends(&index, "demo", "web", &port, &mut Vec::new())
+                .expect("resolves")
+                .2
+        };
+        let first = read(PortRef::HttpNumber(80));
+        assert_eq!(first[..], [SocketAddr::from(([10, 0, 0, 1], 8080))]);
+        assert!(Rc::ptr_eq(&first, &read(PortRef::HttpNumber(80))));
+        assert!(Rc::ptr_eq(&first, &read(PortRef::Name("http".into()))));
+        let admin = read(PortRef::HttpNumber(81));
+        assert_eq!(admin[..], [SocketAddr::from(([10, 0, 0, 1], 8081))]);
     }
 }
 
