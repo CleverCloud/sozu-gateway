@@ -3549,12 +3549,11 @@ impl ArbitrationRound {
 ///
 /// [`add_service_route`] creates a cluster, check included, as soon as a
 /// route resolves its Service — before route-key arbitration and before a
-/// layer-4 socket is settled — and a cluster no frontend names is still sent
-/// to Sōzu, whose every worker on every replica would then probe backends
-/// nothing is routed to: the loser of a route-key collision, a UDPRoute that
-/// lost its socket (its datagram-only backends then get TCP probes), a rule
-/// whose every match was skipped. A redirect frontend sends nothing to its
-/// cluster, so it keeps none alive.
+/// layer-4 socket is settled — and every worker on every replica probes the
+/// backends of a cluster that carries one, traffic or not. A cluster no
+/// frontend names is dropped afterwards ([`drop_unrouted_clusters`]), but one
+/// only a redirect names stays: Sōzu sends it nothing, so it is not probed
+/// either.
 ///
 /// UDP: the translator marks a cluster UDP as soon as one UDP frontend names
 /// it and then leaves the check out (Sōzu does not refuse one there, and has
@@ -3723,6 +3722,37 @@ fn settle_health_checks(
             cluster.health_check = None;
         }
     }
+}
+
+/// Drop every cluster no programmed frontend names, and its backends.
+///
+/// [`add_service_route`] creates a cluster as soon as a route resolves its
+/// Service, and only arbitration tells whether anything of the route is
+/// programmed: the loser of a route key or of a layer-4 socket, a rule whose
+/// every match is dropped or skipped and a refused GRPCRoute would each leave
+/// Sōzu a cluster nothing routes to, updated every time its pods change.
+///
+/// `frontends` are the final ones, the copies of [`lift_header_matches`]
+/// included. Naming is what counts, not carrying traffic: a redirect frontend
+/// keeps its cluster though Sōzu never reaches it, because the translator
+/// refuses a frontend whose cluster is not declared. A weighted rule's cluster
+/// is named by its layer-4 frontend, and
+/// [`gateway::grpc::UNAVAILABLE_CLUSTER`] by the matches it answers for. The
+/// Services stay in [`BuildOutput::referenced_services`]: what their routes
+/// are told still follows their endpoints.
+fn drop_unrouted_clusters(
+    clusters: &mut BTreeMap<String, ir::Cluster>,
+    backends: &mut BTreeMap<String, ir::Backend>,
+    frontends: &[ir::Frontend],
+    l4_frontends: &[ir::L4Frontend],
+) {
+    let named: BTreeSet<&str> = frontends
+        .iter()
+        .filter_map(|f| f.cluster_id.as_deref())
+        .chain(l4_frontends.iter().map(|f| f.cluster_id.as_str()))
+        .collect();
+    clusters.retain(|id, _| named.contains(id.as_str()));
+    backends.retain(|_, backend| named.contains(backend.cluster_id.as_str()));
 }
 
 /// The most frontends [`lift_header_matches`] adds on one (listener,
@@ -5507,6 +5537,10 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
         .map(|sf| sf.frontend)
         .chain(copies)
         .collect();
+    // Last, once nothing adds or takes a frontend any more. The settlements
+    // above read the clusters by the frontends naming them, so none of them
+    // misses one dropped here.
+    drop_unrouted_clusters(&mut clusters, &mut backends, &frontends, &gw.l4_frontends);
 
     // Merge certs that share Sōzu's (listener, fingerprint) identity, unioning
     // their names, then order deterministically. This subsumes exact-duplicate

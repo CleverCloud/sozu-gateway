@@ -4,6 +4,33 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## A Service only unserved routes name is no longer in Sōzu
+
+A route that programs nothing used to leave its Service in Sōzu all the same: a
+cluster holding every ready pod, updated each time they changed, that no
+request could reach. That covered an Ingress, HTTPRoute or GRPCRoute beaten to
+its route key (`RouteCollision`), a TCPRoute or UDPRoute beaten to its port
+(`L4RouteConflict`), a rule whose every match is dropped or skipped, and a
+refused GRPCRoute. The controller now sends Sōzu only the clusters a programmed
+route names.
+
+No route changes, and neither do statuses and Events. What you may notice:
+
+- **Those clusters disappear from `sozu` state listings, and their series from
+  `/metrics` when `metrics.perCluster` is on.** An alert or a dashboard that
+  reads such a series to tell a Service exists stops seeing it.
+- **A controller restarted alone removes them on its first reconcile**, with
+  `RemoveBackend` and `RemoveCluster` requests and nothing else. A Pod rollout,
+  as a chart upgrade does, starts Sōzu without them.
+- **A route that loses its key or its port later has its backends removed with
+  it**, as when the route is deleted, unless another route is served through
+  the same Service port.
+
+The IR and the shadow format are unchanged, and a downgrade needs no Sōzu
+restart: the older controller adds the clusters back.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The
