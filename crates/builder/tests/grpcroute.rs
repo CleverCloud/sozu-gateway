@@ -2944,6 +2944,56 @@ fn assert_refused(parent: &RouteParentResult, named: &str, case: &str) {
     );
 }
 
+/// A route refused on a hostname reads why its match would be skipped only in
+/// that refusal: however long the header values, it names the match, the route
+/// it lost to and the reason.
+#[test]
+fn a_refused_route_reads_the_reason_whatever_the_length_of_the_header_values() {
+    let rule = |header: &str, value: &str, service: &str| {
+        json!([{ "matches": [{ "method": { "service": "pkg.Echo", "method": "Say" },
+                               "headers": [{ "name": header, "value": value }] }],
+                 "backendRefs": [{ "name": service, "port": 8080 }] }])
+    };
+    for length in [20, 120, 300, 1000, 4096] {
+        let value = "v".repeat(length);
+        let at = |name, created, rules| {
+            grpc_route_at(
+                name,
+                created,
+                Some("http"),
+                Some(&["app.example.com"]),
+                rules,
+            )
+        };
+        let out = build(
+            &h2c(),
+            &inputs(vec![
+                at("winner", "2025-01-01T00:00:00Z", rule("a", &value, "api")),
+                at("error", "2026-01-01T00:00:00Z", rule("b", &value, "nope")),
+            ]),
+        );
+        let problems = &route(&out, RouteKind::GrpcRoute, "error").parents[0].problems;
+        let message = problems
+            .iter()
+            .find(|p| matches!(p, Problem::UnavailableMatchUnordered { .. }))
+            .unwrap_or_else(|| panic!("{length}: {problems:?}"))
+            .to_string();
+        assert!(message.len() <= 900, "{length}: {message}");
+        for expected in [
+            "this route is not served on app.example.com",
+            "the header match POST exact /pkg.Echo/Say",
+            "GRPCRoute demo/winner",
+            "Sōzu serves the first matching path regex that names it, in the order it holds them",
+            "the match was skipped on that hostname)",
+        ] {
+            assert!(
+                message.contains(expected),
+                "{length}: {expected:?} in {message}"
+            );
+        }
+    }
+}
+
 /// A route refused on a hostname takes its other matches with it, so the
 /// matches they had skipped come back, and can in turn skip a match answered
 /// `UNAVAILABLE` there: each refusal settles the hostname again. On a route

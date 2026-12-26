@@ -141,6 +141,9 @@ may notice on the first reconcile after the upgrade:
   message is cut to 900 bytes, on a character boundary, before it reaches an
   Event or a condition: one built from long service names, regular
   expressions or route names keeps its head and loses its end.
+  The reports of a skipped match and of a lost route key cut each long
+  hostname, path, header value and route name instead (marked `…`), so they
+  still name the competing route or the cluster served instead, and why.
 
 The IR and the shadow format are unchanged: a downgraded controller removes
 the GRPCRoute frontends and their clusters, `sozu-gateway.unavailable`

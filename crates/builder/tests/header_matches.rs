@@ -1716,6 +1716,50 @@ fn the_match_with_more_header_matches_wins_in_every_order() {
     assert_translates(&out);
 }
 
+/// The report of a skipped match is read in an Event cut to 900 bytes: with a
+/// header value longer than that, it still names the route the match lost to
+/// and says why.
+#[test]
+fn a_long_header_value_leaves_the_competing_route_and_the_reason_in_the_report() {
+    let long = "v".repeat(1000);
+    let out = build_routes(vec![
+        route_at(
+            "winner",
+            "2026-01-01T00:00:00Z",
+            Some("app.example.com"),
+            json!([rule(
+                "v1",
+                json!([{ "headers": [{ "name": "a", "value": long }] }])
+            )]),
+        ),
+        route_at(
+            "loser",
+            "2026-01-01T00:00:01Z",
+            Some("app.example.com"),
+            json!([rule(
+                "v2",
+                json!([{ "headers": [{ "name": "b", "value": long }] }])
+            )]),
+        ),
+    ]);
+    match &parent(&out, "loser").problems[..] {
+        [problem @ Problem::HeaderMatchOverlap { reason, .. }] => {
+            let message = problem.to_string();
+            assert!(message.len() <= 900, "{} bytes", message.len());
+            for expected in [
+                "prefix / with b=\"vvv",
+                "HTTPRoute demo/winner (prefix / with a=\"vvv",
+                "on app.example.com",
+                reason,
+                "the match was skipped on that hostname",
+            ] {
+                assert!(message.contains(expected), "{expected:?} in {message}");
+            }
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 /// Header matches that cannot hold together never compete: different exact
 /// values of one header, or a regex that cannot match the other's value.
 /// Neither do header matches Sōzu orders by its own rules alone (a longer

@@ -1325,15 +1325,41 @@ const MESSAGE_PIECE: usize = 200;
 /// [`EVENT_NOTE_BUDGET`].
 impl std::fmt::Display for Problem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&clip(&Unbounded(self).to_string(), EVENT_NOTE_BUDGET))
+        f.write_str(&clip(
+            &Unbounded(self, MESSAGE_PIECE).to_string(),
+            EVENT_NOTE_BUDGET,
+        ))
     }
 }
 
-/// A [`Problem`]'s message before [`EVENT_NOTE_BUDGET`] bounds it.
-struct Unbounded<'a>(&'a Problem);
+/// The most the report nested in a [`Problem::UnavailableMatchUnordered`]
+/// takes, in bytes: with that message's own text and hostname, within
+/// [`EVENT_NOTE_BUDGET`].
+const NESTED_REPORT_BUDGET: usize = 3 * MESSAGE_PIECE;
+
+/// `skip`'s message within [`NESTED_REPORT_BUDGET`]: its pieces are cut
+/// shorter where it does not fit whole, never the reason after them, which the
+/// owner of a refused route reads nowhere else.
+fn nested_report(skip: &Problem) -> String {
+    let shares = [MESSAGE_PIECE, MESSAGE_PIECE / 2, MESSAGE_PIECE / 4];
+    let mut message = String::new();
+    for share in shares {
+        message = Unbounded(skip, share).to_string();
+        if message.len() <= NESTED_REPORT_BUDGET {
+            break;
+        }
+    }
+    clip(&message, NESTED_REPORT_BUDGET).into_owned()
+}
+
+/// A [`Problem`]'s message before [`EVENT_NOTE_BUDGET`] bounds it, and the
+/// share its reports of a skipped match cut their pieces from
+/// ([`MESSAGE_PIECE`], less for [`nested_report`]).
+struct Unbounded<'a>(&'a Problem, usize);
 
 impl std::fmt::Display for Unbounded<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let piece = self.1;
         match self.0 {
             Problem::SecretNotFound { secret } => write!(f, "TLS Secret {secret:?} not found"),
             Problem::TlsEntryWithoutSecret => {
@@ -1385,6 +1411,11 @@ impl std::fmt::Display for Unbounded<'_> {
                 f,
                 "Service {service:?} gets no health check: {reason}"
             ),
+            // A lost route key and the header matches below name pieces the
+            // tenants chose, a header value of up to 4096 characters among
+            // them, before the text that says why: each is clipped to a share
+            // that leaves room for that text and the longest `reason`, so
+            // `EVENT_NOTE_BUDGET` never cuts it off.
             Problem::RouteCollision {
                 hostname,
                 path,
@@ -1396,7 +1427,10 @@ impl std::fmt::Display for Unbounded<'_> {
                 "the match on host+path {hostname}{path} spells the route key of the frontend \
                  of {winner} in the other regex kind (one read against the request path alone, \
                  the other against the target with its query); Sōzu would hold both and rank \
-                 them by the order it added them where both match, so this match was dropped"
+                 them by the order it added them where both match, so this match was dropped",
+                hostname = clip(hostname, MESSAGE_PIECE),
+                path = clip(path, MESSAGE_PIECE),
+                winner = clip(winner, MESSAGE_PIECE)
             ),
             Problem::RouteCollision {
                 hostname,
@@ -1406,7 +1440,10 @@ impl std::fmt::Display for Unbounded<'_> {
                 ..
             } => write!(
                 f,
-                "host+path {hostname}{path} is already served by {winner}; this route was dropped"
+                "host+path {hostname}{path} is already served by {winner}; this route was dropped",
+                hostname = clip(hostname, MESSAGE_PIECE),
+                path = clip(path, 2 * MESSAGE_PIECE),
+                winner = clip(winner, MESSAGE_PIECE)
             ),
             Problem::RouteCollision {
                 hostname,
@@ -1417,7 +1454,10 @@ impl std::fmt::Display for Unbounded<'_> {
             } => write!(
                 f,
                 "the match on host+path {hostname}{path} shares Sōzu's route key with the \
-                 frontend of {winner} and was dropped"
+                 frontend of {winner} and was dropped",
+                hostname = clip(hostname, MESSAGE_PIECE),
+                path = clip(path, 2 * MESSAGE_PIECE),
+                winner = clip(winner, MESSAGE_PIECE)
             ),
             Problem::InvalidPathRegex { path, reason } => write!(
                 f,
@@ -1634,17 +1674,17 @@ impl std::fmt::Display for Unbounded<'_> {
                 f,
                 "gRPC match {} on {} was skipped: {} ranks higher for calls both match, and \
                  {reason}",
-                clip(method_match, MESSAGE_PIECE),
-                clip(hostname, MESSAGE_PIECE),
-                clip(route, 2 * MESSAGE_PIECE)
+                clip(method_match, piece),
+                clip(hostname, piece / 2),
+                clip(route, 2 * piece)
             ),
             Problem::UnavailableMatchUnordered { hostname, cause } => write!(
                 f,
                 "this route is not served on {}: a match it answers UNAVAILABLE cannot be kept \
                  in the GRPCRoute order there, and skipping it would hand its calls to a \
                  broader match ({})",
-                clip(hostname, MESSAGE_PIECE),
-                clip(cause, 3 * MESSAGE_PIECE)
+                clip(hostname, MESSAGE_PIECE / 2),
+                clip(cause, NESTED_REPORT_BUDGET)
             ),
             Problem::UnavailableMatchRefused { cause, refusal } => write!(
                 f,
@@ -1681,7 +1721,10 @@ impl std::fmt::Display for Unbounded<'_> {
             } => write!(
                 f,
                 "the header match {header_match} on {hostname} would outrank the more specific \
-                 route {route} ({reason}); the match was skipped on that hostname"
+                 route {route} ({reason}); the match was skipped on that hostname",
+                header_match = clip(header_match, piece),
+                hostname = clip(hostname, piece),
+                route = clip(route, piece)
             ),
             Problem::HeaderMatchOutranksRoute {
                 hostname,
@@ -1695,7 +1738,11 @@ impl std::fmt::Display for Unbounded<'_> {
                  {copied} copied above it, and a request that copy and a copy of the more \
                  specific route {route} can both match goes to the latter under Gateway API \
                  precedence, which Sōzu would not do in every order it may hold the two \
-                 ({reason}); the match was skipped on that hostname"
+                 ({reason}); the match was skipped on that hostname",
+                header_match = clip(header_match, 3 * piece / 4),
+                hostname = clip(hostname, piece / 2),
+                copied = clip(copied, piece / 2),
+                route = clip(route, piece / 2)
             ),
             Problem::HeaderMatchOverlap {
                 hostname,
@@ -1708,7 +1755,10 @@ impl std::fmt::Display for Unbounded<'_> {
                 "a request the header match {header_match} and {route} on {hostname} can both \
                  match goes to the latter under Gateway API precedence, and Sōzu would not serve \
                  it there in every order it may hold the two ({reason}); the match was skipped on \
-                 that hostname"
+                 that hostname",
+                header_match = clip(header_match, piece),
+                route = clip(route, piece),
+                hostname = clip(hostname, 3 * piece / 4)
             ),
             Problem::HeaderMatchOverlap {
                 hostname,
@@ -1722,7 +1772,11 @@ impl std::fmt::Display for Unbounded<'_> {
                  {copied} copied above it, and a request that copy and {route} can both match \
                  goes to the latter under Gateway API precedence, which Sōzu would not do in \
                  every order it may hold the two ({reason}); the match was skipped on that \
-                 hostname"
+                 hostname",
+                header_match = clip(header_match, 3 * piece / 4),
+                hostname = clip(hostname, piece / 2),
+                copied = clip(copied, piece / 2),
+                route = clip(route, 3 * piece / 4)
             ),
             Problem::HeaderMatchCopyKeyTaken {
                 hostname,
@@ -1734,7 +1788,11 @@ impl std::fmt::Display for Unbounded<'_> {
                 "keeping Gateway API precedence for the header match {header_match} on \
                  {hostname} needs the more specific route {route} copied above it, and {holder} \
                  already holds the Sōzu route key that copy needs with a different match; the \
-                 match was skipped on that hostname"
+                 match was skipped on that hostname",
+                header_match = clip(header_match, piece),
+                hostname = clip(hostname, 3 * piece / 4),
+                route = clip(route, piece / 2),
+                holder = clip(holder, piece)
             ),
             Problem::NamespaceSelectorInvalid { listener, reason } => write!(
                 f,
@@ -3423,7 +3481,7 @@ fn arbitrate_frontends(
             refused.entry(group).or_default().entry(source).or_insert(
                 Problem::UnavailableMatchUnordered {
                     hostname,
-                    cause: cause.to_string(),
+                    cause: nested_report(&cause),
                 },
             );
         }
@@ -6040,6 +6098,214 @@ mod header_match_precedence {
         for (a, b, expected) in cases {
             assert_eq!(can_meet(&a, &b, &mut regexes), expected, "{a:?} and {b:?}");
             assert_eq!(can_meet(&b, &a, &mut regexes), expected, "{b:?} and {a:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod skipped_match_messages {
+    use super::*;
+
+    const HOST: &str = "app.example.com";
+
+    fn sourced(grpc: Option<gateway::grpc::MethodShape>, cluster: &str) -> SourcedFrontend {
+        SourcedFrontend {
+            frontend: ir::Frontend {
+                hostname: HOST.into(),
+                path: ir::PathMatch::Prefix("/".into()),
+                method: None,
+                cluster_id: Some(cluster.into()),
+                tls: false,
+                listener: "0.0.0.0:8080".parse().unwrap(),
+                filters: Default::default(),
+                header_matches: vec![],
+                path_only: false,
+            },
+            source: FrontendSource::Ingress {
+                namespace: "demo".into(),
+                name: "web".into(),
+            },
+            grpc,
+            unavailable: None,
+        }
+    }
+
+    /// Every reason [`unsettled`] gives on `hostname`.
+    fn unsettled_reasons(hostname: &str) -> BTreeSet<&'static str> {
+        let offers = [
+            TreeOffer::RootPrefix,
+            TreeOffer::RegexWithMethod,
+            TreeOffer::Regex { shortest: 0 },
+            TreeOffer::Regex { shortest: 5 },
+        ];
+        offers
+            .iter()
+            .flat_map(|&high| offers.map(|low| unsettled(hostname, high, low)))
+            .flatten()
+            .collect()
+    }
+
+    /// `problem`'s message names every one of `pieces` by its head, and its
+    /// fixed text is whole: `fixed` is in it, and it fits the budget before
+    /// the cut that would take its end.
+    fn assert_whole(problem: &Problem, pieces: &[&str], fixed: &[&str]) {
+        let message = Unbounded(problem, MESSAGE_PIECE).to_string();
+        let shown = format!("{} bytes: {message}", message.len());
+        assert!(message.len() <= EVENT_NOTE_BUDGET, "{shown}");
+        assert_eq!(message, problem.to_string());
+        for piece in pieces {
+            // Every piece below differs from the others in its first word.
+            let head = piece.split('|').next().unwrap();
+            assert!(message.contains(head), "{head} in {shown}");
+        }
+        for text in fixed {
+            assert!(message.contains(text), "{text:?} in {shown}");
+        }
+    }
+
+    /// [`assert_whole`] for the report of a skipped match, on its own and
+    /// nested in the refusal of a route answered `UNAVAILABLE`.
+    fn assert_whole_nested_too(problem: &Problem, pieces: &[&str], fixed: &[&str]) {
+        assert_whole(problem, pieces, fixed);
+        let refused = Problem::UnavailableMatchUnordered {
+            hostname: format!("refused.example.com|{}", "x".repeat(4096)),
+            cause: nested_report(problem),
+        };
+        let mut pieces = pieces.to_vec();
+        pieces.push("refused.example.com|");
+        assert_whole(&refused, &pieces, fixed);
+    }
+
+    /// Whatever the length of what the tenants wrote (a header value takes up
+    /// to 4096 characters), the report of a skipped match still names the
+    /// match, the route it lost to, and why.
+    #[test]
+    fn oversized_pieces_never_push_the_reason_out() {
+        for filler in ["x", "日"] {
+            let long = |head: &str| format!("{head}|{}", filler.repeat(4096));
+            let hostname = long("host.example.com");
+            let header_match = long("skipped-match");
+            let route = long("HTTPRoute demo/winner");
+            let copied = long("copied-route");
+            let tail = "the match was skipped on that hostname";
+
+            let mut cases: Vec<(String, &str)> = unsettled_reasons(HOST)
+                .into_iter()
+                .map(|reason| (hostname.clone(), reason))
+                .collect();
+            cases.extend(
+                unsettled_reasons("*")
+                    .into_iter()
+                    .map(|r| ("*".to_string(), r)),
+            );
+            assert!(cases.len() > 5, "{cases:?}");
+            for (hostname, reason) in &cases {
+                assert_whole_nested_too(
+                    &Problem::GrpcMatchUnordered {
+                        hostname: hostname.clone(),
+                        method_match: header_match.clone(),
+                        route: route.clone(),
+                        reason,
+                    },
+                    &[hostname, &header_match, &route],
+                    &["was skipped", reason],
+                );
+                for copy_of in [None, Some(copied.clone().into_boxed_str())] {
+                    let mut pieces = vec![&hostname[..], &header_match, &route];
+                    pieces.extend(copy_of.as_deref());
+                    for problem in [
+                        Problem::HeaderMatchOutranksRoute {
+                            hostname: hostname.clone(),
+                            header_match: header_match.clone(),
+                            route: route.clone(),
+                            copy_of: copy_of.clone(),
+                            reason,
+                        },
+                        Problem::HeaderMatchOverlap {
+                            hostname: hostname.clone(),
+                            header_match: header_match.clone(),
+                            route: route.clone(),
+                            copy_of: copy_of.clone(),
+                            reason,
+                        },
+                    ] {
+                        assert_whole_nested_too(&problem, &pieces, &[reason, tail]);
+                    }
+                }
+            }
+
+            let holder = long("HTTPRoute demo/holder");
+            assert_whole_nested_too(
+                &Problem::HeaderMatchCopyKeyTaken {
+                    hostname: hostname.clone(),
+                    header_match: header_match.clone(),
+                    route: route.clone(),
+                    holder: holder.clone(),
+                },
+                &[&hostname, &header_match, &route, &holder],
+                &["already holds the Sōzu route key", tail],
+            );
+        }
+    }
+
+    /// The same for the longest reason of all, the GRPCRoute order's.
+    #[test]
+    fn oversized_pieces_never_push_the_grpcroute_order_out() {
+        let mut held = sourced(Some(gateway::grpc::MethodShape::Any), "a");
+        held.frontend.header_matches = vec![ir::HeaderMatch {
+            name: "x-canary".into(),
+            kind: ir::HeaderMatchKind::Exact("1".into()),
+        }];
+        let alone = gateway::grpc::MethodShape::MethodAlone("Echo".into());
+        let mut problem = grpc_outranked(&[held, sourced(Some(alone), "b")], &[1], 0)
+            .expect("a method alone outranks a match naming none");
+        let long = |head: &str| format!("{head}|{}", "x".repeat(4096));
+        let pieces = [long("host.example.com"), long("skipped-match"), long("won")];
+        let Problem::HeaderMatchOutranksRoute {
+            hostname,
+            header_match,
+            route,
+            reason,
+            ..
+        } = &mut problem
+        else {
+            panic!("{problem:?}");
+        };
+        let reason = *reason;
+        [*hostname, *header_match, *route] = pieces.clone();
+        assert_whole_nested_too(
+            &problem,
+            &pieces.each_ref().map(String::as_str),
+            &[reason, "the match was skipped on that hostname"],
+        );
+    }
+
+    /// A path takes up to 1024 characters on an HTTPRoute and has no bound on
+    /// an Ingress: the report of a lost route key still names the winner and
+    /// says the route was dropped.
+    #[test]
+    fn an_oversized_path_never_pushes_the_winner_out_of_a_collision() {
+        for filler in ["x", "日"] {
+            let long = |head: &str| format!("{head}|{}", filler.repeat(4096));
+            let (hostname, path) = (long("host.example.com"), long("/lost"));
+            let winner = long("demo.winner.80");
+            for (key_only, kind_twin, fixed) in [
+                (false, false, "is already served by"),
+                (true, false, "shares Sōzu's route key"),
+                (true, true, "rank them by the order it added them"),
+            ] {
+                assert_whole(
+                    &Problem::RouteCollision {
+                        hostname: hostname.clone(),
+                        path: path.clone(),
+                        winner: winner.clone(),
+                        key_only,
+                        kind_twin,
+                    },
+                    &[&hostname, &path, &winner],
+                    &[fixed, "was dropped"],
+                );
+            }
         }
     }
 }
