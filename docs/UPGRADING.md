@@ -669,6 +669,15 @@ When other controllers' conditions leave no room for the controller's own
 under the CRD's limit of eight per list, its status write is refused with a
 warning naming them, instead of being sent.
 
+No entry of `status.parents[]` is moved any more either: the controller
+rewrites its own where they stand and appends the new ones. It used to put its
+own last, so two releases with a different `ingressClass.controllerValue` each,
+serving one route through a Gateway of their own, swapped their entries on
+every pass: routing was right, but both kept patching the route and
+reconciling. Upgrading either of the two releases stops it, and with more than
+two, all but one must be upgraded. Do not rely on the position of an entry in
+the list; select it by `controllerName` and `parentRef`.
+
 The GatewayClass write is now conditional on the version it read, like the
 Gateway and route writes already were. When another writer, another replica of
 this controller included, updates that status in between, the controller reads
