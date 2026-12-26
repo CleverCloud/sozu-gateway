@@ -90,6 +90,7 @@ The controller is configured entirely through the Helm chart
 | `ingressClass.name` | `sozu` | Name of the created `IngressClass`. The chart creates no `GatewayClass`: create one whose `controllerName` is `ingressClass.controllerValue` (`sozu.io/gateway-controller`) |
 | `ingressClass.default` | `false` | Make it the cluster's default `IngressClass` |
 | `service.type` | `LoadBalancer` | How the proxy is exposed |
+| `service.externalTrafficPolicy` | `""` | `Local` or `Cluster`, on a `LoadBalancer` or `NodePort` Service (ignored with another type). Empty means `Local` on a `LoadBalancer` and Kubernetes' default, `Cluster`, on a `NodePort`. `Local` preserves client addresses, but only nodes running a ready gateway Pod answer |
 | `sozu.drain.delaySeconds` | `5` | Seconds the proxy keeps accepting after the Pod is marked for deletion, before it drains (Sōzu would otherwise stop accepting on the kubelet's SIGTERM, before the endpoint removal propagates). Raise it to your load balancer's depool time under `externalTrafficPolicy: Local` |
 | `exposure` | `80→8080` HTTP, `443→8443` HTTPS | Every port the gateway serves: advertised port, in-pod bind, listener protocol. Add a `TCP`/`UDP` entry to make a layer-4 `Gateway` listener possible. HTTP on 8080 and 8090 as well lets GatewayClass status claim `HTTPRouteParentRefPort`, whose conformance test declares listeners there |
 | `rbac.allowStatusWrites` | `false` | Publish the gateway's LoadBalancer address into each Ingress's `.status.loadBalancer` (grants `ingresses/status`). Gateway addresses do not need it |
