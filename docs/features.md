@@ -9,7 +9,7 @@ Legend: ✅ supported · 🟡 planned · ❌ not supported.
 
 | Area | Feature | Status | Notes |
 | ---- | ------- | :----: | ----- |
-| Ingress | IngressClass selection (`spec.ingressClassName`) | ✅ | |
+| Ingress | IngressClass selection (`spec.ingressClassName`) | ✅ | when an IngressClass has the configured name, its Ingresses are served only if its `spec.controller` is this controller's name, however they select the class; when no IngressClass has it, they are served by name, so deleting the class alone does not stop them |
 | Ingress | Legacy `kubernetes.io/ingress.class` annotation | ✅ | |
 | Ingress | Default IngressClass (`is-default-class`) | ✅ | reconciles class-less Ingresses |
 | Ingress | Host match — exact | ✅ | the `Host` header is matched case-insensitively (Sōzu ≥ 2.3.0; a trailing-dot `Host` matches no host). A request whose path or method no rule of the exact host matches falls through to a covering `*.` wildcard host, then to the hostname-less catch-all. A host Sōzu cannot parse (it fails IDNA/UTS #46 processing, e.g. `xn--a.example.com`, although the apiserver accepts it) is reported (`InvalidHostname`) and its rule skipped |

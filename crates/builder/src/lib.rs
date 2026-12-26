@@ -121,7 +121,13 @@ pub struct ExposedPort {
 pub struct BuildConfig {
     pub class_name: String,
     pub class_is_default: bool,
-    /// GatewayClass `controllerName` we own (Gateway API).
+    /// An IngressClass named `class_name` exists and its `spec.controller` is
+    /// not `controller_name`: another controller implements the class, so no
+    /// Ingress is ours. False when no such object exists: some installs have
+    /// none, and their Ingresses select us by name alone.
+    pub class_is_foreign: bool,
+    /// GatewayClass `controllerName` we own (Gateway API), which is also the
+    /// `spec.controller` of an IngressClass we own.
     pub controller_name: String,
     /// Every port the gateway exposes, in the operator's declared order.
     ///
@@ -357,6 +363,7 @@ impl Default for BuildConfig {
         Self {
             class_name: "sozu".to_string(),
             class_is_default: false,
+            class_is_foreign: false,
             controller_name: "sozu.io/gateway-controller".to_string(),
             // The chart's own defaults: 80/443 advertised, bound unprivileged.
             exposure: vec![
@@ -1956,6 +1963,11 @@ pub(crate) fn meta_nn(namespace: &Option<String>, name: &Option<String>) -> (Str
 
 /// Does this Ingress belong to our IngressClass?
 pub fn is_ours(ingress: &Ingress, cfg: &BuildConfig) -> bool {
+    // Ahead of the name: every way below of selecting the class selects one
+    // that another controller implements.
+    if cfg.class_is_foreign {
+        return false;
+    }
     if let Some(spec) = &ingress.spec {
         if let Some(class) = &spec.ingress_class_name {
             return class == &cfg.class_name;
