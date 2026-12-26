@@ -504,6 +504,35 @@ service:
   externalTrafficPolicy: Local
   # Ports come from `exposure` above — this is the single source.
   annotations: {}
+  # Client CIDRs the load balancer lets in, e.g. ["192.0.2.0/24"]; empty means
+  # everyone. Enforced by the load balancer implementation, not by Sōzu:
+  # Kubernetes lets a provider that lacks the feature ignore the field, so test
+  # it from an address outside the ranges. It does not cover the Service's node
+  # ports either. Only a `LoadBalancer` Service takes it: with any other type it
+  # is left out and restricts nothing, so filter the ports of a `NodePort`
+  # Service with your own firewall.
+  loadBalancerSourceRanges: []
+  # Which load balancer implementation serves the Service, e.g.
+  # "example.com/internal"; empty means the cluster's default. Used with type
+  # `LoadBalancer` only. Kubernetes refuses to set, change or remove it on an
+  # existing LoadBalancer Service: choose it at install time, or delete the
+  # Service and upgrade, which can change the gateway's address.
+  loadBalancerClass: ""
+  # `SingleStack`, `PreferDualStack` or `RequireDualStack`, and the families in
+  # order, e.g. ["IPv4"]; empty leaves both to the cluster. Sōzu's listeners
+  # bind IPv4 only (0.0.0.0), and Kubernetes sends a Service's IPv6 traffic to
+  # the Pods' IPv6 addresses: an IPv6 or dual-stack Service gets an IPv6
+  # address that refuses connections, unless the load balancer translates to
+  # IPv4 itself. Kubernetes refuses to change the first family of an existing
+  # Service: only the second one can be added or removed.
+  ipFamilyPolicy: ""
+  ipFamilies: []
+
+# Extra annotations on the gateway Pods, those of generated Gateway instances
+# included (not on the provisioner's). Quote the values: Kubernetes takes
+# strings only. Changing them rolls the Pods. `checksum/config` is the chart's
+# own, which rolls the Pods when Sōzu's config changes, and cannot be set here.
+podAnnotations: {}
 
 # Both containers run as this uid so they can share the command socket on the
 # emptyDir volume.
@@ -589,8 +618,10 @@ affinity: {}
 gatewayProvisioning:
   enabled: false
   # Null inherits replicaCount. Every instance also inherits images, resources,
-  # exposure, scheduling, drain, TLS hardening, timeouts and metrics settings.
+  # exposure, scheduling, drain, TLS hardening, timeouts, metrics settings and
+  # Pod annotations.
   replicaCount: null
   # Override selected Service fields for generated Gateways only. An explicit
-  # annotations: {} clears the global annotations rather than merging them.
+  # annotations: {} clears the global annotations rather than merging them, and
+  # loadBalancerSourceRanges: [] lifts the global restriction.
   service: {}

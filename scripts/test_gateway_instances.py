@@ -130,6 +130,42 @@ class GatewayProvisioning(RenderedChart):
             gatewayProvisioning={"enabled": True, "service": {"annotations": {"child": "gateway"}}})
         self.assertEqual(config(resources)["service"]["metadata"]["annotations"], {"child": "gateway"})
 
+    def test_load_balancer_fields_are_inherited_and_overridable(self):
+        ranges = ["192.0.2.0/24", "198.51.100.0/24"]
+        service = {"loadBalancerSourceRanges": ranges, "loadBalancerClass": "example.com/internal",
+                   "ipFamilyPolicy": "SingleStack", "ipFamilies": ["IPv4"]}
+        resources = self.render(service=service, gatewayProvisioning={"enabled": True})
+        for spec in (select(resources, "Service", "sozu")["spec"], config(resources)["service"]["spec"]):
+            self.assertEqual({key: spec.get(key) for key in service}, service)
+        resources = self.render(service=service, gatewayProvisioning={"enabled": True,
+            "service": {"loadBalancerSourceRanges": [], "loadBalancerClass": "example.com/public"}})
+        self.assertEqual(select(resources, "Service", "sozu")["spec"]["loadBalancerSourceRanges"], ranges)
+        child = config(resources)["service"]["spec"]
+        self.assertNotIn("loadBalancerSourceRanges", child)
+        self.assertEqual(child["loadBalancerClass"], "example.com/public")
+        # The API takes the load balancer fields on a LoadBalancer only: another
+        # type for the generated Gateways must not need them cleared by hand.
+        for kind in ("ClusterIP", "NodePort"):
+            resources = self.render(service=service, gatewayProvisioning={"enabled": True, "service": {"type": kind}})
+            child = config(resources)["service"]["spec"]
+            self.assertEqual(child["type"], kind)
+            self.assertNotIn("loadBalancerSourceRanges", child)
+            self.assertNotIn("loadBalancerClass", child)
+            self.assertEqual(child["ipFamilies"], ["IPv4"])
+
+    def test_pod_annotations_reach_every_data_plane_pod_beside_the_checksum(self):
+        def annotations(deployment):
+            return deployment["spec"]["template"]["metadata"]["annotations"]
+        plain = self.render(gatewayProvisioning={"enabled": True})
+        self.assertEqual(set(annotations(select(plain, "Deployment", "sozu"))), {"checksum/config"})
+        # The checksum is the chart's: overriding it would stop the rollout on a config change.
+        resources = self.render(gatewayProvisioning={"enabled": True},
+            podAnnotations={"provider.example/scrape": "true", "checksum/config": "mine"})
+        for deployment, before in [(select(resources, "Deployment", "sozu"), select(plain, "Deployment", "sozu")),
+                                   (config(resources)["deployment"], config(plain)["deployment"])]:
+            self.assertEqual(annotations(deployment), {**annotations(before), "provider.example/scrape": "true"})
+        self.assertNotIn("provider.example/scrape", annotations(select(resources, "Deployment", "sozu-provisioner")))
+
     def test_generated_resources_inherit_release_configuration(self):
         resources = self.render(gatewayProvisioning={"enabled": True}, replicaCount=3,
             image={"controller": {"repository": "registry.example/controller", "digest": "sha256:" + "a" * 64}},

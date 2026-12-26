@@ -205,6 +205,20 @@ chart-lint:
     ! helm template {{HELM_RELEASE}} {{CHART}} --set-json 'exposure=[{"name":"https","port":443,"bind":8443,"protocol":"HTTPS","transport":"TCP"}]' > /dev/null 2>&1
     ! helm template {{HELM_RELEASE}} {{CHART}} --set-json 'exposure=[{"name":"http","port":80,"bind":8080,"protocol":"HTTP","transport":"TCP"}]' > /dev/null 2>&1
     helm template {{HELM_RELEASE}} {{CHART}} -f {{CHART}}/ci/multiple-listeners.yaml --show-only templates/configmap.yaml | python3 scripts/check-listener-config.py
+    # The optional Service fields and Pod annotations are absent unless set, and
+    # a removed key (as --reuse-values from a pre-key release replays) counts as
+    # unset. Set, they land where Kubernetes reads them.
+    out="$(helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/service.yaml)" && ! printf '%s\n' "$out" | grep -qE 'loadBalancerSourceRanges|loadBalancerClass|ipFamil'
+    out="$(helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/service.yaml --set service.loadBalancerSourceRanges=null --set service.loadBalancerClass=null --set service.ipFamilyPolicy=null --set service.ipFamilies=null)" && ! printf '%s\n' "$out" | grep -qE 'loadBalancerSourceRanges|loadBalancerClass|ipFamil'
+    helm template {{HELM_RELEASE}} {{CHART}} --set podAnnotations=null > /dev/null
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/service.yaml --set-json 'service.loadBalancerSourceRanges=["192.0.2.0/24"]' | grep -A1 -x '  loadBalancerSourceRanges:' | grep -qx '    - 192.0.2.0/24'
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/service.yaml --set service.loadBalancerClass=example.com/internal | grep -qx '  loadBalancerClass: "example.com/internal"'
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/service.yaml --set service.ipFamilyPolicy=SingleStack | grep -qx '  ipFamilyPolicy: SingleStack'
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/service.yaml --set-json 'service.ipFamilies=["IPv4"]' | grep -A1 -x '  ipFamilies:' | grep -qx '    - IPv4'
+    # The API refuses the load balancer fields on any other Service type, so
+    # they are left out there and the release still renders.
+    out="$(helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/service.yaml --set service.type=ClusterIP --set service.loadBalancerClass=example.com/internal --set-json 'service.loadBalancerSourceRanges=["192.0.2.0/24"]')" && ! printf '%s\n' "$out" | grep -q loadBalancer
+    out="$(helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/service.yaml --set service.type=NodePort --set service.loadBalancerClass=example.com/internal --set-json 'service.loadBalancerSourceRanges=["192.0.2.0/24"]')" && ! printf '%s\n' "$out" | grep -q loadBalancer
     helm template {{HELM_RELEASE}} {{CHART}} --set image.controller.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000 > /dev/null
 
     # Provisioning renders, their inheritance and every rejected option (with
