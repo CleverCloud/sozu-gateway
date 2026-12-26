@@ -4,6 +4,68 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## An IngressClass of another controller is no longer served
+
+Ingresses used to be selected on the name of their class alone. When an
+IngressClass has the configured name (`ingressClass.name`, `--class-name`), the
+controller now also reads its `spec.controller`, and serves none of its
+Ingresses unless that is its own controller name (`ingressClass.controllerValue`,
+`--controller-name`, `sozu.io/gateway-controller` by default). That covers
+Ingresses naming the class in `spec.ingressClassName` or in the legacy
+`kubernetes.io/ingress.class` annotation, and class-less ones when the class is
+the cluster's default. GatewayClasses were already checked this way, and
+Gateways are selected as before. One thing can still change for a Gateway on
+an instance that also serves Ingresses: a route hostname deeper than its HTTPS
+listener's wildcard (`a.b.example.com` on `*.example.com`) is served only with
+a certificate registered for that name, and one that only the `tls` entry of
+such an Ingress supplied goes with the Ingress. The route then loses that
+hostname, and reads `Accepted: False` / `HostnameWithoutCertificate` when it
+has no other. Provisioned per-Gateway instances serve no Ingress, so nothing
+changes for them.
+
+The chart gives the IngressClass it creates and the controller the same value,
+so a chart install is not affected unless its class was recreated by hand.
+**If you created or recreated the IngressClass yourself, check it before
+upgrading**, or its Ingresses may stop being served, and with them the Gateway
+route hostnames that only their certificates cover:
+
+```bash
+kubectl get ingressclass sozu -o jsonpath='{.spec.controller}{"\n"}'
+```
+
+If it prints anything but your controller name, find out whether another
+controller answers to what it prints:
+
+- **One does:** the class is that controller's, and this gateway is right to stop
+  serving it. Do not give this gateway the other's name, or both serve the class
+  again.
+- **None does:** recreate the class with your controller name, since
+  `spec.controller` is immutable. Setting `ingressClass.controllerValue` (or
+  `--controller-name`) to what it prints works too, but the gateway then stops
+  serving the GatewayClasses that carry its former name, and with
+  `gatewayProvisioning` on it removes the Deployments and Services generated
+  for their Gateways, and their addresses with them
+  ([automatic Gateway instances](#automatic-gateway-instances)).
+
+Whatever the class says:
+
+- **Without an IngressClass of that name, Ingresses are still served by name**,
+  as before, since some installs have none. Deleting the class therefore does
+  not take the gateway out of use (only class-less Ingresses stop, as before).
+  To hand the class over, recreate it with the other controller's value; to
+  stop serving, uninstall the gateway.
+- **The routes go away on the next reconcile** after the class is recreated,
+  and the controller logs a warning naming the controller it found on every
+  pass. The Ingresses get no Event, and the gateway's address stays in their
+  status until the other controller writes its own: this controller no longer
+  touches them.
+- **Changing `ingressClass.controllerValue` on a running install now interrupts
+  its Ingresses.** The class has to be deleted for Helm to create it with the
+  new value, and the Pods still running with the old value stop serving them as
+  soon as it is back, before the new Pods are ready.
+
+---
+
 ## Service health-check annotations can be turned off
 
 Nothing changes until you ask. A Service owner can turn active health checks on
