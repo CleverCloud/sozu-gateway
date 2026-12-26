@@ -4,6 +4,23 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## Sōzu's buffer size is a chart value
+
+`sozu.bufferSize` sets the size of one Sōzu buffer, which the chart used to fix
+at 16393 bytes. That is still the default, also with `--reuse-values`, so nothing
+changes unless you set it.
+
+It is worth a look if clients get a `408` after 10 s, a `504` after 30 s from a
+backend that answered at once, or a `502` from a healthy HTTP/2 backend: a
+request or response whose headers do not fit in one buffer ends that way
+([header size limit](features.md#header-size-limit)). Raising the value raises
+the buffer pool's memory ceiling in proportion, about 630 MiB per Pod with the
+defaults and twice that at 32786: size a memory limit in `resources.sozu` for
+it, or lower `sozu.maxBuffers`. Sōzu reads the value only at boot, so changing it rolls the
+gateway Pods.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The
@@ -1595,7 +1612,7 @@ What it costs:
   tag that names no version (`latest`) is not checked: do not combine one that
   may point below 2.3.4 with this value.
 - Sōzu wants a `buffer_size` of at least 16 393 bytes on such a listener (read
-  in the upstream source); the chart always renders that.
+  in the upstream source); the chart never renders less.
 
 To turn it on, or off again with `false`:
 

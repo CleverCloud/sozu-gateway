@@ -18,7 +18,11 @@ worker_count = 2
 worker_automatic_restart = true
 handle_process_affinity = false
 
-# HTTP/2 minimum frame size; HTTPS listeners advertising h2 reject smaller.
+# One full HTTP/2 frame; Sōzu refuses to start with less when an HTTPS listener
+# advertises h2. The request line or status line and all the headers of a message
+# must fit in one buffer: past it an HTTP/1.1 request ends in a 408 at the
+# request timeout, a response in a 504 at the back timeout, or in an immediate
+# 502 from an HTTP/2 backend. The chart renders `sozu.bufferSize`.
 buffer_size = 16_393
 max_connections = 10_000
 # Per worker. Every HTTP/1 connection or TCP session holds two buffers while
@@ -26,7 +30,7 @@ max_connections = 10_000
 # worker near 500 connections. An HTTP/2 connection holds one plus two per
 # stream slot it has allocated (finished slots are kept for reuse). Committed
 # on first use and kept until the worker restarts: the pool alone reaches
-# max_buffers x ~16 KiB per worker, TLS and connection state come on top. The
+# max_buffers x buffer_size per worker, TLS and connection state come on top. The
 # chart renders `sozu.maxBuffers`.
 max_buffers = 20000
 # Default per-(cluster, client IP) cap; 0 is unlimited, Sōzu's own default.

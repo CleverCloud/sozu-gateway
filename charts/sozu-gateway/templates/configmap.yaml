@@ -19,7 +19,6 @@ data:
     worker_automatic_restart = true
     handle_process_affinity = false
 
-    buffer_size = 16_393
     max_connections = 10_000
     {{- include "sozu-gateway.connectionLimits" . | nindent 4 }}
 

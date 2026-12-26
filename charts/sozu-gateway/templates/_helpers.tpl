@@ -282,13 +282,23 @@ release predating it replays — therefore renders the chart default rather than
 falling back to Sōzu's. Rendered through `int64` because a number read from a
 values file is a float, and `%v` spells 1000000 as `1e+06`, which is not TOML.
 
+`buffer_size` follows the same rule, for the same reason: absent or null is the
+chart default. Sōzu's own is the same number today, but the chart's memory
+figures and header limit are stated for this one.
+
 `max_connections_per_ip` is rendered only when set, 0 included; absent or null
 leaves Sōzu's own default (0, unlimited).
 */}}
 {{- define "sozu-gateway.connectionLimits" -}}
 {{- $sozu := .Values.sozu | default dict -}}
-{{- $buffers := get $sozu "maxBuffers" -}}
-{{- if or (not (hasKey $sozu "maxBuffers")) (kindIs "invalid" $buffers) -}}
+{{- $size := get $sozu "bufferSize" -}}
+{{- if or (not (hasKey $sozu "bufferSize")) (kindIs "invalid" $size) -}}
+buffer_size = 16393
+{{- else -}}
+buffer_size = {{ int64 $size }}
+{{- end }}
+{{- $buffers := get $sozu "maxBuffers" }}
+{{ if or (not (hasKey $sozu "maxBuffers")) (kindIs "invalid" $buffers) -}}
 max_buffers = 20000
 {{- else -}}
 max_buffers = {{ int64 $buffers }}
@@ -299,15 +309,25 @@ max_connections_per_ip = {{ int64 $sozu.maxConnectionsPerIp }}
 {{- end -}}
 
 {{/*
-Reject, while rendering, a pool size or per-IP cap Sōzu could not use. Both are
-parsed as unsigned integers from the config file, and a value that does not
-parse fails the whole file: `sozu start` exits and the Pod crash-loops instead
-of serving. Validated on the raw value, not its `int64` coercion, which would
-turn "20k" into 0 and 1.5 into 1 and hide the mistake.
+Reject, while rendering, a buffer size, pool size or per-IP cap Sōzu could not
+use. All are parsed as unsigned integers from the config file, and a value that
+does not parse fails the whole file: `sozu start` exits and the Pod crash-loops
+instead of serving. Validated on the raw value, not its `int64` coercion, which
+would turn "20k" into 0 and 1.5 into 1 and hide the mistake.
+
+`bufferSize` starts at Sōzu's `H2_MIN_BUFFER_SIZE`, one full HTTP/2 frame (16384
+bytes and its 9-byte header): below it Sōzu refuses a config whose listeners
+serve HTTP/2, as every HTTPS listener here does. Each worker also reserves
+address space for its whole pool at startup and panics when it cannot, leaving a
+main process that serves nothing, hence the check on the product. Its bound sits
+under the 2^47 bytes an x86-64 process can map, and above what any `maxBuffers`
+accepted here reserves at the default size. It is a division because the product
+can overflow an int64.
 */}}
 {{- define "sozu-gateway.validateConnectionLimits" -}}
 {{- $sozu := .Values.sozu | default dict -}}
-{{- range $key, $min := dict "maxBuffers" 2 "maxConnectionsPerIp" 0 -}}
+{{- $why := dict "bufferSize" " — Sōzu needs one HTTP/2 frame to fit in a buffer; leave it empty for the chart default" "maxBuffers" " — every connection holds two buffers; leave it empty for the chart default" -}}
+{{- range $key, $min := dict "bufferSize" 16393 "maxBuffers" 2 "maxConnectionsPerIp" 0 -}}
   {{- $value := get $sozu $key -}}
   {{- if and (hasKey $sozu $key) (not (kindIs "invalid" $value)) -}}
     {{- if not (or (kindIs "int" $value) (kindIs "int64" $value) (kindIs "float64" $value)) -}}
@@ -317,12 +337,17 @@ turn "20k" into 0 and 1.5 into 1 and hide the mistake.
       {{- fail (printf "sozu.%s must be a whole number, got %v" $key $value) -}}
     {{- end -}}
     {{- if lt (int64 $value) (int64 $min) -}}
-      {{- fail (printf "sozu.%s must be at least %d, got %v%s" $key $min $value (ternary " — every connection holds two buffers; leave it empty for the chart default" "" (eq $key "maxBuffers"))) -}}
+      {{- fail (printf "sozu.%s must be at least %d, got %v%s" $key $min $value (get $why $key)) -}}
     {{- end -}}
     {{- if gt (int64 $value) 4294967295 -}}
       {{- fail (printf "sozu.%s is %v, far past anything a worker could hold — likely a typo" $key $value) -}}
     {{- end -}}
   {{- end -}}
+{{- end -}}
+{{- $size := int64 (default 16393 (get $sozu "bufferSize")) -}}
+{{- $buffers := int64 (default 20000 (get $sozu "maxBuffers")) -}}
+{{- if gt $size (div 100000000000000 $buffers) -}}
+  {{- fail (printf "sozu.bufferSize (%d) x sozu.maxBuffers (%d) is more address space than a worker can map — every worker would crash at startup" $size $buffers) -}}
 {{- end -}}
 {{- end -}}
 

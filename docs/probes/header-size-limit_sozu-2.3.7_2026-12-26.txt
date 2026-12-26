@@ -1,0 +1,274 @@
+# header size limit (out of tree: a local `sozu start` routed from its own TOML, curl and local backends), 2026-12-26
+== sozu 2.3.7, release binary (+jemallocator +crypto-ring), sha256 89f2e729cec8bd712ac977434c1c24e532897cec1f4b3b044ad697a43bfb02a5
+== config = deploy/sozu/config.toml at afbc77f (2 workers, max_buffers 20000, connect_timeout 2, Sōzu's default front/back/request
+   timeouts) with the sockets moved to a scratch directory, the listeners to http 127.0.0.1:26700 / https 127.0.0.1:26701, one
+   static cluster for big.test on both, and buffer_size (or the timeouts, or max_buffers) as each title says
+== backend (but for the HTTP/2 section, which names its own): Python http.server on 127.0.0.1:26790, HTTP/1.1; answers at
+   once with Content-Length: 2 and, when asked, one X-Big header of the size given. Its own 64 KiB line limit is raised, except on the request line, which the largest runs do not test
+== client: curl 8.5.0; "http1" HTTP/1.1 on the HTTP listener, "https1" HTTP/1.1 over TLS, "h2" HTTP/2 over TLS (ALPN)
+== cases: "req" one Cookie value of the size given, "url" a path of that size, "resp" one response header value of that size. The
+   size leaves out the rest of the head (first line, the other headers), so the limit is met a little under buffer_size
+
+--- buffer_size = 16393 ---
+   http1  req     8000 bytes: 200 http/1.1 in 0.004822s
+   http1  req    15000 bytes: 200 http/1.1 in 0.006837s
+   http1  req    16200 bytes: 200 http/1.1 in 0.021124s
+   http1  req    16300 bytes: 200 http/1.1 in 0.007139s
+   http1  req    16500 bytes: 408 http/1.1 in 10.084305s
+   http1  req    17000 bytes: 408 http/1.1 in 10.078490s
+   http1  req    30000 bytes: 408 http/1.1 in 10.076565s
+   https1 req     8000 bytes: 200 http/1.1 in 0.011098s
+   https1 req    15000 bytes: 200 http/1.1 in 0.022989s
+   https1 req    16200 bytes: 200 http/1.1 in 0.028992s
+   https1 req    16300 bytes: 200 http/1.1 in 0.012718s
+   https1 req    16500 bytes: 408 http/1.1 in 10.074122s
+   https1 req    17000 bytes: 408 http/1.1 in 10.066948s
+   https1 req    30000 bytes: 408 http/1.1 in 10.051474s
+   h2     req     8000 bytes: 200 http/2 in 0.008422s
+   h2     req    15000 bytes: 200 http/2 in 0.018806s
+   h2     req    16200 bytes: 200 http/2 in 0.010893s
+   h2     req    16300 bytes: 200 http/2 in 0.011023s
+   h2     req    16500 bytes: 000 http/0 in 0.016790s | curl: (92) HTTP/2 stream 1 was not closed cleanly: PROTOCOL_ERROR (err 1)
+   h2     req    17000 bytes: 000 http/0 in 0.012204s | curl: (92) HTTP/2 stream 1 was not closed cleanly: PROTOCOL_ERROR (err 1)
+   h2     req    30000 bytes: 000 http/0 in 0.012097s | curl: (92) HTTP/2 stream 1 was not closed cleanly: PROTOCOL_ERROR (err 1)
+   http1  url     8000 bytes: 200 http/1.1 in 0.001952s
+   http1  url    15000 bytes: 200 http/1.1 in 0.002146s
+   http1  url    16200 bytes: 200 http/1.1 in 0.004545s
+   http1  url    16300 bytes: 200 http/1.1 in 0.001169s
+   http1  url    16500 bytes: 408 http/1.1 in 10.014673s
+   http1  url    17000 bytes: 408 http/1.1 in 10.009294s
+   http1  url    30000 bytes: 408 http/1.1 in 10.010449s
+   https1 url     8000 bytes: 200 http/1.1 in 0.005323s
+   https1 url    15000 bytes: 200 http/1.1 in 0.007824s
+   https1 url    16200 bytes: 200 http/1.1 in 0.005467s
+   https1 url    16300 bytes: 200 http/1.1 in 0.004705s
+   https1 url    16500 bytes: 408 http/1.1 in 10.075872s
+   https1 url    17000 bytes: 408 http/1.1 in 10.070942s
+   https1 url    30000 bytes: 408 http/1.1 in 10.067110s
+   h2     url     8000 bytes: 200 http/2 in 0.028321s
+   h2     url    15000 bytes: 200 http/2 in 0.007385s
+   h2     url    16200 bytes: 200 http/2 in 0.045032s
+   h2     url    16300 bytes: 200 http/2 in 0.039033s
+   h2     url    16500 bytes: 000 http/0 in 0.037800s | curl: (92) HTTP/2 stream 1 was not closed cleanly: PROTOCOL_ERROR (err 1)
+   h2     url    17000 bytes: 000 http/0 in 0.034343s | curl: (92) HTTP/2 stream 1 was not closed cleanly: PROTOCOL_ERROR (err 1)
+   h2     url    30000 bytes: 000 http/0 in 0.022857s | curl: (92) HTTP/2 stream 1 was not closed cleanly: PROTOCOL_ERROR (err 1)
+   http1  resp    8000 bytes: 200 http/1.1 in 0.013177s
+   http1  resp   15000 bytes: 200 http/1.1 in 0.003229s
+   http1  resp   16200 bytes: 200 http/1.1 in 0.001463s
+   http1  resp   16300 bytes: 504 http/1.1 in 30.060979s
+   http1  resp   16500 bytes: 504 http/1.1 in 30.052131s
+   http1  resp   17000 bytes: 504 http/1.1 in 30.045039s
+   http1  resp   30000 bytes: 504 http/1.1 in 30.043538s
+   https1 resp    8000 bytes: 200 http/1.1 in 0.005340s
+   https1 resp   15000 bytes: 200 http/1.1 in 0.010981s
+   https1 resp   16200 bytes: 200 http/1.1 in 0.008036s
+   https1 resp   16300 bytes: 504 http/1.1 in 30.016544s
+   https1 resp   16500 bytes: 504 http/1.1 in 30.100564s
+   https1 resp   17000 bytes: 504 http/1.1 in 30.071246s
+   https1 resp   30000 bytes: 504 http/1.1 in 30.088663s
+   h2     resp    8000 bytes: 200 http/2 in 0.005355s
+   h2     resp   15000 bytes: 200 http/2 in 0.005492s
+   h2     resp   16200 bytes: 200 http/2 in 0.026454s
+   h2     resp   16300 bytes: 504 http/2 in 30.081126s
+   h2     resp   16500 bytes: 504 http/2 in 30.051650s
+   h2     resp   17000 bytes: 504 http/2 in 30.066756s
+   h2     resp   30000 bytes: 504 http/2 in 30.035270s
+
+--- buffer_size = 16393, request_timeout = 3, back_timeout = 5 ---
+   http1  req    17000 bytes: 408 http/1.1 in 3.085429s
+   https1 req    17000 bytes: 408 http/1.1 in 3.102171s
+   h2     req    17000 bytes: 000 http/0 in 0.026107s | curl: (92) HTTP/2 stream 1 was not closed cleanly: PROTOCOL_ERROR (err 1)
+   http1  resp   17000 bytes: 504 http/1.1 in 5.082676s
+   https1 resp   17000 bytes: 504 http/1.1 in 5.080958s
+   h2     resp   17000 bytes: 504 http/2 in 5.076970s
+
+--- buffer_size = 32786 ---
+   http1  req    17000 bytes: 200 http/1.1 in 0.007822s
+   http1  req    30000 bytes: 200 http/1.1 in 0.009528s
+   http1  req    32000 bytes: 200 http/1.1 in 0.011306s
+   http1  req    33000 bytes: 408 http/1.1 in 10.069888s
+   https1 req    17000 bytes: 200 http/1.1 in 0.089472s
+   https1 req    30000 bytes: 200 http/1.1 in 0.081791s
+   https1 req    32000 bytes: 200 http/1.1 in 0.087119s
+   https1 req    33000 bytes: 408 http/1.1 in 10.064415s
+   h2     req    17000 bytes: 200 http/2 in 0.068967s
+   h2     req    30000 bytes: 200 http/2 in 0.050415s
+   h2     req    32000 bytes: 200 http/2 in 0.062800s
+   h2     req    33000 bytes: 000 http/0 in 0.057680s | curl: (92) HTTP/2 stream 1 was not closed cleanly: PROTOCOL_ERROR (err 1)
+   http1  url    17000 bytes: 200 http/1.1 in 0.024296s
+   http1  url    30000 bytes: 200 http/1.1 in 0.052643s
+   http1  url    32000 bytes: 200 http/1.1 in 0.030684s
+   http1  url    33000 bytes: 408 http/1.1 in 10.103143s
+   https1 url    17000 bytes: 200 http/1.1 in 0.078334s
+   https1 url    30000 bytes: 200 http/1.1 in 0.027863s
+   https1 url    32000 bytes: 200 http/1.1 in 0.055607s
+   https1 url    33000 bytes: 408 http/1.1 in 10.050780s
+   h2     url    17000 bytes: 200 http/2 in 0.046642s
+   h2     url    30000 bytes: 200 http/2 in 0.084589s
+   h2     url    32000 bytes: 200 http/2 in 0.028535s
+   h2     url    33000 bytes: 000 http/0 in 0.038563s | curl: (92) HTTP/2 stream 1 was not closed cleanly: PROTOCOL_ERROR (err 1)
+   http1  resp   17000 bytes: 200 http/1.1 in 0.011529s
+   http1  resp   30000 bytes: 200 http/1.1 in 0.017996s
+   http1  resp   32000 bytes: 200 http/1.1 in 0.000632s
+   http1  resp   33000 bytes: 504 http/1.1 in 30.097471s
+   https1 resp   17000 bytes: 200 http/1.1 in 0.035659s
+   https1 resp   30000 bytes: 200 http/1.1 in 0.024707s
+   https1 resp   32000 bytes: 200 http/1.1 in 0.013840s
+   https1 resp   33000 bytes: 504 http/1.1 in 30.138467s
+   h2     resp   17000 bytes: 200 http/2 in 0.038441s
+   h2     resp   30000 bytes: 200 http/2 in 0.029457s
+   h2     resp   32000 bytes: 200 http/2 in 0.016706s
+   h2     resp   33000 bytes: 504 http/2 in 30.122179s
+
+--- buffer_size = 65536 ---
+   http1  req    33000 bytes: 200 http/1.1 in 0.050156s
+   http1  req    60000 bytes: 200 http/1.1 in 0.033877s
+   http1  req    65000 bytes: 200 http/1.1 in 0.009972s
+   https1 req    33000 bytes: 200 http/1.1 in 0.053982s
+   https1 req    60000 bytes: 200 http/1.1 in 0.120218s
+   https1 req    65000 bytes: 200 http/1.1 in 0.025990s
+   h2     req    33000 bytes: 200 http/2 in 0.106777s
+   h2     req    60000 bytes: 200 http/2 in 0.102374s
+   h2     req    65000 bytes: 200 http/2 in 0.085800s
+   http1  resp   33000 bytes: 200 http/1.1 in 0.066693s
+   http1  resp   60000 bytes: 200 http/1.1 in 0.007713s
+   http1  resp   65000 bytes: 200 http/1.1 in 0.015422s
+   https1 resp   33000 bytes: 200 http/1.1 in 0.044277s
+   https1 resp   60000 bytes: 200 http/1.1 in 0.022776s
+   https1 resp   65000 bytes: 200 http/1.1 in 0.007910s
+   h2     resp   33000 bytes: 200 http/2 in 0.089141s
+   h2     resp   60000 bytes: 200 http/2 in 0.046486s
+   h2     resp   65000 bytes: 200 http/2 in 0.075956s
+
+--- buffer_size = 131072 ---
+   http1  req    65000 bytes: 200 http/1.1 in 0.014032s
+   http1  req    66000 bytes: 200 http/1.1 in 0.006351s
+   http1  req   100000 bytes: 200 http/1.1 in 0.030363s
+   https1 req    65000 bytes: 200 http/1.1 in 0.056598s
+   https1 req    66000 bytes: 200 http/1.1 in 0.048529s
+   https1 req   100000 bytes: 200 http/1.1 in 0.101877s
+   h2     req    65000 bytes: 200 http/2 in 0.051010s
+   h2     req    66000 bytes: 000 http/0 in 0.042409s | curl: (55) Failed sending data to the peer
+   h2     req   100000 bytes: 000 http/0 in 0.057319s | curl: (55) Failed sending data to the peer
+   http1  resp   65000 bytes: 200 http/1.1 in 0.042168s
+   http1  resp   66000 bytes: 200 http/1.1 in 0.046312s
+   http1  resp  100000 bytes: 200 http/1.1 in 0.036452s
+   https1 resp   65000 bytes: 200 http/1.1 in 0.048071s
+   https1 resp   66000 bytes: 200 http/1.1 in 0.063587s
+   https1 resp  100000 bytes: 200 http/1.1 in 0.073543s
+   h2     resp   65000 bytes: 200 http/2 in 0.073354s
+   h2     resp   66000 bytes: 000 http/0 in 0.065307s | curl: (92) HTTP/2 stream 1 was not closed cleanly: INTERNAL_ERROR (err 2)
+   h2     resp  100000 bytes: 000 http/0 in 0.038842s | curl: (92) HTTP/2 stream 1 was not closed cleanly: INTERNAL_ERROR (err 2)
+
+=== HTTP/2 backend ===
+
+== same config but http2 = true on the cluster, and other backends on 127.0.0.1:26791, cleartext HTTP/2 by prior knowledge. One
+   request at a time. "N in K" is N bytes of values spread over K headers (requests carry X-A0.. instead of a Cookie). "reached"
+   says whether the backend saw the request; "log" lines are Sōzu's own errors, with their count
+== first three runs: Node's http2 server, which answers at once and whose own header limits are raised
+== last run: a raw server that logs the frames it gets, answers only SETTINGS and PING, and keeps the connection open. Node closes
+   its connection on the RST_STREAM that server receives (for a stream it never saw opened), hence the empty replies above
+
+--- h2 backend, buffer_size = 16393 ---
+   http1  req     8000 bytes in   1: 200 http/1.1 in 0.012475s [reached the backend]
+   http1  req    16000 bytes in   1: 200 http/1.1 in 0.006134s [reached the backend]
+   http1  req    17000 bytes in   1: 408 http/1.1 in 10.059630s [never reached the backend]
+   http1  req    30000 bytes in   1: 408 http/1.1 in 10.084336s [never reached the backend]
+   https1 req     8000 bytes in   1: 200 http/1.1 in 0.013626s [reached the backend]
+   https1 req    16000 bytes in   1: 200 http/1.1 in 0.005453s [reached the backend]
+   https1 req    17000 bytes in   1: 408 http/1.1 in 10.035961s [never reached the backend]
+   https1 req    30000 bytes in   1: 408 http/1.1 in 10.084735s [never reached the backend]
+   h2     req     8000 bytes in   1: 200 http/2 in 0.008243s [reached the backend]
+   h2     req    16000 bytes in   1: 200 http/2 in 0.009057s [reached the backend]
+   h2     req    17000 bytes in   1: 000 http/0 in 0.004487s | curl: (92) HTTP/2 stream 1 was not closed cleanly: PROTOCOL_ERROR (err 1) [never reached the backend]
+   h2     req    30000 bytes in   1: 000 http/0 in 0.005013s | curl: (92) HTTP/2 stream 1 was not closed cleanly: PROTOCOL_ERROR (err 1) [never reached the backend]
+   http1  resp    8000 bytes in   1: 200 http/1.1 in 0.002185s [reached the backend]
+   http1  resp   16000 bytes in   1: 200 http/1.1 in 0.002091s [reached the backend]
+   http1  resp   17000 bytes in   1: 502 http/1.1 in 0.002988s [reached the backend]
+   http1  resp   30000 bytes in   1: 502 http/1.1 in 0.002260s [reached the backend]
+   https1 resp    8000 bytes in   1: 200 http/1.1 in 0.005413s [reached the backend]
+   https1 resp   16000 bytes in   1: 200 http/1.1 in 0.007605s [reached the backend]
+   https1 resp   17000 bytes in   1: 502 http/1.1 in 0.007214s [reached the backend]
+   https1 resp   30000 bytes in   1: 502 http/1.1 in 0.008374s [reached the backend]
+   h2     resp    8000 bytes in   1: 200 http/2 in 0.007591s [reached the backend]
+   h2     resp   16000 bytes in   1: 200 http/2 in 0.006287s [reached the backend]
+   h2     resp   17000 bytes in   1: 502 http/2 in 0.006528s [reached the backend]
+   h2     resp   30000 bytes in   1: 502 http/2 in 0.007496s [reached the backend]
+   log x8: MUX-PKAWA	 >>> INVALID HEADERS
+
+--- h2 backend, buffer_size = 32786 ---
+   http1  req    17000 bytes in   1: 200 http/1.1 in 0.001953s [reached the backend]
+   http1  req    30000 bytes in   1: 200 http/1.1 in 0.002422s [reached the backend]
+   http1  req    33000 bytes in   1: 408 http/1.1 in 10.079212s [never reached the backend]
+   https1 req    17000 bytes in   1: 200 http/1.1 in 0.005560s [reached the backend]
+   https1 req    30000 bytes in   1: 200 http/1.1 in 0.008008s [reached the backend]
+   https1 req    33000 bytes in   1: 408 http/1.1 in 10.051358s [never reached the backend]
+   h2     req    17000 bytes in   1: 200 http/2 in 0.006267s [reached the backend]
+   h2     req    30000 bytes in   1: 200 http/2 in 0.007524s [reached the backend]
+   h2     req    33000 bytes in   1: 000 http/0 in 0.005966s | curl: (92) HTTP/2 stream 1 was not closed cleanly: PROTOCOL_ERROR (err 1) [never reached the backend]
+   http1  resp   17000 bytes in   1: 200 http/1.1 in 0.001931s [reached the backend]
+   http1  resp   30000 bytes in   1: 200 http/1.1 in 0.002536s [reached the backend]
+   http1  resp   33000 bytes in   1: 502 http/1.1 in 0.002376s [reached the backend]
+   https1 resp   17000 bytes in   1: 200 http/1.1 in 0.006826s [reached the backend]
+   https1 resp   30000 bytes in   1: 200 http/1.1 in 0.006825s [reached the backend]
+   https1 resp   33000 bytes in   1: 502 http/1.1 in 0.006583s [reached the backend]
+   h2     resp   17000 bytes in   1: 200 http/2 in 0.006904s [reached the backend]
+   h2     resp   30000 bytes in   1: 200 http/2 in 0.007448s [reached the backend]
+   h2     resp   33000 bytes in   1: 502 http/2 in 0.009116s [reached the backend]
+   log x4: MUX-PKAWA	 >>> INVALID HEADERS
+
+--- h2 backend, buffer_size = 131072, back_timeout = 5 ---
+   http1  req    60000 bytes in   1: 200 http/1.1 in 0.002713s [reached the backend]
+   http1  req    66000 bytes in   1: 000 http/0 in 0.003904s | curl: (52) Empty reply from server [never reached the backend]
+   http1  req    64000 bytes in 100: 200 http/1.1 in 0.002202s [reached the backend]
+   https1 req    60000 bytes in   1: 200 http/1.1 in 0.005948s [reached the backend]
+   https1 req    66000 bytes in   1: 000 http/0 in 0.006619s | curl: (52) Empty reply from server [never reached the backend]
+   https1 req    64000 bytes in 100: 200 http/1.1 in 0.007581s [reached the backend]
+   h2     req    60000 bytes in   1: 200 http/2 in 0.008017s [reached the backend]
+   h2     req    66000 bytes in   1: 000 http/0 in 0.004427s | curl: (55) Failed sending data to the peer [never reached the backend]
+   h2     req    64000 bytes in 100: 000 http/0 in 0.006438s | curl: (55) Failed sending HTTP request [never reached the backend]
+   http1  resp   60000 bytes in   1: 200 http/1.1 in 0.002193s [reached the backend]
+   http1  resp   66000 bytes in   1: 502 http/1.1 in 0.002142s [reached the backend]
+   http1  resp   64000 bytes in 100: 502 http/1.1 in 0.002442s [reached the backend]
+   https1 resp   60000 bytes in   1: 200 http/1.1 in 0.005854s [reached the backend]
+   https1 resp   66000 bytes in   1: 502 http/1.1 in 0.005820s [reached the backend]
+   https1 resp   64000 bytes in 100: 502 http/1.1 in 0.008228s [reached the backend]
+   h2     resp   60000 bytes in   1: 200 http/2 in 0.006771s [reached the backend]
+   h2     resp   66000 bytes in   1: 502 http/2 in 0.007079s [reached the backend]
+   h2     resp   64000 bytes in 100: 502 http/2 in 0.006769s [reached the backend]
+   log x2: MUX-CONV	 >>> HPACK output buffer (N) exceeds MAX_HEADER_LIST_SIZE (65536), aborting header block
+   log x6: MUX-PKAWA	 >>> HPACK decoded header N exceeds MAX_HEADER_LIST_SIZE 65536
+
+--- raw h2 backend, buffer_size = 131072, back_timeout = 5 ---
+      backend got frame type 4 stream 0 len 48 
+      backend got frame type 4 stream 0 len 0 
+      backend got frame type 8 stream 0 len 4 
+      backend got frame type 3 stream 1 len 4 err 2 (INTERNAL_ERROR)
+   http1  req    66000 bytes in   1: 504 http/1.1 in 5.099449s
+      backend got frame type 4 stream 0 len 48 
+      backend got frame type 4 stream 0 len 0 
+      backend got frame type 8 stream 0 len 4 
+      backend got frame type 3 stream 1 len 4 err 2 (INTERNAL_ERROR)
+   https1 req    66000 bytes in   1: 504 http/1.1 in 5.092977s
+   log x2: MUX-CONV	 >>> HPACK output buffer (N) exceeds MAX_HEADER_LIST_SIZE (65536), aborting header block
+
+=== boot ===
+
+buffer_size = 8192, max_buffers = 20000: main process exited 1; GET: 000 http/0 in 0.000141s | curl: (7) Failed to connect to 127.0.0.1 port 26700 after 0 ms: Couldn't connect to server
+   failed to start Sōzu: failed to load config: buffer_size = 8192 is below the H2 minimum of 16393 but 1 listener(s) serve HTTP/2 (an HTTPS listener advertising H2 ALPN, or an HTTP listener with h2c_prior_knowledge). The H2 mux deadlocks on full-size frames with smaller buffers. Raise buffer_size to >= 16393, or remove "h2" from those HTTPS listeners' alpn_protocols and turn h2c_prior_knowledge off on those HTTP listeners.
+
+buffer_size = 16392, max_buffers = 20000: main process exited 1; GET: 000 http/0 in 0.000104s | curl: (7) Failed to connect to 127.0.0.1 port 26700 after 0 ms: Couldn't connect to server
+   failed to start Sōzu: failed to load config: buffer_size = 16392 is below the H2 minimum of 16393 but 1 listener(s) serve HTTP/2 (an HTTPS listener advertising H2 ALPN, or an HTTP listener with h2c_prior_knowledge). The H2 mux deadlocks on full-size frames with smaller buffers. Raise buffer_size to >= 16393, or remove "h2" from those HTTPS listeners' alpn_protocols and turn h2c_prior_knowledge off on those HTTP listeners.
+
+buffer_size = 16393, max_buffers = 20000: main process running; GET: 200 http/1.1 in 0.002865s
+
+buffer_size = 1048576, max_buffers = 20000: main process running; GET: 200 http/1.1 in 0.001590s
+
+buffer_size = 4294967295, max_buffers = 20000: main process running; GET: 200 http/1.1 in 0.001217s
+
+buffer_size = 16393, max_buffers = 4294967295: main process running; GET: 200 http/1.1 in 0.001679s
+
+buffer_size = 32786, max_buffers = 4294967295: main process running; GET: 000 http/0 in 0.000096s | curl: (7) Failed to connect to 127.0.0.1 port 26700 after 0 ms: Couldn't connect to server
+   could not generate memory map: "could not map memory"
+   2026-12-26T02:47:59.407148Z 1798253279407148421 7972 ERROR MAIN	worker 0 never confirmed it was ready (rejected): fencing it
+   could not generate memory map: "could not map memory"

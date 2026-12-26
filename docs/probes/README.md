@@ -49,6 +49,7 @@ measured features this controller did not use yet, `regex-path-live`, `grpcroute
 that put one to use, `deep-sni` a limit a change had to keep within, `redirect-response-headers` a filter
 combination the controller then stopped programming, `redirect-status-only` a controller change that relies on what
 Sōzu already did, and `framing-headers` what the builder now refuses. The
+`header-size-limit` record is a local `sozu start` routed from its TOML with curl and local HTTP/1.1 and HTTP/2 backends, the
 `idna-hostnames` record drives Sōzu's own CLI, and the `host-underscore` record that CLI, curl and small raw
 HTTP/1.1 and HTTP/2 Python clients; each header holds the method.
 
@@ -106,3 +107,4 @@ run.
 | A `Host` or `:authority` holding `_` on the stock image, built without `tolerant-http1-parser`: HTTP/1.1, cleartext HTTP/2 by prior knowledge and HTTPS (with and without a certificate naming the SNI), against a catch-all, a named host and a `*.` host; a byte above `0x7F` in an HTTP/1.1 target and in an HTTP/2 `:path` as controls (Sōzu's own CLI, curl, raw Python clients) | 2.3.7 | [host-underscore_sozu-2.3.7_2026-12-03.txt](host-underscore_sozu-2.3.7_2026-12-03.txt) |
 | GRPCRoute through the real builder, translator and agent, as the change that added it first compiled it, before review (its header says what changed since), with grpc-go over cleartext HTTP/2 by prior knowledge and TLS: method matches, a header match on a `RegularExpression` method match (since refused), a header edit, the `.h2c` cluster (ad hoc) | 2.3.7 | [grpcroute_sozu-2.3.7_2026-12-03.txt](grpcroute_sozu-2.3.7_2026-12-03.txt) |
 | An Exact GRPCRoute method named `POST` against a service-wide match, in both insertion orders and after a worker re-fork, and without the method; a refused rule's cluster without backends read by grpc-go (ad hoc) | 2.3.7 | [grpcroute-order_sozu-2.3.7_2026-12-03.txt](grpcroute-order_sozu-2.3.7_2026-12-03.txt) |
+| What a client gets when a request's or a response's headers outgrow `buffer_size`, with HTTP/1.1 and HTTP/2 clients and backends, at four buffer sizes; which `buffer_size` and `max_buffers` values Sōzu starts with (out of tree) | 2.3.7 | [header-size-limit_sozu-2.3.7_2026-12-26.txt](header-size-limit_sozu-2.3.7_2026-12-26.txt) |
