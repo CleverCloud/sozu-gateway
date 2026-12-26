@@ -531,6 +531,29 @@ fn notify_slice_event(
     }
 }
 
+/// Publish the Services the build that just ran referenced, for the
+/// EndpointSlice ping filter, and wake the loop once if it gained one.
+///
+/// The build read the caches before this set existed, so a slice of a newly
+/// referenced Service that reached the cache in between was tested against the
+/// previous set and dropped, and the build ran without it. Any later slice
+/// event passes the filter by itself, hence a single wakeup. An empty previous
+/// set filtered nothing, so nothing can have been dropped. The ordinary channel
+/// keeps the debounce: routes created in a burst must not rebuild back to back.
+fn publish_referenced_services(
+    published: &RwLock<BTreeSet<String>>,
+    referenced: BTreeSet<String>,
+    changes: &mpsc::Sender<()>,
+) {
+    let mut published = published.write().unwrap_or_else(|e| e.into_inner());
+    let gained = !published.is_empty() && !referenced.is_subset(&published);
+    *published = referenced;
+    drop(published);
+    if gained {
+        let _ = changes.try_send(());
+    }
+}
+
 /// Keep of a ConfigMap only what the builder reads: its `ca.crt`, the CA a
 /// `BackendTLSPolicy` may name, under `data` or `binaryData` (the GEP names
 /// the key, not the field). Every ConfigMap in the cluster is watched, since
@@ -1153,6 +1176,7 @@ async fn reconcile(
     shadow: &mut shadow::Shadow,
     problem_events: &mut events::ProblemEvents,
     referenced_services: &RwLock<BTreeSet<String>>,
+    changes: &mpsc::Sender<()>,
     exposure: &[ExposedPort],
 ) -> Result<()> {
     verify_gateway_identity(args, client).await?;
@@ -1202,9 +1226,11 @@ async fn reconcile(
     // EndpointSlice ping filter — before and independent of the apply:
     // relevance follows the *desired* state, not whether the socket push
     // succeeds.
-    *referenced_services
-        .write()
-        .unwrap_or_else(|e| e.into_inner()) = out.referenced_services.clone();
+    publish_referenced_services(
+        referenced_services,
+        out.referenced_services.clone(),
+        changes,
+    );
 
     for r in &out.results {
         if !r.problems.is_empty() {
@@ -1850,6 +1876,7 @@ async fn main() -> Result<()> {
         &mut shadow,
         &mut problem_events,
         &referenced_services,
+        &tx,
         &exposure,
     )
     .await
@@ -2011,6 +2038,7 @@ async fn main() -> Result<()> {
             &mut shadow,
             &mut problem_events,
             &referenced_services,
+            &tx,
             &exposure,
         )
         .await
@@ -2453,6 +2481,58 @@ mod tests {
         );
         assert_eq!(rx.try_recv(), Ok(()));
         assert!(endpoint_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_slice_landing_during_the_first_build_of_its_service_is_not_lost() {
+        let (store, mut writer) = reflector::store::<EndpointSlice>();
+        let (tx, mut rx) = mpsc::channel(64);
+        let (endpoint_tx, mut endpoint_rx) = mpsc::channel(1);
+        let published = RwLock::new(set(&["demo/web"]));
+
+        // The build has read the caches; the slice of the Service it is the
+        // first to reference lands now, and the previous set ignores it.
+        let snapshot = store.state();
+        let event = watcher::Event::Apply(slice(Some("demo"), Some("new")));
+        writer.apply_watcher_event(&event);
+        notify_slice_event(&published.read().unwrap(), &event, &tx, &endpoint_tx);
+        assert!(snapshot.is_empty());
+        assert!(rx.try_recv().is_err());
+        assert!(endpoint_rx.try_recv().is_err());
+
+        // Publishing the build's set wakes the loop, debounced, and the next
+        // pass finds the slice in the cache.
+        publish_referenced_services(&published, set(&["demo/new", "demo/web"]), &tx);
+        assert_eq!(rx.try_recv(), Ok(()));
+        assert!(rx.try_recv().is_err());
+        assert!(endpoint_rx.try_recv().is_err());
+        assert_eq!(store.state().len(), 1);
+
+        // From here the filter lets its slices through.
+        notify_slice_event(&published.read().unwrap(), &event, &tx, &endpoint_tx);
+        assert_eq!(endpoint_rx.try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn publishing_the_referenced_services_wakes_only_for_a_gained_one() {
+        let (tx, mut rx) = mpsc::channel(64);
+        let published = RwLock::new(BTreeSet::new());
+        let mut wakes = |keys: &[&str]| {
+            publish_referenced_services(&published, set(keys), &tx);
+            assert_eq!(*published.read().unwrap(), set(keys));
+            rx.try_recv().is_ok()
+        };
+        // The empty set filtered nothing: the startup build owes no wakeup.
+        assert!(!wakes(&["demo/web"]));
+        // The same set again, so the pass a wakeup starts does not start
+        // another.
+        assert!(!wakes(&["demo/web"]));
+        assert!(wakes(&["demo/api", "demo/web"]));
+        assert!(!wakes(&["demo/api", "demo/web"]));
+        // Losing one owes nothing; swapping one for another owes a wakeup.
+        assert!(!wakes(&["demo/web"]));
+        assert!(wakes(&["demo/api"]));
+        assert!(!wakes(&[]));
     }
 
     #[test]

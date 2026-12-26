@@ -30,6 +30,8 @@ command socket — there is no external dependency and no API token.
 EndpointSlice changes for referenced Services bypass the ordinary watch debounce
 (`controller.debounceMs`, 500 ms by default), so ready or withdrawn backends do not
 wait for that timer. Events during an apply remain pending for the next rebuild.
+When a rebuild is the first to use a Service, one more, debounced, follows it, for a
+slice that arrived while it ran.
 Kubernetes endpoint publication, watch delivery and an apply already in progress
 still contribute to convergence time.
 
