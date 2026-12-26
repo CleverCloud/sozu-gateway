@@ -14,9 +14,27 @@
 //!
 //! **Loop-safe:** it reads the current status, reuses `lastTransitionTime` for
 //! conditions whose (status, reason, message) are unchanged, and skips the PATCH
-//! entirely when nothing changed — so the controller's own status writes never
-//! re-trigger a reconcile. **Best-effort:** every failure is logged, never
-//! propagated, so status reporting can never break routing.
+//! entirely when nothing changed — so a write of ours, which is a watch event
+//! like any other, costs one more pass that finds nothing to write.
+//! **Best-effort:** every failure is logged, never propagated, so status
+//! reporting can never break routing.
+//!
+//! **Cache first:** all of this runs in the reconcile loop, one object after
+//! the other, so a request per object would hold back the next endpoint change
+//! for as long as the cluster has objects. Each status is therefore decided
+//! against the object the build read from the reflector cache first, by the
+//! very function that decides it against the live one, and an object that
+//! already reads what would be written costs no request. Any other goes through
+//! the live read, merge and preconditions below: nothing is ever written from
+//! the cache. The cache may lag, and neither way it can be wrong matters:
+//!
+//! - It misses a write that made the status right: the live read finds nothing
+//!   to change. That is one request too many, never a PATCH, so no loop.
+//! - It shows a status that is right and no longer the live one: the write is
+//!   skipped, but whatever changed the object is a watch event the cache has
+//!   yet to receive, and every event of these kinds wakes the loop once the
+//!   cache holds it. The pass it triggers sees the difference and writes. A
+//!   skip leaves no state behind, so nothing can keep that pass from writing.
 //!
 //! **Read-merge-write:** what this controller does not own is written back
 //! exactly as it was read, in its place: a condition of a type the Gateway API
@@ -47,7 +65,8 @@ use k8s_openapi::api::core::v1::Service;
 use k8s_openapi::api::networking::v1::{Ingress, IngressLoadBalancerIngress};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use kube::api::{ApiResource, DynamicObject, Patch, PatchParams};
-use kube::core::NamespaceResourceScope;
+use kube::core::object::HasStatus;
+use kube::core::{NamespaceResourceScope, ObjectMeta};
 use kube::{Api, Client, Resource};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -194,6 +213,9 @@ fn dropped_rules_message(dropped: &[DroppedRule]) -> String {
 /// `features` is the GatewayClass feature list, from [`supported_features`].
 /// `listener_sets_served`: the cluster serves the ListenerSet kind, so each
 /// Gateway's `status.attachedListenerSets` is reported.
+/// `inputs` is what the results were built from: a GatewayClass or Gateway
+/// already reading its status there costs no request (`routes` leaves such
+/// routes out already, see [`route_updates`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn write_status(
     client: &Client,
@@ -205,18 +227,40 @@ pub async fn write_status(
     scope: &GatewayScope,
     features: &[GatewayClassStatusSupportedFeatures],
     listener_sets_served: bool,
+    inputs: &Inputs,
 ) {
     for gc in gateway_classes
         .iter()
         .filter(|gc| gc.accepted && scope.is_default())
     {
+        let settled = inputs
+            .gateway_classes
+            .iter()
+            .find(|class| class.metadata.name.as_deref() == Some(gc.name.as_str()))
+            .is_some_and(|class| {
+                gatewayclass_status(&cached_object(class.as_ref()), features).is_none()
+            });
+        if settled {
+            continue;
+        }
         if let Err(e) = write_gatewayclass(client, gc, features).await {
             warn!(name = %gc.name, error = %e, "failed to write GatewayClass status");
         }
     }
     // No ListenerSet is ever attached (the builder's `listenerset` module).
     let attached_listener_sets = listener_sets_served.then_some(0);
+    let cached = by_name(&inputs.gateways);
     for gw in gateways {
+        let settled = cached
+            .get(&(gw.namespace.as_str(), gw.name.as_str()))
+            .is_some_and(|object| {
+                let object = cached_object(*object);
+                built_from(&object, &gw.uid, gw.generation)
+                    && gateway_status(gw, &object, published, attached_listener_sets).is_none()
+            });
+        if settled {
+            continue;
+        }
         if let Err(e) = write_gateway(client, gw, published, attached_listener_sets).await {
             warn!(namespace = %gw.namespace, name = %gw.name, error = %e, "failed to write Gateway status");
         }
@@ -248,12 +292,29 @@ pub async fn write_status(
 /// Write the refusal of every ListenerSet naming one of our Gateways, and hand
 /// back to the CRD's `Pending` each refusal of ours that nothing of ours
 /// answers any more. Best-effort and loop-safe, like [`write_status`].
+/// `listener_sets` is the cache the answers were built from: a ListenerSet
+/// already reading its refusal there costs no request. A release always has
+/// something to write, since the cache is where the refusal was found.
 pub async fn write_listener_set_status(
     client: &Client,
     controller_name: &str,
     answers: &ListenerSetAnswers,
+    listener_sets: &[Arc<ListenerSet>],
 ) {
+    let cached = by_name(listener_sets);
     for ls in &answers.refusals {
+        let settled = cached
+            .get(&(ls.namespace.as_str(), ls.name.as_str()))
+            .is_some_and(|object| {
+                let object = cached_object(*object);
+                let status = object.data.get("status");
+                let (conditions, listeners) = listener_set_status(ls, status, controller_name);
+                built_from(&object, &ls.uid, ls.generation)
+                    && listener_set_status_unchanged(status, &conditions, &listeners)
+            });
+        if settled {
+            continue;
+        }
         if let Err(e) = write_listener_set(client, ls, controller_name).await {
             warn!(namespace = %ls.namespace, name = %ls.name, error = %e, "failed to write ListenerSet status");
         }
@@ -363,6 +424,57 @@ where
         Some(namespace) => Api::namespaced_with(client.clone(), namespace, &resource),
         None => Api::all_with(client.clone(), &resource),
     }
+}
+
+/// The cached `object` as [`raw_api`] would have read it, cut down to what
+/// deciding a status takes: identity, generation and status.
+///
+/// The cache holds typed objects, so a condition's `lastTransitionTime` may
+/// come back re-spelled ([`RawCondition`]), which is why this is only ever
+/// compared, never written back. That cannot turn the comparison: every
+/// `lastTransitionTime`, and every condition that is not ours, is carried from
+/// this object into the status compared with it.
+///
+/// A field the generated types do not know is lost too. In an entry of
+/// `status.listeners` or `status.addresses`, which are compared whole, the live
+/// object reads as different for it and the cached one does not: the entry is
+/// left as it is until the status has another reason to be written, rather than
+/// rewritten only to drop that field.
+fn cached_object<K>(object: &K) -> DynamicObject
+where
+    K: Resource + HasStatus,
+    K::Status: Serialize,
+{
+    DynamicObject {
+        types: None,
+        metadata: ObjectMeta {
+            uid: object.meta().uid.clone(),
+            generation: object.meta().generation,
+            ..Default::default()
+        },
+        // One that would not serialize reads as no status: not settled, so
+        // the live object is read.
+        data: json!({ "status": serde_json::to_value(object.status()).unwrap_or_default() }),
+    }
+}
+
+/// Whether `object` is the incarnation and the generation a result was built
+/// from, the only ones its status may be written for.
+fn built_from(object: &DynamicObject, uid: &Option<String>, generation: Option<i64>) -> bool {
+    object.metadata.uid == *uid && object.metadata.generation == generation
+}
+
+/// Cached objects under the `(namespace, name)` the build results carry.
+fn by_name<K: Resource>(objects: &[Arc<K>]) -> HashMap<(&str, &str), &K> {
+    objects
+        .iter()
+        .map(|object| {
+            let meta = object.meta();
+            let namespace = meta.namespace.as_deref().unwrap_or("default");
+            let name = meta.name.as_deref().unwrap_or_default();
+            ((namespace, name), object.as_ref())
+        })
+        .collect()
 }
 
 /// The whole `conditions` list to write back: `current` with our conditions
@@ -626,6 +738,36 @@ fn features_equal(
     current.is_some() && list_unchanged(current, desired)
 }
 
+/// The `status.conditions` to write on a GatewayClass, or `None` when it
+/// already reads them and `features`.
+fn gatewayclass_status(
+    current: &DynamicObject,
+    features: &[GatewayClassStatusSupportedFeatures],
+) -> Option<Vec<RawCondition>> {
+    let status = current.data.get("status");
+    let cur = raw_list(status, "conditions");
+    let desired = build_conditions(
+        GATEWAY_CLASS_CONDITIONS,
+        &[Desired {
+            type_: "Accepted",
+            status: true,
+            reason: "Accepted",
+            message: "Accepted by sozu-gateway".to_string(),
+        }],
+        cur,
+        // The object's own generation is one this condition holds for: it reads
+        // only `controllerName`, which is immutable for the life of the object.
+        current.metadata.generation,
+    );
+    // The no-op guard has to cover the features too. Comparing conditions
+    // alone means a list changed by a version bump — the whole reason it is
+    // versioned against the run log — or by a change of exposure or of h2c
+    // prior knowledge would be computed and then never written, because
+    // the conditions it travels with did not move.
+    let features_unchanged = features_equal(raw_list(status, "supportedFeatures"), features);
+    (cur != Some(desired.as_slice()) || !features_unchanged).then_some(desired)
+}
+
 async fn write_gatewayclass(
     client: &Client,
     gc: &GatewayClassResult,
@@ -635,30 +777,9 @@ async fn write_gatewayclass(
     let mut conflicts = 0;
     loop {
         let current = api.get(&gc.name).await?;
-        let status = current.data.get("status");
-        let cur = raw_list(status, "conditions");
-        let desired = build_conditions(
-            GATEWAY_CLASS_CONDITIONS,
-            &[Desired {
-                type_: "Accepted",
-                status: true,
-                reason: "Accepted",
-                message: "Accepted by sozu-gateway".to_string(),
-            }],
-            cur,
-            // The live generation is one this condition holds for: it reads only
-            // `controllerName`, which is immutable for the life of the object.
-            current.metadata.generation,
-        );
-        // The no-op guard has to cover the features too. Comparing conditions
-        // alone means a list changed by a version bump — the whole reason it is
-        // versioned against the run log — or by a change of exposure or of h2c
-        // prior knowledge would be computed and then never written, because
-        // the conditions it travels with did not move.
-        let features_unchanged = features_equal(raw_list(status, "supportedFeatures"), features);
-        if cur == Some(desired.as_slice()) && features_unchanged {
+        let Some(desired) = gatewayclass_status(&current, features) else {
             return Ok(());
-        }
+        };
         crowded_out(GATEWAY_CLASS_CONDITIONS, &desired, "status.conditions")?;
         // `desired` is the merged list, so a write that lands on a newer
         // version would put back what that version removed or drop what it
@@ -1096,15 +1217,68 @@ fn list_message(items: impl Iterator<Item = String>) -> String {
     message
 }
 
+/// What a Gateway's status is written with. An empty `addresses` leaves the
+/// list alone.
+struct GatewayStatusWrite {
+    conditions: Vec<RawCondition>,
+    listeners: Vec<ListenerStatus>,
+    addresses: Vec<GatewayStatusAddresses>,
+}
+
+/// The status to write on a Gateway, or `None` when `current` already reads it.
 /// `attached_listener_sets`: the `status.attachedListenerSets` to report, or
 /// `None` to leave the field alone (the cluster serves no ListenerSet).
+fn gateway_status(
+    gw: &GatewayResult,
+    current: &DynamicObject,
+    published: &Publication,
+    attached_listener_sets: Option<i32>,
+) -> Option<GatewayStatusWrite> {
+    let status = current.data.get("status");
+    let cur = raw_list(status, "conditions");
+    let conditions = build_gateway_conditions(gw, current, published);
+    let listeners = build_listeners_status(gw, current);
+    let addresses = status_addresses(&gw.requested_addresses, published.addresses());
+    // Publish the LoadBalancer address into the Gateway's status (what
+    // external-dns's gateway-httproute source reads), at most the sixteen the
+    // CRD admits (`status_addresses`). Skipped when there is no address yet.
+    // Scope alone cannot attribute an old address to a previous instance;
+    // preserve it while Programmed=False signals the pending state.
+    let addresses_unchanged =
+        addresses.is_empty() || list_unchanged(raw_list(status, "addresses"), &addresses);
+    let listeners_unchanged = list_unchanged(raw_list(status, "listeners"), &listeners);
+    // Both condition lists, the Gateway's and each listener's, are merged ones
+    // that carry other controllers' conditions as read: only ours can differ,
+    // so a foreign write alone never makes this pass patch.
+    let conditions_unchanged = cur == Some(conditions.as_slice());
+    // Absent reads as 0, which is what it means (the conformance suite reads it
+    // so too). Comparing it with `None` instead would re-patch on every pass
+    // against a Gateway CRD older than the field, which prunes it: the count
+    // goes out with the next write that has a reason of its own.
+    let attached_unchanged = attached_listener_sets.is_none_or(|count| {
+        status
+            .and_then(|s| s.get("attachedListenerSets"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            == i64::from(count)
+    });
+    if conditions_unchanged && addresses_unchanged && listeners_unchanged && attached_unchanged {
+        return None;
+    }
+    Some(GatewayStatusWrite {
+        conditions,
+        listeners,
+        addresses,
+    })
+}
+
+/// `attached_listener_sets`: see [`gateway_status`].
 async fn write_gateway(
     client: &Client,
     gw: &GatewayResult,
     published: &Publication,
     attached_listener_sets: Option<i32>,
 ) -> Result<(), kube::Error> {
-    let addresses = status_addresses(&gw.requested_addresses, published.addresses());
     let api = raw_api::<Gateway>(client, Some(&gw.namespace));
     let current = api.get(&gw.name).await?;
     if current.metadata.uid != gw.uid {
@@ -1130,37 +1304,15 @@ async fn write_gateway(
         );
         return Ok(());
     }
-    let status = current.data.get("status");
-    let cur = raw_list(status, "conditions");
-    let desired = build_gateway_conditions(gw, &current, published);
-    let listeners = build_listeners_status(gw, &current);
-    // Publish the LoadBalancer address into the Gateway's status (what
-    // external-dns's gateway-httproute source reads), at most the sixteen the
-    // CRD admits (`status_addresses`). Skipped when there is no address yet.
-    // Scope alone cannot attribute an old address to a previous instance;
-    // preserve it while Programmed=False signals the pending state.
-    let addresses_unchanged =
-        addresses.is_empty() || list_unchanged(raw_list(status, "addresses"), &addresses);
-    let listeners_unchanged = list_unchanged(raw_list(status, "listeners"), &listeners);
-    // Both condition lists, the Gateway's and each listener's, are merged ones
-    // that carry other controllers' conditions as read: only ours can differ,
-    // so a foreign write alone never makes this pass patch.
-    let conditions_unchanged = cur == Some(desired.as_slice());
-    // Absent reads as 0, which is what it means (the conformance suite reads it
-    // so too). Comparing it with `None` instead would re-patch on every pass
-    // against a Gateway CRD older than the field, which prunes it: the count
-    // goes out with the next write that has a reason of its own.
-    let attached_unchanged = attached_listener_sets.is_none_or(|count| {
-        status
-            .and_then(|s| s.get("attachedListenerSets"))
-            .and_then(Value::as_i64)
-            .unwrap_or(0)
-            == i64::from(count)
-    });
-    if conditions_unchanged && addresses_unchanged && listeners_unchanged && attached_unchanged {
+    let Some(GatewayStatusWrite {
+        conditions,
+        listeners,
+        addresses,
+    }) = gateway_status(gw, &current, published, attached_listener_sets)
+    else {
         return Ok(());
-    }
-    crowded_out(GATEWAY_CONDITIONS, &desired, "status.conditions")?;
+    };
+    crowded_out(GATEWAY_CONDITIONS, &conditions, "status.conditions")?;
     for listener in &listeners {
         crowded_out(
             LISTENER_CONDITIONS,
@@ -1169,7 +1321,7 @@ async fn write_gateway(
         )?;
     }
     let mut status = serde_json::Map::new();
-    status.insert("conditions".to_string(), json!(desired));
+    status.insert("conditions".to_string(), json!(conditions));
     status.insert("listeners".to_string(), json!(listeners));
     if !addresses.is_empty() {
         status.insert("addresses".to_string(), json!(addresses));
@@ -1561,20 +1713,26 @@ pub struct RouteStatusUpdate {
     generation: Option<i64>,
 }
 
+/// The routes whose status may need a write: those with a result, and those
+/// still carrying an entry of ours to prune, but for those already reading
+/// what would be written. The rest cost no request.
 pub fn route_updates(
     results: &[RouteResult],
     inputs: &Inputs,
     controller_name: &str,
     scope: &GatewayScope,
 ) -> Vec<RouteStatusUpdate> {
-    fn collect<K: RouteParents + Resource>(
+    fn collect<K>(
         objects: &[Arc<K>],
         kind: RouteKind,
         results: &HashMap<(RouteKind, &str, &str), &RouteResult>,
         controller_name: &str,
         scope: &GatewayScope,
         updates: &mut Vec<RouteStatusUpdate>,
-    ) {
+    ) where
+        K: RouteParents + Resource + HasStatus,
+        K::Status: Serialize,
+    {
         for object in objects {
             let meta = object.meta();
             let namespace = meta.namespace.as_deref().unwrap_or("default");
@@ -1585,7 +1743,7 @@ pub fn route_updates(
             }
             // A route absent from build results may have lost its last parent
             // or its Gateway. Its old owned status still needs pruning.
-            updates.push(RouteStatusUpdate {
+            let update = RouteStatusUpdate {
                 route: result.cloned().unwrap_or_else(|| RouteResult {
                     kind,
                     namespace: namespace.to_string(),
@@ -1594,7 +1752,17 @@ pub fn route_updates(
                     parents: vec![],
                 }),
                 generation: meta.generation,
-            });
+            };
+            let cached = cached_object(object.as_ref());
+            if built_from(&cached, &update.route.uid, update.generation)
+                && matches!(
+                    route_status(controller_name, &update, &cached, scope),
+                    Ok(None)
+                )
+            {
+                continue;
+            }
+            updates.push(update);
         }
     }
     let index: HashMap<(RouteKind, &str, &str), &RouteResult> = results
@@ -1639,6 +1807,31 @@ pub fn route_updates(
     updates
 }
 
+/// The `status.parents` to write on a route, or `None` when `current` already
+/// reads them.
+fn route_status(
+    controller_name: &str,
+    update: &RouteStatusUpdate,
+    current: &DynamicObject,
+    scope: &GatewayScope,
+) -> Result<Option<Vec<RouteParentStatus>>, kube::Error> {
+    let current_parents: Vec<RouteParentStatus> =
+        match current.data.get("status").and_then(|s| s.get("parents")) {
+            Some(parents) => {
+                serde_json::from_value(parents.clone()).map_err(kube::Error::SerdeError)?
+            }
+            None => Vec::new(),
+        };
+    let parents = route_parents(
+        controller_name,
+        &update.route,
+        &current_parents,
+        update.generation,
+        scope,
+    );
+    Ok((current_parents != parents).then_some(parents))
+}
+
 async fn write_route<K>(
     client: &Client,
     controller_name: &str,
@@ -1659,23 +1852,9 @@ where
             // this stale result would claim to have observed an unseen spec.
             return Ok(());
         }
-        let current_parents: Vec<RouteParentStatus> =
-            match current.data.get("status").and_then(|s| s.get("parents")) {
-                Some(parents) => {
-                    serde_json::from_value(parents.clone()).map_err(kube::Error::SerdeError)?
-                }
-                None => Vec::new(),
-            };
-        let parents = route_parents(
-            controller_name,
-            route,
-            &current_parents,
-            update.generation,
-            scope,
-        );
-        if current_parents == parents {
+        let Some(parents) = route_status(controller_name, update, &current, scope)? else {
             return Ok(());
-        }
+        };
         for parent in parents
             .iter()
             .filter(|p| p.controller_name == controller_name)
@@ -2298,7 +2477,8 @@ pub struct PolicyStatusUpdate {
 }
 
 /// The policies whose status may need a write: those with an ancestor now,
-/// and those still carrying an entry of ours to prune. The rest cost no GET.
+/// and those still carrying an entry of ours to prune, but for those already
+/// reading what would be written. The rest cost no request.
 pub fn policy_updates(
     results: &[BackendTlsPolicyResult],
     inputs: &Inputs,
@@ -2319,7 +2499,7 @@ pub fn policy_updates(
         if !reached && !has_owned_ancestor(object, controller_name, scope, namespace) {
             continue;
         }
-        updates.push(PolicyStatusUpdate {
+        let update = PolicyStatusUpdate {
             policy: result.cloned().unwrap_or_else(|| BackendTlsPolicyResult {
                 namespace: namespace.to_string(),
                 name: name.to_string(),
@@ -2327,7 +2507,14 @@ pub fn policy_updates(
                 ancestors: vec![],
             }),
             generation: meta.generation,
-        });
+        };
+        let cached = cached_object(object.as_ref());
+        if built_from(&cached, &update.policy.uid, update.generation)
+            && policy_status(controller_name, &update, &cached, scope).is_none()
+        {
+            continue;
+        }
+        updates.push(update);
     }
     updates
 }
@@ -2347,6 +2534,25 @@ pub async fn write_policy_status(
     }
 }
 
+/// The `status.ancestors` to write on a policy, or `None` when `current`
+/// already reads them.
+fn policy_status(
+    controller_name: &str,
+    update: &PolicyStatusUpdate,
+    current: &DynamicObject,
+    scope: &GatewayScope,
+) -> Option<Vec<Value>> {
+    let current_ancestors = raw_list(current.data.get("status"), "ancestors");
+    let ancestors = policy_ancestors(
+        controller_name,
+        &update.policy,
+        current_ancestors.unwrap_or_default(),
+        update.generation,
+        scope,
+    );
+    (!list_unchanged(current_ancestors, &ancestors)).then_some(ancestors)
+}
+
 async fn write_policy(
     client: &Client,
     controller_name: &str,
@@ -2363,17 +2569,9 @@ async fn write_policy(
             // result must not claim to have observed its new spec.
             return Ok(());
         }
-        let current_ancestors = raw_list(current.data.get("status"), "ancestors");
-        let ancestors = policy_ancestors(
-            controller_name,
-            policy,
-            current_ancestors.unwrap_or_default(),
-            update.generation,
-            scope,
-        );
-        if list_unchanged(current_ancestors, &ancestors) {
+        let Some(ancestors) = policy_status(controller_name, update, &current, scope) else {
             return Ok(());
-        }
+        };
         for entry in &ancestors {
             let Some(identity) = ancestor_identity(entry) else {
                 continue;
@@ -2453,20 +2651,40 @@ pub(crate) fn lb_points(svc: &Service) -> Vec<IngressLoadBalancerIngress> {
 /// Publish the gateway's external address into each managed Ingress's
 /// `.status.loadBalancer.ingress`. Loop-safe (skips no-op patches) and
 /// best-effort. Does nothing when there is no address yet, so a still-pending
-/// LoadBalancer never clears an Ingress's status.
+/// LoadBalancer never clears an Ingress's status. An Ingress already
+/// publishing it in the cache the results were built from (`cached`) costs no
+/// request.
 pub async fn write_ingress_status(
     client: &Client,
     ingresses: &[IngressResult],
+    cached: &[Arc<Ingress>],
     points: &[IngressLoadBalancerIngress],
 ) {
     if points.is_empty() {
         return;
     }
+    let cached = by_name(cached);
     for r in ingresses {
+        let settled = cached
+            .get(&(r.namespace.as_str(), r.name.as_str()))
+            .is_some_and(|ingress| ingress_points(ingress) == points);
+        if settled {
+            continue;
+        }
         if let Err(e) = write_one_ingress(client, &r.namespace, &r.name, points).await {
             warn!(namespace = %r.namespace, name = %r.name, error = %e, "failed to write Ingress status");
         }
     }
+}
+
+/// The addresses an Ingress's status publishes.
+fn ingress_points(ingress: &Ingress) -> &[IngressLoadBalancerIngress] {
+    ingress
+        .status
+        .as_ref()
+        .and_then(|s| s.load_balancer.as_ref())
+        .and_then(|lb| lb.ingress.as_deref())
+        .unwrap_or_default()
 }
 
 async fn write_one_ingress(
@@ -2477,13 +2695,7 @@ async fn write_one_ingress(
 ) -> Result<(), kube::Error> {
     let api: Api<Ingress> = Api::namespaced(client.clone(), namespace);
     let current = api.get(name).await?;
-    let cur = current
-        .status
-        .as_ref()
-        .and_then(|s| s.load_balancer.as_ref())
-        .and_then(|lb| lb.ingress.as_deref())
-        .unwrap_or_default();
-    if cur == points {
+    if ingress_points(&current) == points {
         return Ok(()); // already published — skip to stay loop-safe
     }
     let patch = json!({ "status": { "loadBalancer": { "ingress": points } } });
@@ -3957,6 +4169,7 @@ mod tests {
                     scope,
                     &features,
                     false,
+                    &Inputs::default(),
                 )
                 .await
             }
@@ -5631,6 +5844,7 @@ mod tests {
             &scoped,
             &supported_features(&default_exposure(), false),
             false,
+            &Inputs::default(),
         )
         .await;
         assert_eq!(state.lock().unwrap().gets, 0);
@@ -5644,6 +5858,7 @@ mod tests {
             &GatewayScope::default(),
             &supported_features(&default_exposure(), false),
             false,
+            &Inputs::default(),
         )
         .await;
         assert_eq!(state.lock().unwrap().gets, 1);
@@ -7716,6 +7931,362 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(state.lock().unwrap().patches, 0);
+    }
+
+    /// What the reflector cache holds once it has caught up with the mock
+    /// apiserver, decoded as the watch decodes it.
+    fn caught_up<K: serde::de::DeserializeOwned>(state: &Arc<std::sync::Mutex<MockApi>>) -> Arc<K> {
+        Arc::new(serde_json::from_value(state.lock().unwrap().object.clone()).unwrap())
+    }
+
+    /// `(GETs, PATCHes)` the mock apiserver has answered so far.
+    fn requests(state: &Arc<std::sync::Mutex<MockApi>>) -> (usize, usize) {
+        let state = state.lock().unwrap();
+        (state.gets, state.patches)
+    }
+
+    /// One [`write_status`] pass of the default instance over `inputs`.
+    async fn status_pass(
+        client: &Client,
+        classes: &[GatewayClassResult],
+        gateways: &[GatewayResult],
+        routes: &[RouteResult],
+        features: &[GatewayClassStatusSupportedFeatures],
+        inputs: &Inputs,
+    ) {
+        let scope = GatewayScope::default();
+        write_status(
+            client,
+            CONTROLLER,
+            classes,
+            gateways,
+            &route_updates(routes, inputs, CONTROLLER, &scope),
+            &Publication::Ready(vec![GatewayStatusAddresses {
+                r#type: Some("IPAddress".into()),
+                value: "198.51.100.10".into(),
+            }]),
+            &scope,
+            features,
+            true,
+            inputs,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_gatewayclass_costs_no_request() {
+        // The other controller's condition carries a transition time the typed
+        // cache re-spells, which must not read as a difference.
+        let mut object = current_gatewayclass();
+        object["status"] = json!({ "conditions": [foreign_condition("example.net/Audited", 1)] });
+        let (client, state) = mock_client(object, false, false);
+        let name = state.lock().unwrap().object["metadata"]["name"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let classes = [GatewayClassResult {
+            name,
+            accepted: true,
+        }];
+        let inputs = || Inputs {
+            gateway_classes: vec![caught_up(&state)],
+            ..Default::default()
+        };
+        let features = supported_features(&default_exposure(), false);
+        status_pass(&client, &classes, &[], &[], &features, &inputs()).await;
+        assert_eq!(requests(&state), (1, 1));
+        status_pass(&client, &classes, &[], &[], &features, &inputs()).await;
+        assert_eq!(requests(&state), (1, 1), "an unchanged pass");
+        // The feature list alone is a difference.
+        let features = supported_features(&default_exposure(), true);
+        status_pass(&client, &classes, &[], &[], &features, &inputs()).await;
+        assert_eq!(requests(&state), (2, 2));
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_gateway_costs_no_request() {
+        let mut object = current_gateway();
+        object["status"]["conditions"] = json!([foreign_condition("example.net/Audited", 1)]);
+        let (client, state) = mock_client(object, false, false);
+        let inputs = || Inputs {
+            gateways: vec![caught_up(&state)],
+            ..Default::default()
+        };
+        let mut gateway = gateway_result();
+        gateway.listeners = vec![sozu_gw_builder::ListenerStatus {
+            name: "http".into(),
+            accepted: true,
+            accepted_reason: "Accepted",
+            programmed: true,
+            programmed_reason: "Programmed",
+            resolved_refs: true,
+            resolved_refs_reason: "ResolvedRefs",
+            supported_kinds: vec!["HTTPRoute".into()],
+            attached_routes: 1,
+        }];
+        let built = [gateway.clone()];
+        status_pass(&client, &[], &built, &[], &[], &inputs()).await;
+        assert_eq!(requests(&state), (1, 1));
+        status_pass(&client, &[], &built, &[], &[], &inputs()).await;
+        assert_eq!(requests(&state), (1, 1), "an unchanged pass");
+
+        // A listener's count alone is a difference.
+        gateway.listeners[0].attached_routes = 2;
+        status_pass(&client, &[], &[gateway.clone()], &[], &[], &inputs()).await;
+        assert_eq!(requests(&state), (2, 2));
+
+        // A result the cached object is not the source of is never settled by
+        // it: the live object decides, which defers it here.
+        gateway.uid = Some("gateway-replacement".into());
+        status_pass(&client, &[], &[gateway], &[], &[], &inputs()).await;
+        assert_eq!(requests(&state), (3, 2));
+    }
+
+    /// A listener entry carrying a field of a CRD newer than the generated
+    /// types is no reason to write: the cache does not show the field, though
+    /// the live comparison would see it and rewrite the entry.
+    #[tokio::test]
+    async fn a_listener_field_the_types_do_not_know_costs_no_request() {
+        let (client, state) = mock_client(current_gateway(), false, false);
+        let inputs = || Inputs {
+            gateways: vec![caught_up(&state)],
+            ..Default::default()
+        };
+        let mut gateway = gateway_result();
+        gateway.listeners = vec![sozu_gw_builder::ListenerStatus {
+            name: "http".into(),
+            accepted: true,
+            accepted_reason: "Accepted",
+            programmed: true,
+            programmed_reason: "Programmed",
+            resolved_refs: true,
+            resolved_refs_reason: "ResolvedRefs",
+            supported_kinds: vec!["HTTPRoute".into()],
+            attached_routes: 1,
+        }];
+        let built = [gateway];
+        status_pass(&client, &[], &built, &[], &[], &inputs()).await;
+        assert_eq!(requests(&state), (1, 1));
+        state.lock().unwrap().object["status"]["listeners"][0]["later"] = json!("field");
+        status_pass(&client, &[], &built, &[], &[], &inputs()).await;
+        assert_eq!(requests(&state), (1, 1));
+        // The live comparison, reached here through an empty cache.
+        status_pass(&client, &[], &built, &[], &[], &Inputs::default()).await;
+        assert_eq!(requests(&state), (2, 2));
+    }
+
+    /// Every route kind, each with another controller's entry and a foreign
+    /// condition in ours beside what we write.
+    #[tokio::test]
+    async fn an_unchanged_route_costs_no_request() {
+        for kind in [
+            RouteKind::HttpRoute,
+            RouteKind::GrpcRoute,
+            RouteKind::TcpRoute,
+            RouteKind::UdpRoute,
+        ] {
+            let mut object = current_route();
+            object["kind"] = json!(kind.as_str());
+            object["spec"] = json!({ "rules": [] });
+            object["status"]["parents"] = json!([
+                {
+                    "controllerName": "example.net/other",
+                    "parentRef": { "name": "other-gw" },
+                    "conditions": [foreign_condition("Accepted", 1)]
+                },
+                {
+                    "controllerName": CONTROLLER,
+                    "parentRef": { "name": "gw", "namespace": "sozu-system" },
+                    "conditions": [foreign_condition("example.net/Policy", 1)]
+                }
+            ]);
+            let (client, state) = mock_client(object, false, false);
+            let inputs = || {
+                let mut inputs = Inputs::default();
+                match kind {
+                    RouteKind::HttpRoute => inputs.http_routes = vec![caught_up(&state)],
+                    RouteKind::GrpcRoute => inputs.grpc_routes = vec![caught_up(&state)],
+                    RouteKind::TcpRoute => inputs.tcp_routes = vec![caught_up(&state)],
+                    RouteKind::UdpRoute => inputs.udp_routes = vec![caught_up(&state)],
+                }
+                inputs
+            };
+            let mut built = [route(vec![parent(None, true)])];
+            built[0].kind = kind;
+            status_pass(&client, &[], &[], &built, &[], &inputs()).await;
+            assert_eq!(requests(&state), (1, 1), "{kind:?}");
+            status_pass(&client, &[], &[], &built, &[], &inputs()).await;
+            assert_eq!(requests(&state), (1, 1), "{kind:?}: an unchanged pass");
+            // Its last parent gone, the entry we own is still pruned, once.
+            for _ in 0..2 {
+                status_pass(&client, &[], &[], &[], &[], &inputs()).await;
+                assert_eq!(requests(&state), (2, 2), "{kind:?}");
+            }
+        }
+    }
+
+    /// The two ways a lagging cache can be wrong. Missing our own write, it
+    /// costs a read and no PATCH, so nothing loops. Showing a status that was
+    /// right once, it defers the write to the pass its next event triggers, so
+    /// nothing is lost.
+    #[tokio::test]
+    async fn a_lagging_cache_neither_loops_nor_loses_a_write() {
+        let (client, state) = mock_client(current_route(), false, false);
+        let holding = |cached: &Arc<HttpRoute>| Inputs {
+            http_routes: vec![cached.clone()],
+            ..Default::default()
+        };
+        let accepted = [route(vec![parent(None, true)])];
+        let refused = [route(vec![parent(None, false)])];
+        let live_status = || {
+            let state = state.lock().unwrap();
+            state.object["status"]["parents"][0]["conditions"][0]["status"].clone()
+        };
+
+        let before_any_write = caught_up(&state);
+        let inputs = holding(&before_any_write);
+        status_pass(&client, &[], &[], &accepted, &[], &inputs).await;
+        assert_eq!(requests(&state), (1, 1));
+        for reads in 2..4 {
+            status_pass(&client, &[], &[], &accepted, &[], &inputs).await;
+            assert_eq!(requests(&state), (reads, 1), "a read, never a PATCH");
+        }
+
+        // The route is refused, then accepted again before the cache has seen
+        // the refusal it was written: the cache still reads `Accepted`.
+        let before_the_refusal = caught_up(&state);
+        let inputs = holding(&before_the_refusal);
+        status_pass(&client, &[], &[], &refused, &[], &inputs).await;
+        assert_eq!(live_status(), "False");
+        let written = requests(&state);
+        status_pass(&client, &[], &[], &accepted, &[], &inputs).await;
+        assert_eq!(requests(&state), written, "deferred");
+        assert_eq!(live_status(), "False");
+        // The event of that write reaches the cache and wakes the loop.
+        status_pass(
+            &client,
+            &[],
+            &[],
+            &accepted,
+            &[],
+            &holding(&caught_up(&state)),
+        )
+        .await;
+        assert_eq!(live_status(), "True", "the deferred write is made");
+        let written = requests(&state);
+        status_pass(
+            &client,
+            &[],
+            &[],
+            &accepted,
+            &[],
+            &holding(&caught_up(&state)),
+        )
+        .await;
+        assert_eq!(requests(&state), written, "and settles");
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_listener_set_costs_no_request() {
+        for refusal in [
+            ListenerSetRefusal::NotAllowed,
+            ListenerSetRefusal::ListenersNotValid,
+        ] {
+            let mut object = current_listener_set();
+            object["status"]["conditions"]
+                .as_array_mut()
+                .unwrap()
+                .push(foreign_condition("example.net/Audited", 2));
+            let (client, state) = mock_client(object, false, false);
+            let mut answers = ListenerSetAnswers {
+                refusals: vec![listener_set_result(refusal)],
+                releases: vec![],
+            };
+            write_listener_set_status(&client, CONTROLLER, &answers, &[caught_up(&state)]).await;
+            assert_eq!(requests(&state), (1, 1));
+            write_listener_set_status(&client, CONTROLLER, &answers, &[caught_up(&state)]).await;
+            assert_eq!(requests(&state), (1, 1), "an unchanged pass");
+            // Another incarnation than the cached one: the live object decides.
+            answers.refusals[0].uid = Some("another-uid".into());
+            write_listener_set_status(&client, CONTROLLER, &answers, &[caught_up(&state)]).await;
+            assert_eq!(requests(&state), (2, 1));
+
+            // Released once, and then nothing is left to release.
+            for _ in 0..2 {
+                let cached = [caught_up(&state)];
+                let answers = ListenerSetAnswers {
+                    refusals: vec![],
+                    releases: listener_set_releases(&[], &cached, CONTROLLER),
+                };
+                write_listener_set_status(&client, CONTROLLER, &answers, &cached).await;
+                assert_eq!(requests(&state), (3, 2));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_policy_costs_no_request() {
+        let mut object = current_policy();
+        object["status"] = json!({ "ancestors": [ancestor(
+            "example.net/other",
+            "gw",
+            vec![foreign_condition("Accepted", 1)],
+        )] });
+        let (client, state) = mock_client(object, false, false);
+        let scope = GatewayScope::default();
+        let pass = |gateways: &'static [&'static str]| {
+            let inputs = Inputs {
+                backend_tls_policies: vec![caught_up(&state)],
+                ..Default::default()
+            };
+            let updates = policy_updates(
+                &[policy_result(gateways)],
+                &inputs,
+                POLICY_CONTROLLER,
+                &scope,
+            );
+            let (client, scope) = (&client, &scope);
+            async move { write_policy_status(client, POLICY_CONTROLLER, &updates, scope).await }
+        };
+        pass(&["gw"]).await;
+        assert_eq!(requests(&state), (1, 1));
+        pass(&["gw"]).await;
+        assert_eq!(requests(&state), (1, 1), "an unchanged pass");
+        pass(&["gw", "other"]).await;
+        assert_eq!(requests(&state), (2, 2));
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_ingress_costs_no_request() {
+        let (client, state) = mock_client(
+            json!({
+                "apiVersion": "networking.k8s.io/v1", "kind": "Ingress",
+                "metadata": { "namespace": "demo", "name": "web", "resourceVersion": "1" },
+                "spec": {}
+            }),
+            false,
+            false,
+        );
+        let results = [IngressResult {
+            namespace: "demo".into(),
+            name: "web".into(),
+            uid: None,
+            problems: vec![],
+        }];
+        let point = |ip: &str| {
+            [IngressLoadBalancerIngress {
+                ip: Some(ip.into()),
+                ..Default::default()
+            }]
+        };
+        let first = point("198.51.100.10");
+        write_ingress_status(&client, &results, &[caught_up(&state)], &first).await;
+        assert_eq!(requests(&state), (1, 1));
+        write_ingress_status(&client, &results, &[caught_up(&state)], &first).await;
+        assert_eq!(requests(&state), (1, 1), "an unchanged pass");
+        let moved = point("198.51.100.11");
+        write_ingress_status(&client, &results, &[caught_up(&state)], &moved).await;
+        assert_eq!(requests(&state), (2, 2));
     }
 
     /// No ancestor any more: our entries go, the CRD's required `ancestors`
