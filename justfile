@@ -54,6 +54,12 @@ chart-lint:
     helm template {{HELM_RELEASE}} {{CHART}} > /dev/null
     helm template {{HELM_RELEASE}} {{CHART}} --set rbac.allowStatusWrites=true > /dev/null
     helm template {{HELM_RELEASE}} {{CHART}} --set replicaCount=1 > /dev/null
+    # values.schema.json: what it refuses (an unknown key, a wrong type, a number
+    # out of range), what it must keep accepting, and what it leaves to the
+    # templates. Helm checks it before any template, so the checks below of a
+    # template's own refusal of such a value pass --skip-schema-validation
+    # (Helm 3.16+), under which those refusals are all that is left.
+    python3 scripts/test_values_schema.py
     # The controller probes ListenerSet, GRPCRoute and BackendTLSPolicy at
     # startup (the last even without the core kinds) and a 403 there is fatal,
     # so the grants must ship with the watches; their status writes ride the
@@ -72,10 +78,10 @@ chart-lint:
     helm template {{HELM_RELEASE}} {{CHART}} --set sozu.hardening.hsts.enabled=true > /dev/null
     helm template {{HELM_RELEASE}} {{CHART}} --set sozu.timeouts=null > /dev/null
     # A timeout Sōzu could not load must fail the render, not the proxy's boot.
-    ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.timeouts.conect=1 > /dev/null 2>&1
-    ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.timeouts.front=true > /dev/null 2>&1
-    ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.timeouts.connect=5000000000 > /dev/null 2>&1
-    ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.timeouts=5 > /dev/null 2>&1
+    ! helm template {{HELM_RELEASE}} {{CHART}} --skip-schema-validation --set sozu.timeouts.conect=1 > /dev/null 2>&1
+    ! helm template {{HELM_RELEASE}} {{CHART}} --skip-schema-validation --set sozu.timeouts.front=true > /dev/null 2>&1
+    ! helm template {{HELM_RELEASE}} {{CHART}} --skip-schema-validation --set sozu.timeouts.connect=5000000000 > /dev/null 2>&1
+    ! helm template {{HELM_RELEASE}} {{CHART}} --skip-schema-validation --set sozu.timeouts=5 > /dev/null 2>&1
     # The buffer pool is always rendered — left to Sōzu it is 1000, about 500
     # connections per worker — and a removed key (as --reuse-values from a
     # pre-key release replays) still gets the chart default. A values-file
@@ -90,15 +96,15 @@ chart-lint:
     out="$(helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml --set sozu.maxConnectionsPerIp=null)" && ! printf '%s\n' "$out" | grep -q max_connections_per_ip
     # A value Sōzu cannot parse fails the whole config file and the proxy's
     # boot, so it must fail the render instead.
-    ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.maxBuffers=1 > /dev/null 2>&1
-    ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.maxBuffers=20k > /dev/null 2>&1
-    ! helm template {{HELM_RELEASE}} {{CHART}} --set-json sozu.maxBuffers=1.5 > /dev/null 2>&1
-    ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.maxConnectionsPerIp=-1 > /dev/null 2>&1
+    ! helm template {{HELM_RELEASE}} {{CHART}} --skip-schema-validation --set sozu.maxBuffers=1 > /dev/null 2>&1
+    ! helm template {{HELM_RELEASE}} {{CHART}} --skip-schema-validation --set sozu.maxBuffers=20k > /dev/null 2>&1
+    ! helm template {{HELM_RELEASE}} {{CHART}} --skip-schema-validation --set-json sozu.maxBuffers=1.5 > /dev/null 2>&1
+    ! helm template {{HELM_RELEASE}} {{CHART}} --skip-schema-validation --set sozu.maxConnectionsPerIp=-1 > /dev/null 2>&1
     # A string must fail on its type: coerced, "abc" would become 0 and pass
     # the lower bound as "unlimited". The upper bound is the chart's sanity
     # ceiling, well below what Sōzu's u64 fields could parse.
-    ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.maxConnectionsPerIp=abc > /dev/null 2>&1
-    ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.maxConnectionsPerIp=4294967296 > /dev/null 2>&1
+    ! helm template {{HELM_RELEASE}} {{CHART}} --skip-schema-validation --set sozu.maxConnectionsPerIp=abc > /dev/null 2>&1
+    ! helm template {{HELM_RELEASE}} {{CHART}} --skip-schema-validation --set sozu.maxConnectionsPerIp=4294967296 > /dev/null 2>&1
     # Cleartext HTTP/2 by prior knowledge is off unless asked for, and off means
     # the key is absent, not false: a Sōzu older than 2.3.4 refuses to start
     # with it in its config. A removed key (as --reuse-values from a pre-key
@@ -112,9 +118,9 @@ chart-lint:
     # chart's floor, checked below whatever this value is.
     # The conformance overlay renders, with h2c on each of its HTTP listeners.
     helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml --values tests/conformance/values.yaml | python3 scripts/check-listener-config.py --h2c on
-    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.h2cPriorKnowledge=yes 2>&1 | grep -q 'sozu.h2cPriorKnowledge must be true or false'
-    helm template {{HELM_RELEASE}} {{CHART}} --set-string sozu.h2cPriorKnowledge=true 2>&1 | grep -q 'sozu.h2cPriorKnowledge must be true or false'
-    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.h2cPriorKnowledge=1 2>&1 | grep -q 'sozu.h2cPriorKnowledge must be true or false'
+    helm template {{HELM_RELEASE}} {{CHART}} --skip-schema-validation --set sozu.h2cPriorKnowledge=yes 2>&1 | grep -q 'sozu.h2cPriorKnowledge must be true or false'
+    helm template {{HELM_RELEASE}} {{CHART}} --skip-schema-validation --set-string sozu.h2cPriorKnowledge=true 2>&1 | grep -q 'sozu.h2cPriorKnowledge must be true or false'
+    helm template {{HELM_RELEASE}} {{CHART}} --skip-schema-validation --set sozu.h2cPriorKnowledge=1 2>&1 | grep -q 'sozu.h2cPriorKnowledge must be true or false'
     # The data plane must be Sōzu 2.3.4 or later, whatever else is set: the
     # controller sends REGEX_PATH rules, which older releases refuse, and
     # `helm upgrade --reuse-values` from a chart up to v0.5.0 replays a 2.1 or
@@ -178,10 +184,10 @@ chart-lint:
     helm template {{HELM_RELEASE}} {{CHART}} --set sozu.healthCheck.mode=tcp --set sozu.healthCheck.timeoutSeconds=null | grep -A1 SOZU_GW_HEALTH_CHECK_TIMEOUT_SECS | grep -q '"2"'
     helm template {{HELM_RELEASE}} {{CHART}} --set sozu.healthCheck.mode=tcp | grep -A1 SOZU_GW_DEFAULT_HEALTH_CHECK | grep -q '"tcp"'
     helm template {{HELM_RELEASE}} {{CHART}} --set-json sozu.healthCheck.intervalSeconds=1000000 | grep -A1 SOZU_GW_HEALTH_CHECK_INTERVAL_SECS | grep -q '"1000000"'
-    ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.healthCheck.mode=http > /dev/null 2>&1
-    ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.healthCheck.intervalSeconds=0 > /dev/null 2>&1
-    ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.healthCheck.timeoutSeconds=2s > /dev/null 2>&1
-    ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.healthCheck.interval=3 > /dev/null 2>&1
+    ! helm template {{HELM_RELEASE}} {{CHART}} --skip-schema-validation --set sozu.healthCheck.mode=http > /dev/null 2>&1
+    ! helm template {{HELM_RELEASE}} {{CHART}} --skip-schema-validation --set sozu.healthCheck.intervalSeconds=0 > /dev/null 2>&1
+    ! helm template {{HELM_RELEASE}} {{CHART}} --skip-schema-validation --set sozu.healthCheck.timeoutSeconds=2s > /dev/null 2>&1
+    ! helm template {{HELM_RELEASE}} {{CHART}} --skip-schema-validation --set sozu.healthCheck.interval=3 > /dev/null 2>&1
     # The Pod's own ports are not up for grabs by an exposure entry.
     ! helm template {{HELM_RELEASE}} {{CHART}} --set-json 'exposure=[{"name":"http","port":80,"bind":8080,"protocol":"HTTP","transport":"TCP"},{"name":"https","port":443,"bind":8443,"protocol":"HTTPS","transport":"TCP"},{"name":"pg","port":9100,"bind":9100,"protocol":"TCP","transport":"TCP"}]' > /dev/null 2>&1
     ! helm template {{HELM_RELEASE}} {{CHART}} --set-json 'exposure=[{"name":"metrics","port":9999,"bind":9999,"protocol":"TCP","transport":"TCP"},{"name":"http","port":80,"bind":8080,"protocol":"HTTP","transport":"TCP"},{"name":"https","port":443,"bind":8443,"protocol":"HTTPS","transport":"TCP"}]' > /dev/null 2>&1
@@ -196,8 +202,8 @@ chart-lint:
     # number of seconds, must fail the render rather than the Pod's shutdown.
     helm template {{HELM_RELEASE}} {{CHART}} --set sozu.drain.enabled=false > /dev/null
     ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.drain.delaySeconds=40 > /dev/null 2>&1
-    ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.drain.delaySeconds=-1 > /dev/null 2>&1
-    ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.drain.gracePeriodSeconds=30s > /dev/null 2>&1
+    ! helm template {{HELM_RELEASE}} {{CHART}} --skip-schema-validation --set sozu.drain.delaySeconds=-1 > /dev/null 2>&1
+    ! helm template {{HELM_RELEASE}} {{CHART}} --skip-schema-validation --set sozu.drain.gracePeriodSeconds=30s > /dev/null 2>&1
     # An exposure table that cannot work must fail the render, not the apiserver.
     ! helm template {{HELM_RELEASE}} {{CHART}} --set-json 'exposure=[{"name":"https","port":443,"bind":8443,"protocol":"HTTPS","transport":"TCP"},{"name":"pass","port":443,"bind":9443,"protocol":"TCP","transport":"TCP"}]' > /dev/null 2>&1
     ! helm template {{HELM_RELEASE}} {{CHART}} --set-json 'exposure=[{"name":"http","port":80,"bind":8080,"protocol":"HTTP","transport":"TCP"},{"name":"pg","port":5432,"bind":8080,"protocol":"TCP","transport":"TCP"}]' > /dev/null 2>&1

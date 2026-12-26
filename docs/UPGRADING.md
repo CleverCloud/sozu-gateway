@@ -4,6 +4,63 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## Unknown or mistyped chart values fail the render
+
+The chart ships a `values.schema.json`, which Helm checks on `install`,
+`upgrade`, `template` and `lint` before it renders anything. A key the chart
+does not read used to be ignored without a word: `replicas: 5` (the key is
+`replicaCount`) left two replicas, and `service.loadBalancerSourceRanges`, which
+this chart does not support, left the load balancer open to every address. A
+value of the wrong type was written as it came: `sozu.workerCount: two` gave a
+Sōzu that cannot read its config, `controller.resyncSecs: null` a controller
+that exits at startup.
+
+**What now fails**, with nothing applied and a message naming the key:
+
+- **Any key that is not in [values.yaml](../charts/sozu-gateway/values.yaml)**,
+  at the top level, in the chart's own sections, in an `exposure` entry and
+  under `gatewayProvisioning.service`. This chart gives such a key no effect,
+  so removing it changes nothing of what it deploys; if you relied on one,
+  `service.loadBalancerSourceRanges` for instance, the restriction was never in
+  place. The maps Kubernetes defines stay free-form: `service.annotations`,
+  `metrics.serviceMonitor.additionalLabels`, `resources.controller`,
+  `resources.sozu`, `nodeSelector`, `affinity`, and the entries of
+  `tolerations`, `topologySpreadConstraints` and `imagePullSecrets`.
+- **A value of the wrong type, out of range, or outside the few words a key
+  takes** (`service.type: Loadbalancer`).
+- **A quoted `"false"`** on a switch that reads any text as on:
+  `rbac.allowStatusWrites: "false"` granted the write. Remove the quotes, or use
+  `--set` in place of `--set-string`. Quoted values that worked are still
+  accepted: `"true"` (but on `sozu.h2cPriorKnowledge` and
+  `gatewayProvisioning.enabled`, which never took it), `"false"` where it did
+  turn the option off (`sozu.drain.enabled`, `sozu.hardening.strictSniBinding`,
+  HSTS's `includeSubdomains` and `preload`), and a whole number
+  (`controller.resyncSecs: "30"`). The range of a quoted number is checked for
+  the ports, `controller.watchTimeoutSecs` and `sozu.workerCount`; for the
+  others the schema checks only that it is a whole number.
+- **An empty value where the chart needs one**: `controller.resyncSecs`,
+  `controller.debounceMs`, `sozu.workerCount`, `metrics.port` while metrics are
+  enabled, `ingressClass.name`, `ingressClass.controllerValue`, the image
+  repositories and `image.sozu.tag`. Elsewhere `null` does what it did.
+
+**Before upgrading**, render the new chart with the values you set yourself:
+
+```sh
+helm get values sozu-gateway -n sozu-system -o yaml > my-values.yaml
+helm template sozu-gateway oci://ghcr.io/clevercloud/sozu-gateway \
+  --version <chart version> -f my-values.yaml > /dev/null
+```
+
+Remove or correct each key it names. The default values of v0.5.0 pass the
+schema, so `helm upgrade --reuse-values` from it meets only the [Sōzu image
+check](#the-chart-refuses-a-sōzu-image-older-than-234), as before. `l4` and
+`gatewayInstances`, which the chart no longer has, still fail with their
+migration message when they hold something and pass when empty. A chart that has
+this one as a dependency can keep passing it `global` and the `enabled` key of a
+`condition`; neither is read here.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The
@@ -3151,8 +3208,8 @@ non-empty, which is the orphan path above.
 | the rendered `*-tcp-services` / `*-udp-services` ConfigMaps and their namespaced `Role`/`RoleBinding` | — |
 
 A `helm upgrade` that still sets `l4.tcpServices` or `l4.udpServices` **fails**
-rather than silently dropping the routes: unknown values are ignored by Helm, so
-the chart checks for them explicitly.
+rather than silently dropping the routes: the chart checks for them explicitly
+and names this migration.
 
 **Read this before upgrading**
 

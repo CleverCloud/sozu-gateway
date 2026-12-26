@@ -1,0 +1,375 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$comment": "Helm checks the merged values against this before it renders a template. Every key of values.yaml is declared here; one added there must be added here, or setting it fails the render. A null is accepted wherever the templates treat it as unset, and a quoted whole number or boolean wherever it renders like a bare one: installs rely on both. What spans several keys, or needs a migration hint, stays with the `fail` helpers of templates/_helpers.tpl, so the schema lets those values through.",
+  "title": "sozu-gateway chart values",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["image", "ingressClass", "controller", "sozu"],
+  "properties": {
+    "global": {
+      "description": "Not read. Helm adds it to the values of every subchart.",
+      "type": ["object", "null"]
+    },
+    "enabled": {
+      "description": "Not read. The conventional `condition` key of a chart that has this one as a dependency; Helm passes it down with the rest.",
+      "type": ["boolean", "null"]
+    },
+    "l4": {
+      "description": "Removed. The render fails with the migration when it still holds a mapping (docs/UPGRADING.md)."
+    },
+    "gatewayInstances": {
+      "description": "Replaced by gatewayProvisioning. The render fails with an explanation when it still holds an entry."
+    },
+    "replicaCount": {
+      "type": ["integer", "string", "null"],
+      "minimum": 0,
+      "maximum": 2147483647,
+      "pattern": "^[0-9]*$"
+    },
+    "pdb": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "maxUnavailable": {
+          "description": "A number of Pods or a percentage. Empty fails the render once a budget is rendered.",
+          "type": ["integer", "string", "null"],
+          "minimum": 0,
+          "pattern": "^([0-9]+%?)?$"
+        }
+      }
+    },
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "controller": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["repository"],
+          "properties": {
+            "repository": { "$ref": "#/definitions/nonEmptyString" },
+            "tag": {
+              "description": "The chart appVersion when empty. An unquoted tag such as 1.2 is a number.",
+              "type": ["string", "number", "null"]
+            },
+            "digest": {
+              "type": ["string", "null"],
+              "pattern": "^(sha256:[0-9a-f]{64}|sha512:[0-9a-f]{128})?$"
+            },
+            "pullPolicy": { "$ref": "#/definitions/pullPolicy" }
+          }
+        },
+        "sozu": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["repository", "tag"],
+          "properties": {
+            "repository": { "$ref": "#/definitions/nonEmptyString" },
+            "tag": {
+              "description": "Sōzu 2.3.4 or later; the templates refuse an older release. An unquoted tag such as 2.3 is a number.",
+              "type": ["string", "number"],
+              "minLength": 1
+            },
+            "pullPolicy": { "$ref": "#/definitions/pullPolicy" }
+          }
+        }
+      }
+    },
+    "imagePullSecrets": {
+      "type": ["array", "null"],
+      "items": { "type": "object" }
+    },
+    "nameOverride": { "type": ["string", "null"] },
+    "fullnameOverride": { "type": ["string", "null"] },
+    "ingressClass": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "controllerValue"],
+      "properties": {
+        "name": { "$ref": "#/definitions/nonEmptyString" },
+        "default": { "$ref": "#/definitions/switch" },
+        "controllerValue": { "$ref": "#/definitions/nonEmptyString" }
+      }
+    },
+    "controller": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["debounceMs", "resyncSecs"],
+      "properties": {
+        "logLevel": { "type": ["string", "null"] },
+        "debounceMs": { "$ref": "#/definitions/wholeNumber" },
+        "resyncSecs": { "$ref": "#/definitions/wholeNumber" },
+        "sozuProbeSecs": { "$ref": "#/definitions/wholeNumber" },
+        "healthPort": {
+          "description": "8081 when empty or 0.",
+          "type": ["integer", "string", "null"],
+          "minimum": 0,
+          "maximum": 65535,
+          "pattern": "^(0*([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?$"
+        },
+        "watchTimeoutSecs": {
+          "description": "0 opts out of the bound; the controller refuses 295 and above at startup.",
+          "type": ["integer", "string", "null"],
+          "minimum": 0,
+          "maximum": 294,
+          "pattern": "^0*([0-9]{1,2}|1[0-9]{2}|2[0-8][0-9]|29[0-4])$"
+        },
+        "kubeReadTimeoutSecs": {
+          "description": "No timeout when empty or 0.",
+          "type": ["integer", "string", "null"],
+          "minimum": 0,
+          "pattern": "^[0-9]*$"
+        }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "$comment": "No template reads the port while metrics are off, so only an enabled endpoint needs one.",
+      "if": {
+        "required": ["enabled"],
+        "properties": { "enabled": { "enum": [true, "true"] } }
+      },
+      "then": {
+        "required": ["port"],
+        "properties": {
+          "port": {
+            "type": ["integer", "string"],
+            "minimum": 1,
+            "pattern": "^0*([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$"
+          }
+        }
+      },
+      "properties": {
+        "enabled": { "$ref": "#/definitions/switch" },
+        "port": {
+          "type": ["integer", "string", "null"],
+          "minimum": 0,
+          "maximum": 65535,
+          "pattern": "^[0-9]*$"
+        },
+        "perCluster": { "$ref": "#/definitions/switch" },
+        "serviceMonitor": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "$ref": "#/definitions/switch" },
+            "interval": {
+              "description": "A Prometheus duration, the pattern of the ServiceMonitor CRD.",
+              "type": ["string", "null"],
+              "pattern": "^(0|(([0-9]+)y)?(([0-9]+)w)?(([0-9]+)d)?(([0-9]+)h)?(([0-9]+)m)?(([0-9]+)s)?(([0-9]+)ms)?)$"
+            },
+            "additionalLabels": { "type": ["object", "null"] }
+          }
+        }
+      }
+    },
+    "rbac": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allowStatusWrites": { "$ref": "#/definitions/switch" },
+        "allowGatewayStatusWrites": { "$ref": "#/definitions/switch" }
+      }
+    },
+    "exposure": {
+      "description": "Missing keys, clashing or privileged ports, and a table without an HTTP or an HTTPS entry are refused by the templates, which say why; so is the null entry `--set exposure[N].x` leaves behind.",
+      "type": ["array", "null"],
+      "items": {
+        "type": ["object", "null"],
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "description": "A Kubernetes port name.",
+            "type": "string",
+            "maxLength": 15,
+            "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$"
+          },
+          "port": { "$ref": "#/definitions/port" },
+          "bind": { "$ref": "#/definitions/port" },
+          "protocol": { "enum": ["HTTP", "HTTPS", "TCP", "UDP", "TLS"] },
+          "transport": {
+            "description": "TCP when empty.",
+            "enum": ["TCP", "UDP", "", null]
+          },
+          "owner": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "sozu": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workerCount"],
+      "properties": {
+        "workerCount": {
+          "type": ["integer", "string"],
+          "minimum": 1,
+          "maximum": 65535,
+          "pattern": "^([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$"
+        },
+        "drain": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "$ref": "#/definitions/writtenSwitch" },
+            "delaySeconds": { "$ref": "#/definitions/wholeNumberOrUnset" },
+            "gracePeriodSeconds": { "$ref": "#/definitions/wholeNumberOrUnset" }
+          }
+        },
+        "logLevel": { "type": ["string", "null"] },
+        "maxBuffers": {
+          "type": ["integer", "null"],
+          "minimum": 2,
+          "maximum": 4294967295
+        },
+        "maxConnectionsPerIp": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "hardening": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "sozuIdHeader": { "type": ["string", "null"] },
+            "strictSniBinding": {
+              "description": "Written into Sōzu's config whenever it is set, so empty is no value.",
+              "enum": [true, false, null, "true", "false"]
+            },
+            "sendXRealIp": { "$ref": "#/definitions/switch" },
+            "elideXRealIp": { "$ref": "#/definitions/switch" },
+            "hsts": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": { "$ref": "#/definitions/switch" },
+                "maxAge": {
+                  "description": "Sōzu's own default when empty or 0.",
+                  "type": ["integer", "string", "null"],
+                  "minimum": 0,
+                  "maximum": 4294967295,
+                  "pattern": "^[0-9]*$"
+                },
+                "includeSubdomains": { "$ref": "#/definitions/writtenSwitch" },
+                "preload": { "$ref": "#/definitions/writtenSwitch" }
+              }
+            }
+          }
+        },
+        "h2cPriorKnowledge": { "type": ["boolean", "null"] },
+        "timeouts": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "connect": { "$ref": "#/definitions/positiveU32OrUnset" },
+            "front": { "$ref": "#/definitions/positiveU32OrUnset" },
+            "back": { "$ref": "#/definitions/positiveU32OrUnset" },
+            "request": { "$ref": "#/definitions/positiveU32OrUnset" }
+          }
+        },
+        "healthCheck": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "description": "\"off\" or \"tcp\". YAML reads a bare off as false, which means off too.",
+              "enum": ["off", "tcp", false, null]
+            },
+            "intervalSeconds": { "$ref": "#/definitions/positiveU32OrUnset" },
+            "timeoutSeconds": { "$ref": "#/definitions/positiveU32OrUnset" },
+            "healthyThreshold": { "$ref": "#/definitions/positiveU32OrUnset" },
+            "unhealthyThreshold": { "$ref": "#/definitions/positiveU32OrUnset" }
+          }
+        }
+      }
+    },
+    "service": { "$ref": "#/definitions/service" },
+    "runAsUser": {
+      "description": "Not 0: the Pod is declared runAsNonRoot. Empty leaves the uid to the platform.",
+      "type": ["integer", "string", "null"],
+      "minimum": 1,
+      "pattern": "^([1-9][0-9]*)?$"
+    },
+    "resources": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "controller": { "type": ["object", "null"] },
+        "sozu": { "type": ["object", "null"] }
+      }
+    },
+    "topologySpreadConstraints": {
+      "description": "Kubernetes' own fields; a null entry is refused by the templates, which say where it comes from.",
+      "type": ["array", "null"],
+      "items": { "type": ["object", "null"] }
+    },
+    "nodeSelector": { "type": ["object", "null"] },
+    "tolerations": {
+      "type": ["array", "null"],
+      "items": { "type": "object" }
+    },
+    "affinity": { "type": ["object", "null"] },
+    "gatewayProvisioning": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "replicaCount": {
+          "description": "Inherits replicaCount when null.",
+          "type": ["integer", "string", "null"],
+          "minimum": 1,
+          "maximum": 2147483647,
+          "pattern": "^[1-9][0-9]*$"
+        },
+        "service": { "$ref": "#/definitions/service" }
+      }
+    }
+  },
+  "definitions": {
+    "nonEmptyString": { "type": "string", "minLength": 1 },
+    "pullPolicy": {
+      "description": "Kubernetes' own default when empty.",
+      "enum": ["Always", "IfNotPresent", "Never", "", null]
+    },
+    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+    "switch": {
+      "description": "Read for truthiness by the templates: any text is on, so a quoted \"false\" is refused rather than read as true.",
+      "enum": [true, false, null, "true", ""]
+    },
+    "writtenSwitch": {
+      "description": "Written out or compared as text, so a quoted \"false\" is off as well.",
+      "enum": [true, false, null, "true", "false", ""]
+    },
+    "wholeNumber": {
+      "type": ["integer", "string"],
+      "minimum": 0,
+      "pattern": "^[0-9]+$"
+    },
+    "wholeNumberOrUnset": {
+      "type": ["integer", "string", "null"],
+      "minimum": 0,
+      "pattern": "^[0-9]+$"
+    },
+    "positiveU32OrUnset": {
+      "type": ["integer", "null"],
+      "minimum": 1,
+      "maximum": 4294967295
+    },
+    "service": {
+      "description": "The Service's ports come from exposure. No other field of the Kubernetes Service is configurable, so asking for one is refused rather than ignored.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "description": "Kubernetes' own default, ClusterIP, when empty.",
+          "enum": ["LoadBalancer", "NodePort", "ClusterIP", "", null]
+        },
+        "externalTrafficPolicy": {
+          "description": "Kubernetes' own default, Cluster, when empty. Rendered for a LoadBalancer only.",
+          "enum": ["Local", "Cluster", "", null]
+        },
+        "annotations": { "type": ["object", "null"] }
+      }
+    }
+  }
+}

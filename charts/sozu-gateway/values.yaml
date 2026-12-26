@@ -1,4 +1,8 @@
 # Default values for the sozu-gateway add-on.
+#
+# Checked against values.schema.json before anything renders: a key that is not
+# in this file, or a value of the wrong type or out of range, fails the render
+# rather than being ignored. A key added here must be declared there too.
 
 # The data plane is the one component whose loss is immediately user-visible, so
 # it defaults to spare capacity rather than to the smallest possible footprint.

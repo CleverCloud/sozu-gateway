@@ -177,7 +177,7 @@ caught here rather than left to `helm install` to reject obscurely.
   {{- end -}}
 {{- end -}}
 {{- if or (.Values.l4).tcpServices (.Values.l4).udpServices -}}
-  {{- fail "l4.tcpServices/l4.udpServices are removed — layer-4 routing is a TCPRoute or a UDPRoute now. Helm ignores unknown values, so this check exists to stop an upgrade from silently dropping your layer-4 routes. Migration: docs/UPGRADING.md" -}}
+  {{- fail "l4.tcpServices/l4.udpServices are removed — layer-4 routing is a TCPRoute or a UDPRoute now. This check exists to stop an upgrade from silently dropping your layer-4 routes. Migration: docs/UPGRADING.md" -}}
 {{- end -}}
 {{- range $proto, $count := $l7 -}}
   {{- if lt (int $count) 1 -}}

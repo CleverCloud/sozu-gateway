@@ -54,7 +54,7 @@ class RenderedChart(unittest.TestCase):
     def tearDownClass(cls):
         cls.temporary.cleanup()
 
-    def render(self, release="sozu", values_files=(), **values):
+    def render(self, release="sozu", values_files=(), options=(), **values):
         values.setdefault("fullnameOverride", release)
         values.setdefault("metrics", {"enabled": True, "serviceMonitor": {"enabled": True}})
         path = self.chart / "test-values.json"
@@ -62,7 +62,7 @@ class RenderedChart(unittest.TestCase):
         output = subprocess.run([
             "helm", "template", release, str(self.chart), "--namespace", "test",
             *[arg for path in values_files for arg in ("--values", str(path))],
-            "--values", str(path), "--show-only", "templates/assertions.yaml",
+            "--values", str(path), "--show-only", "templates/assertions.yaml", *options,
         ], text=True, capture_output=True, check=True).stdout
         return json.loads(next(line for line in output.splitlines() if line.startswith("{")))["items"]
 
@@ -262,7 +262,8 @@ class GatewayProvisioning(RenderedChart):
         for values, message in cases:
             with self.subTest(values=values):
                 with self.assertRaises(subprocess.CalledProcessError) as error:
-                    self.render(**values)
+                    # The templates' own refusals: Helm would stop at the schema.
+                    self.render(options=["--skip-schema-validation"], **values)
                 self.assertIn(message, error.exception.stderr)
 
     def test_long_release_names_keep_selectors_and_labels_valid(self):

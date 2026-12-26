@@ -65,6 +65,8 @@ You need:
 - **[`just`](https://github.com/casey/just)** — the [`justfile`](justfile) is the authoritative
   source for task and command names. Run `just` with no args to list every recipe.
 - **Python 3.11 or newer** for the TOML validation in `just chart-lint`.
+- **[Helm](https://helm.sh) 3.16 or newer** for `just chart-lint`, which passes
+  `--skip-schema-validation`; installing the chart does not need it.
 - **Rust 1.95.0 (stable)**, edition 2021. The floor comes from the dependency tree, not from our own
   code — `sozu-command-lib` sets it. No nightly is required — unlike Sōzu, formatting and lints
   run on the stable toolchain.
