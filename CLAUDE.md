@@ -550,7 +550,7 @@ condition type outside `POLICY_ANCESTOR_CONDITIONS` as read, and leaves a condit
 observed at a later generation alone — so scoped instances sharing a policy, or another
 controller with its own order, never undo each other's writes. Status
 (`Accepted`/`Programmed`/`ResolvedRefs`, and `PartiallyInvalid` on route parents) is written by [`controller/src/status.rs`](crates/controller/src/status.rs),
-which is **loop-safe** — it reuses `lastTransitionTime` for unchanged conditions and skips no-op
+which is **loop-safe** — it moves a condition's `lastTransitionTime` only when its `status` changes and skips no-op
 patches, so the controller's own status writes never re-trigger it. Status writes are best-effort.
 Every condition message of ours is held to `MAX_MESSAGE_BYTES` (8 KiB) in `build_conditions` (another
 controller's is carried through as read), a problem list sharing it so each problem shown keeps its head: the CRDs refuse a message over 32768
