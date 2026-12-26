@@ -4,6 +4,54 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## A namespace selector with an invalid label key or value admits nothing
+
+The Gateway API CRDs take any string as a label key or value in a Gateway's
+`from: Selector` namespace selectors, so a typo (`yes!`, or a key with a space)
+is stored without an error. Kubernetes refuses such a selector as a whole; the
+controller evaluated it. No namespace can carry that label, so a `NotIn` or a
+`DoesNotExist` on it held for **every** namespace, and the listener took routes
+from the ones its owner meant to keep out, with nothing reported.
+
+Keys and values are now checked against Kubernetes' label syntax, in
+`matchLabels` and `matchExpressions` alike, and one that fails makes the whole
+selector unevaluable, as an unknown `operator` already did. On the first
+reconcile after the upgrade:
+
+- **A listener whose `allowedRoutes.namespaces.selector` holds one admits no
+  route**, from the namespaces its valid terms name either (`In` with `prod`
+  and `yes!` used to admit `prod`). It reads `Programmed: False` / `Invalid`, as
+  does the Gateway when no other listener of it is programmed, its certificates
+  are not loaded, its routes read `Accepted: False` / `NotAllowedByListeners` on
+  it, and a `NamespaceSelectorInvalid` Warning Event on the Gateway names the
+  key or value. What it served stops being served there, or is answered by
+  another Ingress or Gateway of the instance that covers the same hostname.
+- **A Gateway whose `allowedListeners.namespaces.selector` holds one admits no
+  ListenerSet**, and its `AllowedListenersUnsupported` Warning Event says why.
+  Nothing is routed differently, since ListenerSets are never attached.
+
+Find these Gateways, whatever their class, before upgrading, and correct each
+key or value listed:
+
+```sh
+kubectl get gateways -A -o json | jq -r '
+  def name: test("\\A[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?\\z");
+  def dns: length <= 253 and test("\\A[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*\\z");
+  def key: (. / "/") as $p | ($p | length) as $n
+    | ($n == 1 and ($p[0] | name)) or ($n == 2 and ($p[0] | dns) and ($p[1] | name));
+  .items[] | . as $gw
+  | (.spec.allowedListeners, .spec.listeners[].allowedRoutes) | .namespaces?
+  | select(.from? == "Selector") | .selector
+  | ((.matchLabels // {} | keys[]), .matchExpressions[]?.key | select(key | not)),
+    ((.matchLabels // {} | .[]), .matchExpressions[]?.values[]? | select(. != "" and (name | not)))
+  | "\($gw.metadata.namespace)/\($gw.metadata.name) \(tojson)"'
+```
+
+The IR and the shadow file are unchanged, so a downgrade needs no Sōzu restart;
+an older controller evaluates these selectors again.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The

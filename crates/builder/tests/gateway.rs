@@ -2776,6 +2776,49 @@ fn a_selector_that_cannot_be_evaluated_still_fails_closed() {
 }
 
 #[test]
+fn a_selector_naming_an_impossible_label_admits_no_namespace() {
+    // The CRD takes any string as a key or a value, so a typo reaches the
+    // controller. Read literally, a negative operator on a label nobody can
+    // have admits every namespace, the restricted one included.
+    for selector in [
+        json!({ "matchExpressions": [
+            { "key": "restricted", "operator": "NotIn", "values": ["yes!"] }] }),
+        json!({ "matchExpressions": [{ "key": "tenant tier", "operator": "DoesNotExist" }] }),
+    ] {
+        let gw: Gateway = from_json(json!({
+            "metadata": { "name": "gw", "namespace": "demo" },
+            "spec": { "gatewayClassName": "sozu", "listeners": [{
+                "name": "http", "protocol": "HTTP", "port": 80,
+                "allowedRoutes": { "namespaces": { "from": "Selector", "selector": selector } }
+            }]}
+        }));
+        let inputs = Inputs {
+            gateway_classes: arcs(vec![gateway_class("sozu.io/gateway-controller")]),
+            gateways: arcs(vec![gw]),
+            http_routes: arcs(vec![route_to_web(false)]),
+            namespaces: arcs(vec![namespace("demo", &[("restricted", "yes")])]),
+            services: arcs(vec![web_service()]),
+            endpointslices: arcs(vec![web_slice()]),
+            ..Default::default()
+        };
+        let out = build(&BuildConfig::default(), &inputs);
+
+        assert!(out.ir.frontends.is_empty(), "no route admitted");
+        assert_eq!(
+            out.routes[0].parents[0].accepted_reason,
+            "NotAllowedByListeners"
+        );
+        let l = &out.gateways[0].listeners[0];
+        assert!(!l.programmed);
+        assert_eq!(l.programmed_reason, "Invalid");
+        assert!(out.gateways[0].problems.iter().any(|p| matches!(
+            p,
+            Problem::NamespaceSelectorInvalid { listener, .. } if listener == "http"
+        )));
+    }
+}
+
+#[test]
 fn a_namespace_missing_from_the_cache_admits_nothing() {
     // Only reachable in the window before the Namespace cache syncs. A route
     // whose namespace we cannot look up cannot be matched against the
