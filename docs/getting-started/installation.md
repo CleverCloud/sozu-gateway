@@ -8,10 +8,13 @@ This guide walks you through deploying the Sōzu gateway on a Kubernetes cluster
   work for the stable core objects it uses)
 - `kubectl` pointing at your cluster, with cluster-admin access
 - `helm` v3.14+ (the upgrade path uses `--reset-then-reuse-values`, added in 3.14)
+- linux/amd64 nodes and IPv4 Pod addresses (see [Platform](../features.md#platform))
 - A way to expose the proxy: a `Service type=LoadBalancer` provider, or override `service.type`
 
 > **Note:** No external credentials are required. The controller talks only to the in-cluster
-> Kubernetes API (via its ServiceAccount) and to the local Sōzu command socket.
+> Kubernetes API (via its ServiceAccount) and to the local Sōzu command socket. That ServiceAccount
+> may read every Secret of the cluster, so keep the release in a namespace of its own: see the
+> [trust model](../features.md#trust-model-and-known-limits).
 
 Each release publishes the controller image and the Helm chart to ghcr.io, so the default path
 below needs no local build. Chart versions follow the release tags without the `v` prefix: release

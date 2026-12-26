@@ -295,6 +295,11 @@ sozu:
     # runs on a liveness-triggered restart, so a proxy wedged on its command
     # socket spends the whole budget before being replaced.
     gracePeriodSeconds: 40
+  # Sōzu's log level, optionally followed by per-module directives. At `info`
+  # every worker logs each sozuProbeSecs check twice, about 170,000 lines a day
+  # on an idle Pod with two workers. "info,sozu_lib::tcp=warn,sozu_lib::udp=warn"
+  # silences them and keeps the HTTP access lines, but also hides the only line
+  # a UDPRoute flow leaves: docs/features.md, "Sōzu's log on an idle gateway".
   logLevel: info
   # Buffers in each worker's pool. Every HTTP/1 connection and every TCPRoute
   # session holds 2 for as long as it stays open, idle keep-alives included.
@@ -586,6 +591,12 @@ affinity: {}
 # ListenerSet naming any of these Gateways (the generated instances write
 # neither). With it disabled, both Ingress and Gateway routes retain the
 # existing shared deployment model.
+#
+# Use a release namespace that holds nothing else: the provisioner may create
+# Deployments there, so its token reaches whatever a Pod of that namespace can.
+# The number of instances is not capped; bound it with an object-count
+# ResourceQuota on Gateways in tenant namespaces (docs/features.md, "What the
+# ServiceAccounts can reach").
 gatewayProvisioning:
   enabled: false
   # Null inherits replicaCount. Every instance also inherits images, resources,

@@ -14,8 +14,8 @@ Legend: ✅ supported · 🟡 planned · ❌ not supported.
 | Ingress | Default IngressClass (`is-default-class`) | ✅ | reconciles class-less Ingresses |
 | Ingress | Host match — exact | ✅ | the `Host` header is matched case-insensitively (Sōzu ≥ 2.3.0; a trailing-dot `Host` matches no host). A request whose path or method no rule of the exact host matches falls through to a covering `*.` wildcard host, then to the hostname-less catch-all. A host Sōzu cannot parse (it fails IDNA/UTS #46 processing, e.g. `xn--a.example.com`, although the apiserver accepts it) is reported (`InvalidHostname`) and its rule skipped |
 | Ingress | Host match — wildcard (`*.example.com`) | ✅ | exactly one extra label ([#82](https://github.com/CleverCloud/sozu-gateway/issues/82)); also serves an exact host's path/method misses (Sōzu ≥ 2.3.0), then falls through to the hostname-less catch-all |
-| Ingress | `pathType: Prefix` | ✅ | element-boundary (`/foo` covers `/foo`, `/foo/bar` and `/foo?q=1`, never `/foobar`): compiled to an anchored regex, matched against the path without its query (Sōzu ≥ 2.3.4's `REGEX_PATH`, the same requests); the root `/` is Sōzu's own prefix rule. A literal `?` in the path keeps Sōzu's `REGEX`, against the target with its query |
-| Ingress | `pathType: Exact` | ✅ | compiled to an anchored whole-path regex, matched against the path without its query (`REGEX_PATH`; Sōzu's `Equals` misses `/get?x=1` and cannot be removed once added); a literal `?` in the path keeps `REGEX`, as for `Prefix` |
+| Ingress | `pathType: Prefix` | ✅ | element-boundary (`/foo` covers `/foo`, `/foo/bar` and `/foo?q=1`, never `/foobar`): compiled to an anchored regex, matched against the path without its query (Sōzu ≥ 2.3.4's `REGEX_PATH`, the same requests); the root `/` is Sōzu's own prefix rule. A literal `?` in the path keeps Sōzu's `REGEX`, against the target with its query. Overlapping paths of one host that go to different Services can be [served by the wrong one](#overlapping-paths-on-one-host) ([#80](https://github.com/CleverCloud/sozu-gateway/issues/80)), and paths are matched [as received](#paths-are-matched-as-received) |
+| Ingress | `pathType: Exact` | ✅ | compiled to an anchored whole-path regex, matched against the path without its query (`REGEX_PATH`; Sōzu's `Equals` misses `/get?x=1` and cannot be removed once added); a literal `?` in the path keeps `REGEX`, as for `Prefix`. A `Prefix` covering the same path for another Service can [take its requests](#overlapping-paths-on-one-host) ([#80](https://github.com/CleverCloud/sozu-gateway/issues/80)) |
 | Ingress | `pathType: ImplementationSpecific` | ✅ | mapped to a Sōzu regex (`REGEX`), verbatim — Sōzu ≥ 2.3.0 anchors it at both ends (`\A(?:…)\z`) against the whole request target, query string included, so a substring or suffix pattern no longer matches: write a full-span pattern; the apiserver requires the path to start with `/`, which `/{0}^/api(?:[/?](?-u:.*))?$` satisfies while still anchoring the start; a pattern Sōzu cannot compile, bare or anchored, is reported (`InvalidPathRegex`) and that path is skipped |
 | Ingress | Multiple Ingresses / hosts / paths | ✅ | de-duplicated by the key Sōzu stores a route under (`address;host;rule[;method]`, so a regex `/x;GET` and `/x` + `GET` contest one key, and so do a `REGEX` and a `REGEX_PATH` rule of one pattern, which Sōzu holds apart); a contested key is won by the oldest claimant (`creationTimestamp`, then `namespace/name`), Ingress and HTTPRoute alike, and the loser is reported with `RouteCollision` |
 | Ingress | Rule without a host (catch-all) | ✅ | one plain-HTTP `*` frontend (Sōzu `DomainRule::Any`), emitted in `POST` position so it never shadows a specific-host route. No HTTPS frontend: a `*` is not covered by any certificate, so the host stays plain HTTP. Among hostless paths Sōzu takes the **first rule added** that matches, not the most specific, and a re-forked worker re-adds them in key order, so overlapping hostless paths (`/` and `/api`) can route to the wrong one (pre-existing, [#80](https://github.com/CleverCloud/sozu-gateway/issues/80)) |
@@ -32,7 +32,8 @@ Legend: ✅ supported · 🟡 planned · ❌ not supported.
 | TLS | Client-certificate validation (mTLS; Gateway `spec.tls.frontend`) | ❌ | not enforced, and the listener is **not served without it**: an HTTPS listener that `default` or the `perPort` entry for its port asks to validate client certificates is refused in either mode — `Accepted: False` / `UnsupportedValue`, `Programmed: False`, a `ClientCertificateValidationUnsupported` Warning Event — so its routes and certificates are not programmed there; the Gateway's other listeners, HTTP ones included, are served as before. `AllowInsecureFallback` is refused too: it requests a client certificate and admits a client whatever it presents, which Sōzu cannot do (its optional client authentication refuses a certificate it cannot verify); the Gateway still reads `InsecureFrontendValidationMode: True`. The refusal reserves nothing on the shared HTTPS listener of its port: the refused listener's hostnames are free, so another object declaring one, however recent, serves it, and so does another object's covering wildcard host or another Gateway's hostname-less HTTPS listener, as when the Gateway is deleted; its certificate, not loaded, no longer covers a name several labels under another HTTPS wildcard listener there that only it was registered for, which that listener's route then reports `HostnameWithoutCertificate`. The CA references never read `ResolvedRefs: True`, on a listener also refused for its port or hostname too: one of another kind than a core `ConfigMap`, or in another namespace without a `ReferenceGrant`, sets `ResolvedRefs: False` / `InvalidCACertificateKind` or `RefNotPermitted`, and when every entry is invalid the listener is refused `NoValidCACertificate`, whatever else refuses it; a ConfigMap sets `ResolvedRefs: False` / `CACertificateRefNotResolved`, since the controller, validating no client certificate, never looks it up or checks its `ca.crt`. Sōzu 2.3 has a client-auth policy per HTTPS listener; the first HTTPS `exposure` entry is shared by every Ingress and Gateway on the instance, while a further, Gateway-only entry is its own listener, so per-port `AllowValidOnly` enforcement there is representable later. See [Upgrading](UPGRADING.md#a-gateway-https-listener-that-asks-for-client-certificates-is-no-longer-served) |
 | TLS | TLS to backends (`BackendTLSPolicy`, Gateway `spec.tls.backend`) | ❌ | Sōzu has no TLS towards backends ([sozu#1218](https://github.com/sozu-proxy/sozu/issues/1218)); backends are plain pod IP:port. A `BackendTLSPolicy` therefore **fails closed**: a TCP port of the Service it targets (the port its `sectionName` names, every TCP port without one) that an Ingress, HTTPRoute or GRPCRoute proxies to keeps its routes, and the cluster each reaches it through (the port's own, or a GRPCRoute's `.h2c` cluster of the port) is programmed with no backends, so Sōzu answers its requests `503` itself instead of sending them in cleartext. Such an HTTPRoute or GRPCRoute reads `ResolvedRefs: False` / `UnsupportedProtocol`, and it and an Ingress get a `BackendTlsPolicyUnsupported` Warning Event. A port only TCPRoutes reach is left alone (they forward the client's own TLS); a single-backendRef TCPRoute shares the port's own cluster, so it is closed too, and told, when an Ingress or HTTPRoute (or a GRPCRoute to a `kubernetes.io/h2c` port) reaches the port, and keeps forwarding beside only GRPCRoutes through the `.h2c` cluster; while a weighted TCPRoute or UDPRoute rule forwards through a cluster of its own and keeps forwarding, untold; UDP ports never are. The policy's `status.ancestors` has an entry per Gateway whose routes reach a closed port (a single-backendRef TCPRoute sharing one included): `Accepted: False`, never `True` — `NoValidCACertificate` when no `caCertificateRefs` entry is usable, `Conflicted` for the newer of two policies on one target (`creationTimestamp`, then `namespace/name`), `Invalid` otherwise, `wellKnownCACertificates` included; for a policy that is itself valid, `Invalid` means "cannot be honoured by Sōzu", as its message says — and `ResolvedRefs` `False` / `InvalidKind` for a reference that is not a core ConfigMap, `InvalidCACertificateRef` for a ConfigMap missing or without a parseable PEM `ca.crt` (under `data` or `binaryData`). A target that covers only UDP ports (`Invalid`) or whose `sectionName` names no port (`TargetNotFound`) attaches to nothing and closes nothing, and is reported to every Gateway whose routes reach its Service (a weighted layer-4 rule's through any reference with a positive weight); one covering TCP and UDP ports closes the TCP ones and warns of the others. An Ingress has no Gateway to name in it. Read at `v1` only (Gateway API ≥ v1.4), and watched wherever that CRD is served, even without the rest of the Gateway API, so an Ingress to a targeted port is closed there too. A Gateway `spec.tls.backend` client certificate, which only a BackendTLSPolicy would have presented, is reported (`GatewaySpecUnsupported`) and the Gateway served as before. See [Upgrading](UPGRADING.md#a-backendtlspolicy-closes-the-service-ports-it-targets) |
 | TLS | HTTP → HTTPS redirect | ✅ | automatic for TLS-enabled Ingress hosts (301); opt out with `sozu.io/ssl-redirect: "false"` |
-| Routing | Backends = pod IPs from EndpointSlice | ✅ | never the Service ClusterIP; `addressType: IPv4`/`IPv6` only — an FQDN slice is reported (`FqdnEndpointsUnsupported`) and ignored |
+| Routing | Backends = pod IPs from EndpointSlice | ✅ | never the Service ClusterIP; `addressType: IPv4`/`IPv6` only — an FQDN slice is reported (`FqdnEndpointsUnsupported`) and ignored. Whoever can write EndpointSlices chooses where the gateway connects: see [who can write EndpointSlices](#who-can-write-endpointslices) |
+| Routing | EndpointSlice zone hints, Service `trafficDistribution` | ❌ | not read: every ready pod gets its share, whatever its zone |
 | Routing | Multi-port Service (match by port name) | ✅ | an EndpointSlice port is matched to the Service port by name, `""` meaning none; a slice whose only port has no name is also used for a Service port of the same protocol, and one named for another port never is |
 | Routing | Backend protocol from the Service port's `appProtocol` (GEP-1911) | ✅ | HTTP routes only (Ingress and HTTPRoute; a GRPCRoute always speaks HTTP/2, see its row). `kubernetes.io/h2c` makes Sōzu speak HTTP/2 with prior knowledge to the pods (`Cluster.http2`), for HTTP/2 and HTTP/1.1 clients alike — clients of a pod that does not speak h2c then get `503` ([measured](probes/h2c-backend_sozu-2.3.2_2026-10-19.txt)); `kubernetes.io/wss` is reported and still sent HTTP/1.1 (next row); every other value, `grpc`, `http2`, `https` and `kubernetes.io/ws` included, keeps HTTP/1.1. A port number the Service exposes over both UDP and TCP resolves to the TCP entry, and each entry is its own cluster. TCPRoute/UDPRoute ignore it. Needs Sōzu 2.3, see [Upgrading](UPGRADING.md#a-service-port-declaring-kubernetesioh2c-gets-http2) |
 | Routing | TLS to backends (`appProtocol: kubernetes.io/wss`, `https`) | ❌ | not supported by Sōzu. An HTTPRoute to a `kubernetes.io/wss` port reads `ResolvedRefs: False` / `UnsupportedProtocol`, and it and an Ingress get an `UnsupportedAppProtocol` Warning Event; both are still programmed as before, sending cleartext HTTP/1.1, because dropping the rule's match would let another rule answer it. An empty cluster's `503` is not used either: other invalid HTTPRoute and Ingress `backendRef`s drop their match today (a GRPCRoute's is answered `UNAVAILABLE` from a backend-less cluster, see its row) ([#78](https://github.com/CleverCloud/sozu-gateway/issues/78) tracks an error answer) — unless a `BackendTLSPolicy` targets the port, which closes it (the TLS row above). `https` is neither honoured nor refused |
@@ -68,10 +69,10 @@ Legend: ✅ supported · 🟡 planned · ❌ not supported.
 | Gateway API | `Gateway.spec.addresses` | 🟡 | checked, never assigned: a Gateway has the addresses of the Service in front of its proxy (the publish Service, or a provisioned instance's own) and no other, and nothing projects a requested one onto that Service yet. A type other than `IPAddress` or `Hostname` rejects the Gateway with `Accepted: False` / `UnsupportedAddress`, without programming its routes or certificates. A value that Service does not publish reads `Programmed: False` / `AddressNotUsable`, and an empty value of a type it has none of `Programmed: False` / `AddressNotAssigned`; with no publish Service configured, or one whose type carries no address (on a chart install, which publishes its own Service while Gateway status writes are on, a `NodePort` one), every request reads the same, there being nothing to check it against. A Gateway whose listeners are programmed stays served on the published addresses meanwhile, and `status.addresses` keeps listing them. While a `LoadBalancer` Service waits for its address, every Gateway reads `Programmed: False` / `AddressNotAssigned` whatever it requests, the message naming that Service. An empty value is met by any published address of its type. A load-balancer ingress point carrying both an IP and a hostname publishes both, so either meets a request. `status.addresses` holds at most 16 addresses, the CRD's limit: an address meeting each request first, in the order requested, then the others in the Service's order; a request is met only by what the list holds, and the `Programmed` message says when the list was cut |
 | Gateway API | `ListenerSet`, `Gateway.spec.allowedListeners` | ❌ | never attached: a Gateway serves only the listeners it declares. Each ListenerSet naming a Gateway of this controller is refused, `Accepted` and `Programmed` both `False`: `NotAllowed` when the Gateway's `allowedListeners` does not admit it (the default, `from: None`; `Same`, `All` and `Selector` are evaluated, and a selector that cannot be evaluated admits nothing), `ListenersNotValid` when it does, each listener then reading `Accepted: False` / `TooManyListeners`. A Gateway whose `allowedListeners` is not `None` stays `Accepted` and is reported (`AllowedListenersUnsupported`); where the cluster serves ListenerSet, its `status.attachedListenerSets` reads 0. ListenerSet status is written by the default controller instance only, for every Gateway of this controller (with `gatewayProvisioning.enabled`, the Ingress-only instance, not the per-Gateway ones); a refusal names the controller (`; refused by <controllerName>`) and goes back to the CRD's `Pending` as soon as this controller no longer answers that ListenerSet (Gateway deleted or moved to another class, `parentRef` moved elsewhere). Watched only when the CRD is served (Gateway API ≥ v1.5), by the default instance. See [Upgrading](UPGRADING.md#listenersets-are-answered-with-a-refusal) |
 | Gateway API | `Gateway` HTTP/HTTPS listeners | ✅ | must declare a port the chart's `exposure` table advertises for that protocol (default `80`/`443`); a mismatch is rejected with `PortUnavailable`. A Gateway with no accepted listeners reports `Accepted: False` / `ListenersNotValid`; a mix of accepted and rejected listeners reports `Accepted: True` / `ListenersNotValid`. An unresolved certificate affects `Programmed` and `ResolvedRefs`, without rejecting the Gateway. A listener `hostname` Sōzu cannot parse (IDNA) is rejected with `UnsupportedValue` and reported (`InvalidHostname`). An HTTPS listener the Gateway's `spec.tls.frontend` asks to validate client certificates on is refused (see the client-certificate row) |
-| Gateway API | `HTTPRoute` (host, path, method) | ✅ | status `Accepted`/`ResolvedRefs` per parent, and `PartiallyInvalid` while some of its rules are dropped ([route status](#route-status)). Every path match but the root prefix `/` — `PathPrefix`, `Exact` and `RegularExpression` — is matched against the request path without its query string, as the Gateway API specifies (Sōzu ≥ 2.3.4's `REGEX_PATH`). A `RegularExpression` match Sōzu cannot compile is dropped and reported (`InvalidPathRegex`, a Warning Event), like a query match or a refused header match; the rule's other matches still program, and the match is listed in `PartiallyInvalid` ([route status](#route-status)). A hostname Sōzu cannot parse (IDNA) is dropped and reported too (`InvalidHostname`), but it is no dropped rule and not in `PartiallyInvalid`: it is the route's, not a rule's. A route whose hostnames intersect none of the listener's is `Accepted: False` / `NoMatchingListenerHostname` and does not count toward `attachedRoutes` — it is attached to nothing |
+| Gateway API | `HTTPRoute` (host, path, method) | ✅ | status `Accepted`/`ResolvedRefs` per parent, and `PartiallyInvalid` while some of its rules are dropped ([route status](#route-status)). Overlapping paths of one host that go to different Services can be [served by the wrong one](#overlapping-paths-on-one-host) ([#80](https://github.com/CleverCloud/sozu-gateway/issues/80)), and paths are matched [as received](#paths-are-matched-as-received). Every path match but the root prefix `/` — `PathPrefix`, `Exact` and `RegularExpression` — is matched against the request path without its query string, as the Gateway API specifies (Sōzu ≥ 2.3.4's `REGEX_PATH`). A `RegularExpression` match Sōzu cannot compile is dropped and reported (`InvalidPathRegex`, a Warning Event), like a query match or a refused header match; the rule's other matches still program, and the match is listed in `PartiallyInvalid` ([route status](#route-status)). A hostname Sōzu cannot parse (IDNA) is dropped and reported too (`InvalidHostname`), but it is no dropped rule and not in `PartiallyInvalid`: it is the route's, not a rule's. A route whose hostnames intersect none of the listener's is `Accepted: False` / `NoMatchingListenerHostname` and does not count toward `attachedRoutes` — it is attached to nothing |
 | Gateway API | HTTPRoute collision precedence | ✅ | among emitted frontends sharing one Sōzu route key (the `;`-joined listener, host, rule and method string), or keys that differ only by the regex rule kind (an Ingress `ImplementationSpecific` regex, read with the query, against an HTTPRoute `RegularExpression` of the same text, read without it, which Sōzu would rank by insertion): oldest creation timestamp, then alphabetical `namespace/name`, then first rule; two different matches of one route that share the key report the second as `RouteCollision`. A parent losing a key reads `Accepted: False` / `RouteCollision` and does not count toward its listener's `attachedRoutes`. Skipped rules do not reserve a match. See [mixed Ingress collisions](UPGRADING.md#httproute-collision-precedence) |
-| Gateway API | Separate Gateway addresses and routing tables | ✅ | `gatewayProvisioning.enabled` automatically provisions a Deployment and Service per owned Gateway; the default instance serves Ingress. Local routing controllers remain per Pod. The instances live in the release namespace, not the Gateway's, and are labelled `sozu.io/gateway-uid` rather than `gateway.networking.k8s.io/gateway-name`. See [UPGRADING](UPGRADING.md#automatic-gateway-instances) |
-| Gateway API | `ReferenceGrant` (cross-namespace refs) | ✅ | gates cross-ns backend/cert refs |
+| Gateway API | Separate Gateway addresses and routing tables | ✅ | `gatewayProvisioning.enabled` automatically provisions a Deployment and Service per owned Gateway; the default instance serves Ingress. Local routing controllers remain per Pod. The instances live in the release namespace, not the Gateway's, and are labelled `sozu.io/gateway-uid` rather than `gateway.networking.k8s.io/gateway-name`. Their number is not capped, and the provisioner's rights cover the whole release namespace: see [what the ServiceAccounts can reach](#what-the-serviceaccounts-can-reach) and [UPGRADING](UPGRADING.md#automatic-gateway-instances) |
+| Gateway API | `ReferenceGrant` (cross-namespace refs) | ✅ | gates cross-ns backend/cert refs; it does not limit the addresses an EndpointSlice of the route's own namespace lists ([who can write EndpointSlices](#who-can-write-endpointslices)) |
 | Gateway API | `allowedRoutes.namespaces` — `from: All`/`Same` | ✅ | |
 | Gateway API | `allowedRoutes.namespaces` — `from: Selector` | ✅ | evaluated against Namespace labels (`matchLabels` + `matchExpressions`, ANDed; an empty selector matches every namespace). `Selector` **replaces** `Same`: the Gateway's own namespace is admitted only if its labels match. A selector this build cannot evaluate — an unknown `operator`, a malformed expression, `from: Selector` with no selector — still fails closed and is reported (`NamespaceSelectorInvalid`) |
 | Gateway API | One Service `backendRef` per rule | ✅ | a single ref with `weight: 0` (drain) is rejected (`ZeroWeightBackendUnsupported`): on an HTTPRoute Sōzu cannot express the spec's all-zero-weight 500, and on a TCPRoute/UDPRoute only a rule with several `backendRefs` can drain (see [L4](#l4-tcpudp)) |
@@ -99,10 +100,13 @@ Legend: ✅ supported · 🟡 planned · ❌ not supported.
 | Protocols | gRPC (GRPCRoute, or an HTTPRoute or Ingress to a `kubernetes.io/h2c` port) | ✅ | HTTPS listener ([measured](probes/grpc-quick-interop_sozu-2.3.2_2026-10-19.txt)); the HTTP listener too with the chart's opt-in `sozu.h2cPriorKnowledge` (Sōzu ≥ 2.3.4, next row), where curl's HTTP/2 by prior knowledge reached an h2c backend over HTTP/2 ([measured](probes/h2c-prior-knowledge_sozu-2.3.6_2026-11-23.txt) on 2.3.6), and grpc-go reached one through a GRPCRoute on 2.3.7 (see its row); an HTTPRoute or Ingress was not tried with a gRPC client there. Measured on Sōzu 2.3.2 with grpc-go: a stream with no DATA or HEADERS for [30 s](probes/grpc-streams_sozu-2.3.2_2026-10-19.txt) is reset and HTTP/2 PINGs do not count (send heartbeats, or [raise](probes/grpc-idle-timeouts_sozu-2.3.2_2026-10-19.txt) `sozu.timeouts.back` and `front`, listener-wide); 100 concurrent streams per client connection, Sōzu's default (`lib/src/protocol/mux/h2.rs:173`), more queue on the client ([300 one-second calls on one channel took 3.04 s](probes/grpc-streams_sozu-2.3.2_2026-10-19.txt)); RPCs are [balanced per client connection](probes/grpc-backend-changes_sozu-2.3.2_2026-10-19.txt), not per RPC; a backend's GOAWAY or removal from the endpoints [loses nothing](probes/grpc-backend-changes_sozu-2.3.2_2026-10-19.txt) with ≥ 2 endpoints; Sōzu's `502`/`503`/`504` [read as](probes/grpc-errors_sozu-2.3.2_2026-10-19.txt) `UNAVAILABLE`, `404` as `UNIMPLEMENTED`. Read from Sōzu 2.3.2's source, not measured: a soft stop closes HTTP/2 client connections, open gRPC streams included, 5 s after it starts unless the listener sets `h2_graceful_shutdown_deadline_seconds` (`lib/src/https.rs:1478-1484`). See [Upgrading](UPGRADING.md#a-service-port-declaring-kubernetesioh2c-gets-http2) |
 | Protocols | Cleartext HTTP/2 from clients by prior knowledge (h2c) | ✅ | opt-in, chart `sozu.h2cPriorKnowledge` (off by default), on every HTTP listener of `exposure`; needs Sōzu ≥ 2.3.4 (upstream 2c3b43e3), which the chart enforces on every `image.sozu.tag` that names a version ([Upgrading](UPGRADING.md#the-chart-refuses-a-sōzu-image-older-than-234)): Sōzu 2.3.2 refuses to start with the option in its config ([measured](probes/h2c-prior-knowledge_sozu-2.3.2_2026-11-23.txt)). Measured on 2.3.6 ([record](probes/h2c-prior-knowledge_sozu-2.3.6_2026-11-23.txt)): a connection opening with the preface is served HTTP/2 and every other one stays HTTP/1.x; `:scheme` and `X-Forwarded-Proto` stay `http`; a connection that sends nothing or stalls inside the preface is closed at `request_timeout` with no answer and no access log line, where it gets a `408` (or an immediate `400`) without the option. Off, the listener answers the preface with `400` ([measured](probes/grpc-cleartext_sozu-2.3.2_2026-10-19.txt) on 2.3.2, where it was deliberate upstream, `lib/src/http.rs:764-782`). The same value also tells the controller whether GatewayClass status may claim `HTTPRouteBackendProtocolH2C`, and whether an HTTP listener admits GRPCRoutes. See [Upgrading](UPGRADING.md#cleartext-http2-by-prior-knowledge-opt-in) |
 | Protocols | Cleartext HTTP/2 from clients by `Upgrade: h2c` | ❌ | unsupported upstream, with the option or without ([measured](probes/h2c-prior-knowledge_sozu-2.3.6_2026-11-23.txt) on 2.3.6): Sōzu never upgrades the offer itself, answers over HTTP/1.1 and forwards the header to an HTTP/1.1 backend (2.3.2 `lib/src/http.rs:770-772`). That was measured only with an HTTP/1.1 backend that ignores the offer; a backend that accepts it was not tried. Without the opt-in above, HTTP/2 to clients is TLS-only (ALPN h2), so gRPC over `http://` fails before routing |
-| Protocols | TCP / UDP ingress (L4) | ✅ | `TCPRoute`/`UDPRoute` only (the `tcp/udp-services` ConfigMaps are gone); one port → one route (one Service, or a weighted split), no host routing; any `(port, transport)` no other `exposure` entry advertises (with the defaults, neither `80/TCP` nor `443/TCP`), on an unprivileged bind (> 1024) — see below |
+| Protocols | TCP / UDP ingress (L4) | ✅ | `TCPRoute`/`UDPRoute` only (the `tcp/udp-services` ConfigMaps are gone); one port → one route (one Service, or a weighted split), no host routing; any `(port, transport)` no other `exposure` entry advertises (with the defaults, neither `80/TCP` nor `443/TCP`), on an unprivileged bind (> 1024); a UDP client that keeps sending stays on a backend that is gone — see [below](#l4-tcpudp) |
 | Operations | Exposure via `Service type=LoadBalancer` | ✅ | |
 | Operations | Connection capacity | ✅ | Sōzu's buffer pool (`sozu.maxBuffers`, default 20000 per worker) covers its 10,000-connection limit for HTTP/1 and TCP; an HTTP/2 connection needs one buffer plus two per allocated stream slot (finished slots are kept for reuse). Buffer-pool memory up to `maxBuffers × 16 KiB` per worker, committed only as connections arrive; TLS and other connection state need headroom on top, as do two Sōzu 2.3 costs outside the pool (read from the source): replay captures, up to about 16.8 MB allocated per worker, and a 16 MiB HTTP/2 connection window that lets a stalled upload hold about 6.25 MiB of kernel receive buffer at 100 streams (about 1 MiB on 2.2.1) |
-| Operations | Structured logs (`tracing`) | ✅ | |
+| Operations | Structured logs (`tracing`) | ✅ | Sōzu's own log is busy even when idle: [how to quiet it](#sōzus-log-on-an-idle-gateway) |
+| Operations | IPv6 listeners | ❌ | proxy, health and metrics listeners bind IPv4 only, see [Platform](#platform) |
+| Operations | arm64 images | ❌ | both images are linux/amd64 only, see [Platform](#platform) |
+| Operations | Controller limited to some namespaces | ❌ | it watches the whole cluster, and its ServiceAccount may read every Secret: see [what the ServiceAccounts can reach](#what-the-serviceaccounts-can-reach) |
 | Operations | Prometheus `/metrics` (controller + proxy-wide Sōzu series) | ✅ | pulled over the command socket on each scrape; `metrics.enabled` |
 | Operations | Per-Service / per-backend Sōzu metrics | ✅ | opt-in only, `metrics.perCluster`: on a large gateway the per-cluster answer can outgrow Sōzu's command buffer. The merged answer outgrows it first, and the main process refuses it, so the scrape answers `503`. Then a worker's own answer does: on 2.2.1, 2.3.2 and 2.3.6 that wedged the workers ([measured](probes/metrics-no-clusters_sozu-2.3.6_2026-11-23.txt)); 2.3.7, the chart's image, ships the upstream fix, and the worker drops the answer instead, so the scrape answers `200` without its Sōzu series and nothing in `/metrics` flags it (read in the upstream changelog and source, measured once on a local binary, not recorded under [probes](probes/); the `503` read in the controller). See [Upgrading](UPGRADING.md#metrics-exports-proxy-wide-sōzu-series-only) |
 | Operations | Gateway API status write-back (loop-safe) | ✅ | Accepted/Programmed/ResolvedRefs, `InsecureFrontendValidationMode` on a Gateway whose `spec.tls.frontend` selects `AllowInsecureFallback` (the listeners it covers are refused all the same), and `PartiallyInvalid` on a route parent some of whose rules are dropped ([route status](#route-status)), and Accepted/ResolvedRefs on each `BackendTLSPolicy` ancestor (the TLS to backends row); `rbac.allowGatewayStatusWrites`, on by default. The condition types the Gateway API defines are the controller's; any other, written by another controller on a GatewayClass, a Gateway, a listener, this controller's own route parent entry or BackendTLSPolicy ancestor entry, or a ListenerSet this controller refuses and the listener entries it keeps, is written back exactly as it was read, in its place (a `NotAllowed` refusal, or a release back to `Pending`, removes the entries whole, with what they held), and so is another controller's policy ancestor entry; another controller's route parent entry is kept as read too, but ahead of this controller's own, which are written last; each write is conditional on the version it was merged against |
@@ -354,6 +358,172 @@ Legend: ✅ supported · 🟡 planned · ❌ not supported.
   of the two keeps the key and the newer one, if it routes the request elsewhere, is reported
   `RouteCollision`. `GatewayHTTPListenerIsolation` is not claimed.
 
+## Trust model and known limits
+
+What an operator should know before putting several teams, or a sensitive path, behind one gateway.
+
+### Overlapping paths on one host
+
+When two path rules of one hostname match the same request (`/api` beside `/api/v2`, or beside an
+`Exact` `/api/login`), Kubernetes and the Gateway API want the exact or the longest one. Sōzu ranks
+neither above the other: which one it serves follows the order it holds them in
+([#80](https://github.com/CleverCloud/sozu-gateway/issues/80)). Adding `/api` for one Service after
+`/api/v2` for another therefore sends `/api/v2/...` to the first one, with no Event and nothing in
+status. The winner is not stable either: a Sōzu that starts afresh receives its routes in the order
+of their Services' namespaces and names, and a worker re-forked under it holds them in route-key
+order, so a restart can fix the routing or break it. The exception is an HTTPRoute pair of which
+only one names the request's method: that one always wins, even with the shorter path.
+
+The root `/` on a named host always gives way to a longer path, so `/` beside `/api` is safe. For a
+request to `/` itself, though, an `Exact` `/` beside a `Prefix` `/` for another Service depends on
+the order like the others, and so do two `/` prefixes of which one names the method.
+
+Until Sōzu ranks path rules, send overlapping paths of one host, other than a catch-all `/`, to one
+Service and split them behind it, or give each Service a hostname of its own. On a rule without a
+hostname even `/` overlaps (see the catch-all row above).
+
+### Paths are matched as received
+
+Neither the controller nor Sōzu normalises a request path. `/%61dmin`, `//admin`, `/./admin`,
+`/x/../admin`, `/admin%2Fx` and `/admin;x=1` do not match a rule on `/admin`: they go to whatever
+else matches, usually the `/` rule, and are forwarded unchanged to a backend that may well read
+them as `/admin`. Conversely `/admin/../y` matches it.
+
+Never rely on a path rule for access control. Enforce it in the application, or put the
+authenticating proxy in front of the whole hostname.
+
+### Who can write EndpointSlices
+
+The gateway dials whatever addresses a Service's EndpointSlices list. Whoever can write
+EndpointSlices in a namespace (or Endpoints, which Kubernetes mirrors into slices for a Service
+without a selector) and create an Ingress or a route there can make it forward to any address it
+can reach: another tenant's Pod, one whose NetworkPolicy admits only the gateway, or the gateway's
+own `/metrics`. A `ReferenceGrant` does not come into it, since the route names a Service of its own
+namespace. This is Kubernetes' CVE-2021-25740, common to ingress controllers.
+
+By default only cluster administrators and the control plane have that right: the built-in `edit`
+and `admin` roles do not grant it, except on a cluster created before Kubernetes 1.22, which keeps
+the old grant through upgrades. Check with
+`kubectl auth can-i create endpointslices.discovery.k8s.io -n <namespace> --as <user>`, and the
+same for `endpoints`. Where tenants need it, for a database outside the cluster for instance, a
+ValidatingAdmissionPolicy (checked on Kubernetes 1.36; its address functions need 1.31 or later) can
+hold them to approved addresses:
+
+```yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: hand-written-endpoints
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["discovery.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["endpointslices"]
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["endpoints"]
+  matchConditions:
+    # The control plane's own writers. They all use the first name when
+    # kube-controller-manager runs without --use-service-account-credentials.
+    - name: not-the-control-plane
+      expression: >-
+        !(request.userInfo.username in [
+        'system:kube-controller-manager',
+        'system:serviceaccount:kube-system:endpoint-controller',
+        'system:serviceaccount:kube-system:endpointslice-controller',
+        'system:serviceaccount:kube-system:endpointslicemirroring-controller',
+        'system:serviceaccount:kube-system:generic-garbage-collector'])
+  variables:
+    # Ranges that hold no Pod, Service or node address.
+    - name: approved
+      expression: "['203.0.113.0/24']"
+  validations:
+    - expression: "request.resource.resource != 'endpoints'"
+      message: write an EndpointSlice instead of an Endpoints object
+    - expression: >-
+        request.resource.resource != 'endpointslices' ||
+        object.endpoints == null ||
+        object.endpoints.all(e, e.addresses.all(a, isIP(a) &&
+        variables.approved.exists(c, cidr(c).containsIP(a))))
+      message: an EndpointSlice written by hand may only list approved addresses
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: hand-written-endpoints
+spec:
+  policyName: hand-written-endpoints
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        example.com/tenant: "true"   # the label your tenant namespaces carry
+```
+
+If another controller of yours writes slices in those namespaces, add its user to the exempt list
+before binding the policy there.
+
+### What the ServiceAccounts can reach
+
+- **The controller reads the whole cluster.** It watches Ingresses, Services, EndpointSlices and
+  `kubernetes.io/tls` Secrets in every namespace, and no setting limits it to some of them. RBAC
+  cannot filter Secrets by type, so its ServiceAccount may read **every** Secret: treat its token,
+  and the right to run Pods in the release namespace, as cluster-wide Secret access.
+- **The Gateway provisioner can run Pods in the release namespace.** With
+  `gatewayProvisioning.enabled` its ServiceAccount may not read Secrets itself, but it creates
+  Deployments there, and a Pod can use any ServiceAccount, Secret or ConfigMap of its namespace,
+  the controller's ServiceAccount included. It can also change every Deployment, Service and
+  ConfigMap of that namespace. Give the release a namespace of its own: that keeps other
+  applications out of its reach, though not the controller's own access.
+- **Each provisioned Gateway costs the platform, not its tenant.** Every Gateway of the class gets
+  a Deployment and a Service (a load balancer by default) in the release namespace, where the
+  tenant's ResourceQuota does not count them, and there is no built-in maximum. Bound it with an
+  object-count quota in each namespace allowed to create Gateways:
+
+  ```yaml
+  apiVersion: v1
+  kind: ResourceQuota
+  metadata:
+    name: gateways
+    namespace: team-a
+  spec:
+    hard:
+      count/gateways.gateway.networking.k8s.io: "2"
+  ```
+
+### Platform
+
+- **IPv4 only.** The proxy, health and metrics listeners bind `0.0.0.0`, so nothing answers on the
+  Pod's IPv6 address: on an IPv6-only cluster the probes fail and the Pod never becomes ready.
+  Backends may have IPv6 addresses.
+- **amd64 only.** Neither the controller image nor `clevercloud/sozu` is published for arm64. On a
+  cluster with mixed nodes, set `nodeSelector: {kubernetes.io/arch: amd64}` in the chart values.
+- **No zone preference.** EndpointSlice zone hints are not read, so a Service's
+  `trafficDistribution` has no effect on traffic entering through the gateway: every ready pod gets
+  its share, whatever its zone. Allow for the cross-zone traffic.
+
+### Sōzu's log on an idle gateway
+
+The controller checks every 2 s (`controller.sozuProbeSecs`) that Sōzu has not restarted, and at
+the default `sozu.logLevel: info` every worker logs each check twice: about 170,000 lines a day for
+a Pod with two workers and no traffic. This silences them:
+
+```yaml
+sozu:
+  logLevel: "info,sozu_lib::tcp=warn,sozu_lib::udp=warn"
+```
+
+HTTP access lines, those of TCPRoute sessions that reached a backend, and warnings and errors are
+kept (checked on Sōzu 2.3.7). What it also hides is the rest of what those two modules log at `info`:
+the `flow closed` line of each UDPRoute flow, which is the only one a flow leaves, the access line
+of a TCPRoute session closed while still connecting to its backend, the notice that a TCP backend
+is back up, and both modules' shutdown lines. Leave `sozu_lib::udp` at `info` if you need the UDP
+lines, at half the saving. Changing the value rolls the Pods.
+
 ## Annotations
 
 Cluster-level routing is tuned with annotations on the backing **Service** (a cluster is 1:1 with a
@@ -564,6 +734,14 @@ A full example is in [`examples/api-gateway/l4-routes.yaml`](../examples/api-gat
   no socket, and a younger route may take the port. To drain a rule and keep
   its port, give it a second `backendRef`, at weight `0` as well: it gets a
   cluster of its own, empty, and Sōzu closes every connection, as above.
+- A UDP client stays on the backend its flow started with, even once that
+  backend is gone. Withdrawing a pod only stops new flows from reaching it:
+  Sōzu ends a flow after 30 s without a datagram, and each one the client sends
+  restarts that count. During a rollout, a client that keeps sending from one
+  socket (syslog, statsd, a VPN) therefore loses everything from the moment its
+  old pod exits until it falls silent for 30 s or opens a new socket, while new
+  clients are served and status stays green. Have such clients reopen their
+  socket when they get no answer, or restart them after a rollout.
 - TCP half-close is not supported: a client that shuts down its write side
   after its request gets no reply, the session being closed once the request is
   flushed (measured on [2.2.0 and 2.2.1](probes/tcp-half-close_2026-09-10.md) and
@@ -587,6 +765,32 @@ A full example is in [`examples/api-gateway/l4-routes.yaml`](../examples/api-gat
   entries a TCP route cannot take 80 (`http`) or 443 (`https`), while 443/UDP
   and any other port are free. The chart fails the render on either with that
   explanation rather than letting the apiserver reject it obscurely.
+- **Check the Service after adding or removing the second transport of a port.**
+  Helm 3 merges a Service's ports by number alone, so where `53/TCP` and
+  `53/UDP` (or `443/TCP` and `443/UDP`) are both in `exposure`, an upgrade that
+  adds one of the two can leave the live Service with a single entry, and one
+  that removes either can drop **both**. Helm reports success and, for a missing
+  addition, running the upgrade again changes nothing (measured with Helm 3.19;
+  a fresh install is right). Nor does the Gateway's status show it, the
+  controller being told its ports by the chart. Compare the live ports with
+  `exposure`:
+
+  ```sh
+  kubectl -n sozu-system get service sozu-gateway \
+    -o jsonpath='{range .spec.ports[*]}{.name} {.port}/{.protocol}{"\n"}{end}'
+  ```
+
+  To repair it, write the whole list, every `exposure` entry included
+  (`targetPort` is the entry's `bind`); a merge patch replaces the list instead
+  of merging it, and later upgrades keep the result:
+
+  ```sh
+  kubectl -n sozu-system patch service sozu-gateway --type=merge -p '{"spec":{"ports":[
+    {"name":"http","port":80,"targetPort":8080,"protocol":"TCP"},
+    {"name":"https","port":443,"targetPort":8443,"protocol":"TCP"},
+    {"name":"dns-tcp","port":53,"targetPort":5353,"protocol":"TCP"},
+    {"name":"dns-udp","port":53,"targetPort":5353,"protocol":"UDP"}]}}'
+  ```
 
 The cluster + backends resolve to pod IPs exactly like HTTP, so hot reload and
 pruning work the same way.
