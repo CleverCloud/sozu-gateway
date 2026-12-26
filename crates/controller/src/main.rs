@@ -50,6 +50,7 @@ mod changes;
 mod events;
 mod health;
 mod metrics;
+mod problem_log;
 mod provision;
 mod scope;
 mod shadow;
@@ -1151,6 +1152,7 @@ async fn reconcile(
     stores: &Stores,
     agent: &SozuAgentHandle,
     shadow: &mut shadow::Shadow,
+    problem_log: &mut problem_log::ProblemLog,
     problem_events: &mut events::ProblemEvents,
     referenced_services: &RwLock<BTreeSet<String>>,
     exposure: &[ExposedPort],
@@ -1206,23 +1208,9 @@ async fn reconcile(
         .write()
         .unwrap_or_else(|e| e.into_inner()) = out.referenced_services.clone();
 
-    for r in &out.results {
-        if !r.problems.is_empty() {
-            warn!(namespace = %r.namespace, name = %r.name, problems = ?r.problems, "ingress has problems");
-        }
-    }
-    for g in &out.gateways {
-        if !g.problems.is_empty() {
-            warn!(namespace = %g.namespace, name = %g.name, problems = ?g.problems, "gateway has problems");
-        }
-    }
-    for route in &out.routes {
-        for parent in &route.parents {
-            if !parent.problems.is_empty() {
-                warn!(kind = route.kind.as_str(), namespace = %route.namespace, name = %route.name, gateway = %parent.gateway_name, problems = ?parent.problems, "route has problems");
-            }
-        }
-    }
+    // Only what is new since the previous pass, and bounded per object: this
+    // runs on every event, resync and retry.
+    problem_log.log_new(&out);
 
     // Surface the problems on their owning objects (kubectl describe), before
     // and independent of the apply: a broken Secret must be visible to its
@@ -1837,7 +1825,9 @@ async fn main() -> Result<()> {
     let mut sigterm = signal(SignalKind::terminate()).context("install SIGTERM handler")?;
     let mut sigint = signal(SignalKind::interrupt()).context("install SIGINT handler")?;
 
-    // Event publisher for reported problems, with its diff baseline.
+    // What the log was told about reported problems, and the Event publisher
+    // for them, each with its own diff baseline.
+    let mut problem_log = problem_log::ProblemLog::default();
     let mut problem_events = events::ProblemEvents::new(ops_client.clone());
 
     // Initial reconcile (full apply). Readiness latches once this succeeds.
@@ -1848,6 +1838,7 @@ async fn main() -> Result<()> {
         &stores,
         &agent,
         &mut shadow,
+        &mut problem_log,
         &mut problem_events,
         &referenced_services,
         &exposure,
@@ -2009,6 +2000,7 @@ async fn main() -> Result<()> {
             &stores,
             &agent,
             &mut shadow,
+            &mut problem_log,
             &mut problem_events,
             &referenced_services,
             &exposure,

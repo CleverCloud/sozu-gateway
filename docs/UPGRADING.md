@@ -4,6 +4,34 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## The controller logs a problem once, when it appears
+
+Every reconcile used to log every problem of every Ingress, Gateway and route
+again, whole: at each watch event, each resync and each retry of a failed
+apply, one line per object as long as what its author wrote. One broken object
+could push everything else out of the controller's log. Nothing changes in
+routing, status or Events; what reads the log may need adjusting:
+
+- **A problem is logged at `warn` on the pass where it appears**, not on every
+  pass while it stays; one that clears and comes back is logged again, and a
+  restarted controller logs them all once. An alert counting these lines no
+  longer tells what is broken *now*: read the objects' status and Events. With
+  the chart's `controller.logLevel: debug`, each pass logs how many problems
+  are unchanged.
+- **One line per problem.** The texts (`ingress has problems`,
+  `gateway has problems`, `route has problems`) and the `namespace` and `name`
+  fields are the same; the `problems` list is replaced by `reason` (the Event's
+  reason) and `problem` (its message, on one line, at most 900 bytes). `kind`
+  is now on all three, and a route's line adds `gateway_namespace` to
+  `gateway`. The lines' target is now `sozu_gw_controller::problem_log`, not
+  `sozu_gw_controller`: a `RUST_LOG` filter on the latter still covers them, a
+  text filter matching the target right before the text does not.
+- **At most 10 new problems are logged per object and per pass.** The others
+  are counted on one more line (`… has more new problems than are logged`,
+  field `not_logged`) and are not logged later.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The
