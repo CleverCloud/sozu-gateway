@@ -4,6 +4,48 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## An interrupted apply resumes where it stopped
+
+The controller applies each change to Sōzu as one batch of requests, for at
+most 60 s. A batch cut short by that deadline used to be forgotten: the next
+pass sent it again from its first request, against a Sōzu that already held
+part of it, which is slower, and a gateway with enough routes never became
+ready. The controller now records what Sōzu acknowledged before the deadline
+and goes on from there, so such a batch lands over several passes. Each cut
+pass still counts in `sozu_gw_controller_reconcile_failures_total` and still
+logs `timed out applying requests to sozu`, followed by how far it got; on a
+very large gateway a few of them at startup are now progress rather than a
+loop. The controller may wait up to 15 s past the deadline for the request in
+flight, so a pass can last 75 s.
+
+A controller killed in the middle of a batch (out of memory, node drain) used
+to restart from a file that knew nothing of it: a route that batch had added
+and that was deleted meanwhile stayed served until Sōzu restarted, with
+`/readyz` green, and a Service deleted and re-created around the restart could
+make Sōzu refuse every later change. `/run/sozu/shadow.json` now also records,
+under `pending`, the state a batch leads to while it is on its way. A
+controller that finds it applies that batch again, then moves on to the current
+state, and logs `the last batch was interrupted before its outcome was
+recorded`. For that moment Sōzu can serve the state as it was before the
+restart, a since-deleted route included. The two batches have a deadline each,
+so that first pass can last 150 s.
+
+If finishing that batch fails three times on an answer from Sōzu, a refusal or
+a worker that stayed silent, the controller drops it, logs `sozu keeps refusing
+the interrupted batch`, and goes on, so that it does not hold back every later
+change. What the batch had landed before the interruption and nobody wants any
+more may then stay served until Sōzu restarts, with `/readyz` green:
+[restart Sōzu](#downgrading-the-controller) if you see that line.
+
+The file is up to twice as large during an apply, on the in-memory volume the
+two containers share, and is written twice per apply instead of once (once more
+to finish an interrupted batch). An older controller ignores `pending`, so a
+downgrade reads the file as before and has the old behaviour for a batch
+interrupted at that moment
+([restart Sōzu](#downgrading-the-controller) as for any downgrade).
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The
@@ -3095,7 +3137,8 @@ does not tell you.
 Upgrades need nothing special. **Downgrades do**, and this is the procedure.
 
 The controller persists its last-applied state to `/run/sozu/shadow.json` as
-`{generation, ir}`, where `ir` is a bare `Ir` with no version field. Forward
+`{generation, ir}` (and `pending`, another `Ir`, while an apply is on its
+way), where `ir` is a bare `Ir` with no version field. Forward
 compatibility is covered — every field
 added since is `#[serde(default)]`, and a frozen fixture test
 (`crates/controller/tests/fixtures/shadow-v0.2.json`) keeps it that way, so a

@@ -100,14 +100,17 @@ then a no-op that still counts as a successful reconcile.
   to nothing: a route re-pointed to another live cluster keeps serving it once deleted (both
   measured, `docs/probes/partial-apply_*`). The request the batch stopped on never counts, since
   its effects are not reliably established (2.2.1 can refuse a `ReplaceCertificate` after dropping
-  the old certificate; a lost reply says nothing), and the 60 s apply timeout replays nothing,
-  since the count never reaches the controller. **The replayed head also stops before the first
-  teardown the agent settled without proof** that the main process dropped the object: only the
-  main process's own refusal, or a worker answering `OK`, proves it. When every worker refuses a
-  frontend removal, 2.3's main process reverts it in its own state (`should_rollback_fanout`,
-  for the changes `ConfigState::rollback_for` inverts: frontend removals, listener and frontend
-  additions, listener activation), and a worker it forks later is fed that state; an eviction
-  every worker refused leaves the route in the main process the same way. The answer tells
+  the old certificate; a lost reply says nothing), and a batch cut short by the 60 s apply
+  deadline is such a failure: the agent stops itself between two requests and still reports the
+  count, unless the request in flight stays unanswered for another 15 s (`APPLY_BOUNDS`), which
+  replays nothing and leaves the batch `pending` (see the persistence bullet). **The replayed head
+  also stops before the first teardown the agent settled without proof** that the main process
+  dropped the object: only the main process's own refusal, or a worker answering `OK`, proves it.
+  When every worker refuses a frontend removal, 2.3's main process reverts it in its own state
+  (`should_rollback_fanout`, for the changes `ConfigState::rollback_for` inverts: frontend
+  removals, listener and frontend additions, listener activation), and a worker it forks later is
+  fed that state; an eviction every worker refused leaves the route in the main process the same
+  way. The answer tells
   neither the version (2.2.1 reverts nothing) nor whether the verb has an inverse, so the agent
   cuts at every such teardown, backend, cluster and certificate removals included. A fully
   successful batch still advances the shadow to the desired IR over such a leftover — the
@@ -174,7 +177,15 @@ then a no-op that still counts as a successful reconcile.
 - The shadow is **persisted** to the shared volume (`--shadow-file`, default `/run/sozu/shadow.json`)
   the moment a socket apply succeeds — before the status/Event apiserver calls that follow, which
   must never hold the baseline back — and reloaded at startup, so restarting *only* the controller
-  resumes from the real baseline and still prunes orphans. The file carries the **restart
+  resumes from the real baseline and still prunes orphans. **Before a batch is sent, the file also
+  gets the IR it leads to (`pending`)**, cleared once the outcome is known: a controller killed in
+  the middle leaves Sōzu between the two, so the next one first applies `ir → pending` again —
+  certificates straight to the desired ones, since the file holds no key, which makes it another
+  batch, recorded before it is sent like any other (a certificate without names in `ir` is one Sōzu
+  may or may not hold) — and only then diffs towards the desired state (`shadow::resume`). A
+  failure there keeps `pending`, but the third refusal by Sōzu drops it: a batch it will never take
+  must not block the one that fixes it.
+  The file carries the **restart
   generation** of the Sōzu it was applied to (command-socket identity + live worker PIDs) and is
   resumed **only if the Sōzu found at startup answers with the same socket identity**: a Sōzu that
   restarted while the controller was down recreated its socket, so the file is ignored and the full
@@ -205,7 +216,7 @@ then a no-op that still counts as a successful reconcile.
   worker serves — a "ghost" a re-forked worker resurrects. Removing its cluster drops a ghost
   (cascade), and `sozu upgrade --worker` re-forks every worker from the main state without
   changing socket identity, after which the retry converges (measured on 2.3.2; PROTOCOL.md §6).
-- **The shadow file is `{generation, ir}` and the `ir` half is a bare `Ir` with no version field**, so every new `Ir` field needs `#[serde(default)]`
+- **The shadow file is `{generation, ir}` (plus `pending`, also an `Ir`, during an apply) and the `ir` half is a bare `Ir` with no version field**, so every new `Ir` field needs `#[serde(default)]`
   — enforced by a frozen fixture (`controller/tests/fixtures/shadow-v0.2.json`), not by convention.
   The reverse direction cannot be defaulted: an older build has no variant for an enum value a
   newer one wrote, serde fails the *whole* parse, and diffing from the resulting empty `Ir` emits
