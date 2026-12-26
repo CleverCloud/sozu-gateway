@@ -1302,7 +1302,8 @@ async fn reconcile(
     verify_gateway_identity(args, client).await?;
 
     // Report Gateway API status (best-effort; never fails the reconcile). It is
-    // loop-safe: a no-op patch is skipped, so our own writes don't re-trigger.
+    // loop-safe: an object whose cached status is already the wanted one costs
+    // no request, and a no-op patch is skipped, so our own writes settle.
     // Resolve our own LoadBalancer Service once: its address is published into
     // both Ingress `.status` and Gateway `.status.addresses` (what external-dns
     // consumes). Best-effort + loop-safe (writes skipped when already current).
@@ -1336,9 +1337,16 @@ async fn reconcile(
             &args.gateway_scope,
             &status::supported_features(exposure, args.sozu_h2c_prior_knowledge),
             stores.listener_sets_served,
+            &inputs,
         )
         .await;
-        status::write_listener_set_status(client, &args.controller_name, &listener_sets).await;
+        status::write_listener_set_status(
+            client,
+            &args.controller_name,
+            &listener_sets,
+            &inputs.listener_sets,
+        )
+        .await;
         if policy_status_ready {
             let policy_updates = status::policy_updates(
                 &out.backend_tls_policies,
@@ -1368,7 +1376,7 @@ async fn reconcile(
         .map(|s| status::lb_points(s))
         .unwrap_or_default();
     if args.gateway_scope.is_default() && args.ingress_status_writes {
-        status::write_ingress_status(client, &out.results, &lb_points).await;
+        status::write_ingress_status(client, &out.results, &inputs.ingresses, &lb_points).await;
     }
 
     Ok(())
@@ -2283,6 +2291,150 @@ mod tests {
                 expected
             );
         }
+    }
+
+    /// Every status writer is handed the cache the pass was built from: once
+    /// the statuses are written and the cache has them, a reconcile sends the
+    /// apiserver nothing.
+    #[tokio::test]
+    async fn an_unchanged_reconcile_sends_no_status_request() {
+        use http_body_util::BodyExt;
+        use kube::client::Body;
+        use serde_json::{json, Value};
+        use std::sync::Mutex;
+
+        /// The store of the objects whose path holds `/plural/`, or an empty one.
+        fn cached<K>(objects: &BTreeMap<String, Value>, plural: &str) -> Store<K>
+        where
+            K: Resource + Clone + DeserializeOwned + 'static,
+            K::DynamicType: Default + Eq + std::hash::Hash + Clone,
+        {
+            let (store, mut writer) = reflector::store::<K>();
+            let segment = format!("/{plural}/");
+            for (_, object) in objects.iter().filter(|(path, _)| path.contains(&segment)) {
+                let object = serde_json::from_value(object.clone()).unwrap();
+                writer.apply_watcher_event(&watcher::Event::Apply(object));
+            }
+            store
+        }
+
+        let gateway_api = "/apis/gateway.networking.k8s.io/v1";
+        let meta = |name: &str| {
+            json!({ "namespace": "demo", "name": name, "uid": name, "generation": 1,
+                "resourceVersion": "1" })
+        };
+        let objects = Arc::new(Mutex::new(BTreeMap::from([
+            (
+                "/api/v1/namespaces/demo/services/lb".to_string(),
+                json!({ "metadata": meta("lb"), "spec": { "type": "LoadBalancer" },
+                    "status": { "loadBalancer": { "ingress": [{ "ip": "198.51.100.10" }] } } }),
+            ),
+            (
+                "/apis/networking.k8s.io/v1/namespaces/demo/ingresses/web".to_string(),
+                json!({ "metadata": meta("web"), "spec": { "ingressClassName": "sozu" } }),
+            ),
+            (
+                format!("{gateway_api}/gatewayclasses/sozu"),
+                json!({ "metadata": { "name": "sozu", "uid": "sozu", "generation": 1,
+                        "resourceVersion": "1" },
+                    "spec": { "controllerName": "sozu.io/gateway-controller" } }),
+            ),
+            (
+                format!("{gateway_api}/namespaces/demo/gateways/gw"),
+                json!({ "metadata": meta("gw"), "spec": { "gatewayClassName": "sozu",
+                    "listeners": [{ "name": "http", "port": 80, "protocol": "HTTP" }] } }),
+            ),
+            (
+                format!("{gateway_api}/namespaces/demo/httproutes/web"),
+                json!({ "metadata": meta("web"), "spec": { "parentRefs": [{ "name": "gw" }],
+                    "rules": [{ "backendRefs": [{ "name": "missing", "port": 80 }] }] } }),
+            ),
+            (
+                format!("{gateway_api}/namespaces/demo/listenersets/ls"),
+                json!({ "metadata": meta("ls"), "spec": { "parentRef": { "name": "gw" },
+                    "listeners": [{ "name": "a", "port": 80, "protocol": "HTTP" }] } }),
+            ),
+        ])));
+        // The status requests answered, as `METHOD path`.
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let service = {
+            let (objects, requests) = (objects.clone(), requests.clone());
+            tower::service_fn(move |request: http::Request<Body>| {
+                let (objects, requests) = (objects.clone(), requests.clone());
+                async move {
+                    let path = request.uri().path().to_string();
+                    let method = request.method().clone();
+                    let body = request.into_body().collect().await.unwrap().to_bytes();
+                    // Problem Events are no status request.
+                    let answer = if path.contains("/events") {
+                        serde_json::from_slice(&body).unwrap()
+                    } else {
+                        requests.lock().unwrap().push(format!("{method} {path}"));
+                        let mut objects = objects.lock().unwrap();
+                        let object = objects
+                            .get_mut(path.trim_end_matches("/status"))
+                            .expect("a known object");
+                        if method == http::Method::PATCH {
+                            let patch: Value = serde_json::from_slice(&body).unwrap();
+                            object["status"] = patch["status"].clone();
+                        }
+                        object.clone()
+                    };
+                    Ok::<_, std::convert::Infallible>(http::Response::new(Body::from(
+                        serde_json::to_vec(&answer).unwrap(),
+                    )))
+                }
+            })
+        };
+        let client = Client::new(service, "default");
+        let args = Args::try_parse_from(["controller", "--publish-service", "demo/lb"]).unwrap();
+        // Nothing here is routable, so no pass reaches for the socket.
+        let agent = SozuAgentHandle::spawn("/nonexistent/sozu-status.sock").unwrap();
+        let mut shadow = shadow::Shadow::empty(None);
+        let mut problem_events = events::ProblemEvents::new(client.clone());
+        let exposure: Vec<ExposedPort> = serde_json::from_str(&args.exposure).unwrap();
+        let mut sent = Vec::new();
+        for _ in 0..2 {
+            let stores = {
+                let objects = objects.lock().unwrap();
+                Stores {
+                    ingresses: cached(&objects, "ingresses"),
+                    namespaces: cached(&objects, "-"),
+                    ingress_classes: cached(&objects, "-"),
+                    services: cached(&objects, "services"),
+                    endpointslices: cached(&objects, "-"),
+                    secrets: cached(&objects, "-"),
+                    gateway_classes: cached(&objects, "gatewayclasses"),
+                    gateways: cached(&objects, "gateways"),
+                    http_routes: cached(&objects, "httproutes"),
+                    reference_grants: cached(&objects, "-"),
+                    tcp_routes: cached(&objects, "-"),
+                    udp_routes: cached(&objects, "-"),
+                    listener_sets: cached(&objects, "listenersets"),
+                    listener_sets_served: true,
+                    backend_tls_policies: cached(&objects, "-"),
+                    config_maps: cached(&objects, "-"),
+                    grpc_routes: cached(&objects, "-"),
+                }
+            };
+            reconcile(
+                &args,
+                &client,
+                &stores,
+                &agent,
+                &mut shadow,
+                &mut problem_events,
+                &RwLock::new(BTreeSet::new()),
+                &exposure,
+            )
+            .await
+            .unwrap();
+            sent.push(std::mem::take(&mut *requests.lock().unwrap()));
+        }
+        // One read and one write for each of the five objects with a status of
+        // ours, then nothing.
+        assert_eq!(sent[0].len(), 10, "{:?}", sent[0]);
+        assert_eq!(sent[1], Vec::<String>::new());
     }
 
     #[test]

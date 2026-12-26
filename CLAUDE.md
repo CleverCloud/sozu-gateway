@@ -551,7 +551,11 @@ observed at a later generation alone — so scoped instances sharing a policy, o
 controller with its own order, never undo each other's writes. Status
 (`Accepted`/`Programmed`/`ResolvedRefs`, and `PartiallyInvalid` on route parents) is written by [`controller/src/status.rs`](crates/controller/src/status.rs),
 which is **loop-safe** — it reuses `lastTransitionTime` for unchanged conditions and skips no-op
-patches, so the controller's own status writes never re-trigger it. Status writes are best-effort.
+patches, so a status write costs one more pass that writes nothing — and **decides from the
+reflector cache first**: an object whose cached status is already what would be written costs no
+request (the reads are serial, inside the reconcile loop), any other gets the live read, merge and
+preconditions, never a write built from the cache. That relies on every event of these kinds
+waking the loop: don't filter those watches' pings. Status writes are best-effort.
 Every condition message of ours is held to `MAX_MESSAGE_BYTES` (8 KiB) in `build_conditions` (another
 controller's is carried through as read), a problem list sharing it so each problem shown keeps its head: the CRDs refuse a message over 32768
 characters, and the whole status patch with it, and a tenant sets the length of some diagnostics.
