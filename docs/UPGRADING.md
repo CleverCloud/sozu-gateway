@@ -1247,11 +1247,11 @@ it, as GEP-2162 asks) now see these claims.
 
 While old and new Pods run side by side during the rollout, each writes back
 the list it knows, and each write wakes every replica's reconcile: a full
-rebuild (which changes nothing in Sōzu) and a status pass that reads every
-Gateway and route from the apiserver, as often as every debounce
-(`controller.debounceMs`, 500 ms by default). The GatewayClass status flips
-back and forth, and that load lasts until the last old Pod is gone. The same
-happens while `sozu.h2cPriorKnowledge` or `exposure` is being changed.
+rebuild (which changes nothing in Sōzu), after which an old Pod reads every
+Gateway and route back from the apiserver and a new one only the GatewayClass,
+as often as every debounce (`controller.debounceMs`, 500 ms by default). The
+GatewayClass status flips back and forth, and that load lasts until the last
+old Pod is gone. The same happens while `sozu.h2cPriorKnowledge` or `exposure` is being changed.
 
 ## An HTTPRoute with `hostnames: []` attaches
 
