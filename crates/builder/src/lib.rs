@@ -841,7 +841,9 @@ pub enum Problem {
     /// merging the two kinds' rules, and Sōzu would hold them in one route
     /// table, so it lets an implementation accept one of the two: the older,
     /// by `creationTimestamp`, then `namespace/name`. This route is not
-    /// attached to that parent (`Accepted: False`), and `winner` keeps it.
+    /// attached to that listener, which `winner` keeps; it stays attached to
+    /// the others its parentRef reaches, the parent `Accepted: False` when
+    /// none is left.
     RouteKindConflict {
         listener: String,
         hostname: String,

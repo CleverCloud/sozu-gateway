@@ -361,12 +361,14 @@ method an `Exact` path **named `POST`**, a service alone its prefix, a method al
 HTTPRoute and a GRPCRoute may share a name. **The two kinds are never merged on one Gateway
 listener**: routes attach oldest first (`claim_order`, both kinds in one pass), and a route sharing
 a name there that Sōzu would serve for both (one-label wildcards) with an attached route of the
-other kind is not attached to that parent (`kind_conflict`, `RouteKindConflict`, the GRPCRoute API's
-MAY-reject). A route holds a listener's hostnames as soon as one of its rules is programmed there,
+other kind is not attached to that listener (`kind_conflict`, `RouteKindConflict`, the GRPCRoute API's
+MAY-reject), only to the others its parentRef reaches (`Accepted: True`, the conflict kept in the
+message), `Accepted: False` when none is left. A route holds a listener's hostnames as soon as one of
+its rules is programmed there,
 `Accepted: False` (a value this build does not know in another rule) or not, and `KindHolds` indexes exact names, wildcards and the
 parent each wildcard covers, so
 every lookup is a few map searches, never a scan of the other kind's names; they still meet on one
-Sōzu hostname through Gateways sharing an address, where the HTTPRoute order stays. **Plain GRPCRoute matches** keep the GRPCRoute order (service, then
+Sōzu hostname through Gateways, or listeners of one Gateway, sharing an address, where the HTTPRoute order stays. **Plain GRPCRoute matches** keep the GRPCRoute order (service, then
 method characters; a `RegularExpression` below every `Exact` match it meets) only where Sōzu settles
 it in every order it holds them (`unsettled`): `POST` makes an exact method win over every
 method-less regex, a path regex longer than `/` wins over the root; a service alone over a method

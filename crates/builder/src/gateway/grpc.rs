@@ -65,7 +65,7 @@
 //!
 //! A GRPCRoute and an HTTPRoute are never merged on one Gateway listener:
 //! when their hostnames intersect there, the newer of the two is not attached
-//! to that parent (`RouteKindConflict`), as the Gateway API allows.
+//! to that listener (`RouteKindConflict`), as the Gateway API allows.
 
 use std::collections::{BTreeMap, BTreeSet};
 
