@@ -106,7 +106,7 @@ The controller is configured entirely through the Helm chart
 A few behaviours worth knowing:
 
 - **IngressClass** — only Ingresses selecting class `sozu` are reconciled (`spec.ingressClassName`, the legacy `kubernetes.io/ingress.class` annotation, or class-less when `ingressClass.default=true`).
-- **TLS** — `spec.tls[]` Secrets are served by SNI; a host goes HTTPS-on only once its certificate loads, and rotation is applied in place (`ReplaceCertificate`) with no gap.
+- **TLS** — `spec.tls[]` Secrets are served by SNI; a host goes HTTPS-on only once its certificate loads, then for every Ingress of the namespace routing it, and rotation is applied in place (`ReplaceCertificate`) with no gap.
 - **Metrics** — on by default: each scrape pulls `QueryMetrics` over the command socket and renders Prometheus text on a dedicated `ClusterIP` Service. Proxy-wide series only unless `metrics.perCluster` is set, because the per-cluster answer of a large gateway can outgrow Sōzu's command buffer: the scrape then answers `503` and, past a larger size, loses those workers' series without a sign on 2.3.7, where earlier versions wedged the workers. Best-effort — a socket error returns `503` — but not free: the scrape shares that socket with routing applies, so a slow one can delay them. With more than one replica, scrape the `ServiceMonitor` (per-Endpoint) rather than the Service, whose counters otherwise alternate between Pods.
 - **Data plane** — the controller and Sōzu run as two containers in one Pod sharing the command socket; HTTP / HTTPS listeners are declared statically in Sōzu's [`config.toml`](deploy/sozu/config.toml).
 

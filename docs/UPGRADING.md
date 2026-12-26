@@ -4,6 +4,62 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## A TLS host covers every Ingress of its namespace
+
+TLS used to be decided Ingress by Ingress. With a host split over several
+Ingresses and the `tls` entry on one of them, the paths of the others were
+missing from HTTPS (answered by a shorter path of the first one, or `404`) and
+served in cleartext without the redirect, and nothing reported it. A host
+covered by a `tls` entry whose certificate loaded, wildcard entries included,
+is now TLS-enabled for **every Ingress of this controller's class in the same
+namespace**. Neither the certificate nor HTTPS crosses a namespace: an Ingress
+elsewhere still needs a `tls` entry of its own.
+
+What changes on the first reconcile after the upgrade, for an Ingress whose
+host only another Ingress of its namespace covers:
+
+- **Its paths are served over HTTPS**, by its own backends.
+- **Its paths are redirected on plain HTTP** (`301`), as the covering
+  Ingress's are. Browsers keep a `301`, and most clients turn a redirected
+  `POST` into a `GET`: if plain-HTTP clients still call such a path, set
+  `sozu.io/ssl-redirect: "false"` on the Ingress holding **that path** before
+  upgrading. The annotation of the Ingress holding the certificate does not
+  apply to the others.
+- **An HTTP-01 challenge path is not redirected**: `/.well-known/acme-challenge`
+  and what lies under it keep answering over plain HTTP, as cert-manager's
+  solver Ingress needs at a renewal. An Ingress whose own `tls` entry covers
+  the host redirects such a path as before.
+- **A path that both Ingresses declare follows one owner on both schemes.**
+  The oldest Ingress already held it on plain HTTP; it now holds it on HTTPS
+  too, where the one with the `tls` entry was alone.
+- **A path newly on HTTPS can displace a newer object of any namespace.** It
+  contends for its host and path there as every route does, and the oldest
+  claimant wins: a newer Ingress, HTTPRoute or GRPCRoute that was alone on it
+  over HTTPS loses it and reports `RouteCollision`. When the other object is
+  the older one, it keeps the path and the Ingress newly on HTTPS reports it.
+
+To list the Ingress hosts concerned (candidates: whether the certificate loads,
+and the class, are not checked; an object that would lose a path to one of them
+is not listed):
+
+```sh
+kubectl get ingress -A -o json | jq -r '
+  [.items[] | {ns: .metadata.namespace, name: .metadata.name,
+    hosts: ([.spec.rules[]?.host // empty] | unique),
+    tls: [.spec.tls[]?.hosts[]?]}] as $all
+  | $all[] | . as $i | .hosts[]
+  | . as $h | [$h, sub("^[^.]+"; "*")] as $names
+  | def covers: any(.tls[]; IN($names[]));
+    select(($i | covers | not) and any($all[]; .ns == $i.ns and covers))
+  | "\($i.ns)/\($i.name) \($h)"'
+```
+
+The IR and the shadow format are unchanged: a downgraded controller takes the
+added HTTPS frontends and redirects out again on its first reconcile, and Sōzu
+needs no restart.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The

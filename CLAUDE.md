@@ -737,8 +737,10 @@ changes.
   compiled rule starting with `^`); `same_match` and the copy-key checks of
   `lift_header_matches` compare the exact rule, kind included (is this Sōzu's key, do these two
   read a request alike).
-- A frontend becomes HTTPS-enabled only if a TLS host with a *successfully loaded* cert covers it.
-  Wildcard TLS hosts (`*.example.com`) cover exactly one extra label.
+- An Ingress frontend becomes HTTPS-enabled only if a TLS host with a *successfully loaded* cert,
+  declared by any of our Ingresses of its namespace (never of another), covers it; an HTTP-01
+  challenge path covered only by another Ingress's entry is not redirected. Wildcard TLS hosts
+  (`*.example.com`) cover exactly one extra label.
 - **An SNI name at a listener belongs to one claimant, settled in the builder.** Sōzu serves a
   name from whichever of its certificates expires last, so any tenant could take another's
   hostname with a far-future certificate. The objects declaring the name with a certificate
@@ -768,8 +770,8 @@ changes.
   byte-wise from the one ring derives from the key, is therefore refused — measured refused by
   2.3.2 and served by 2.2.1: X509v1, a compressed EC point, an RSA SPKI with absent instead of
   `NULL` parameters, an outer/TBS signatureAlgorithm mismatch, an unknown critical extension, a
-  leaf over 64 KiB of DER. Its hosts lose their HTTPS frontend and HTTP→HTTPS redirect; plain
-  HTTP keeps routing. **Every path rule that compiles to a
+  leaf over 64 KiB of DER. Its hosts, unless another entry covers them, lose their HTTPS frontend
+  and HTTP→HTTPS redirect; plain HTTP keeps routing. **Every path rule that compiles to a
   regex** — a user `ImplementationSpecific`/`RegularExpression` pattern, and the anchored regex a
   non-root `Prefix` or an `Exact` becomes — is compiled with `regex::bytes::Regex::new` on the
   `regex` version Sōzu 2.3.6 builds against, **twice**, bare and wrapped in `\A(?:…)\z`, as the
