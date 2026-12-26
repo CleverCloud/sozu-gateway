@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Secret, Service, ServicePort};
 use k8s_openapi::api::discovery::v1::{EndpointPort, EndpointSlice};
-use k8s_openapi::api::networking::v1::Ingress;
+use k8s_openapi::api::networking::v1::{Ingress, IngressRule};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::PrivateKeyDer;
 use serde::Serialize;
@@ -143,6 +143,13 @@ pub struct BuildConfig {
     /// command socket. A gRPC client without TLS speaks nothing else, so an
     /// HTTP listener admits GRPCRoutes only when it is on.
     pub h2c_prior_knowledge: bool,
+    /// Whether an Ingress hostname belongs to one namespace, that of the
+    /// oldest Ingress with a rule for it ([`ingress_hostname_owners`]). Off,
+    /// any namespace may add paths to a hostname another one serves, and one
+    /// Sōzu ranks higher takes that hostname's requests: only a route key is
+    /// arbitrated, not the hostname. Gateway API routes are not concerned,
+    /// `allowedRoutes` says who may attach to a listener.
+    pub ingress_hostname_ownership: bool,
 }
 
 /// The controller-wide health-check default: the `--default-health-check` and
@@ -381,6 +388,8 @@ impl Default for BuildConfig {
             sozu_request_headers: SozuRequestHeaders::default(),
             // Off, as the chart's `sozu.h2cPriorKnowledge` defaults.
             h2c_prior_knowledge: false,
+            // Off, as the chart's `controller.ingressHostnameOwnership`.
+            ingress_hostname_ownership: false,
         }
     }
 }
@@ -591,6 +600,18 @@ pub enum Problem {
         hostname: String,
         reason: &'static str,
         listener: Option<String>,
+    },
+    /// Hostnames of an Ingress whose rules are not programmed because each
+    /// belongs to another namespace
+    /// ([`BuildConfig::ingress_hostname_ownership`]). The message names
+    /// neither that namespace nor its Ingress: they are another tenant's.
+    ///
+    /// One report per Ingress, however many hostnames it lost: a tenant
+    /// controls that count, and every report is an Event.
+    HostnameOwnedByOtherNamespace {
+        /// Sorted, `*` standing for rules without a host; the rendered
+        /// message shows the first few.
+        hostnames: Vec<String>,
     },
     /// An HTTPRoute hostname more than one label under the wildcard hostname
     /// of the HTTPS listener `listener` (`a.b.example.com`, or
@@ -1088,6 +1109,7 @@ impl Problem {
             Problem::RouteCollision { .. } => "RouteCollision",
             Problem::InvalidPathRegex { .. } => "InvalidPathRegex",
             Problem::InvalidHostname { .. } => "InvalidHostname",
+            Problem::HostnameOwnedByOtherNamespace { .. } => "HostnameOwnedByOtherNamespace",
             Problem::HostnameWithoutCertificate { .. } => "HostnameWithoutCertificate",
             Problem::UnsupportedTlsMode { .. } => "UnsupportedTlsMode",
             Problem::UnsupportedProtocol { .. } => "UnsupportedProtocol",
@@ -1306,6 +1328,31 @@ fn claimed_names_message(secret: &str, names: &[ClaimedName]) -> String {
     clip(&message, CLAIMED_NAMES_MESSAGE_BUDGET).into_owned()
 }
 
+/// The [`Problem::HostnameOwnedByOtherNamespace`] message: a few hostnames,
+/// each clipped so that all of them fit [`EVENT_NOTE_BUDGET`], and the others
+/// counted.
+fn owned_hostnames_message(hostnames: &[String]) -> String {
+    const SHOWN: usize = 3;
+    let shown = hostnames
+        .iter()
+        .take(SHOWN)
+        .map(|h| match h.as_str() {
+            "*" => "\"*\" (rules without a host)".to_string(),
+            h => format!("{:?}", clip(h, MESSAGE_PIECE)),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = match hostnames.len().saturating_sub(SHOWN) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    format!(
+        "the rules for these hostnames are not programmed, because an older Ingress \
+         (creationTimestamp, then namespace/name) of another namespace already has rules for \
+         them and a hostname belongs to one namespace on this gateway: {shown}{more}"
+    )
+}
+
 /// The most any [`Problem`] message takes, in bytes. Every message is an
 /// Event note, refused past 1 kB and then never retried (see
 /// [`CLAIMED_NAMES_MESSAGE_BUDGET`], the same budget), and many carry
@@ -1419,6 +1466,9 @@ impl std::fmt::Display for Unbounded<'_> {
                 "the match on host+path {hostname}{path} shares Sōzu's route key with the \
                  frontend of {winner} and was dropped"
             ),
+            Problem::HostnameOwnedByOtherNamespace { hostnames } => {
+                f.write_str(&owned_hostnames_message(hostnames))
+            }
             Problem::InvalidPathRegex { path, reason } => write!(
                 f,
                 "path {path:?} is not a regular expression Sōzu can compile ({reason}); no \
@@ -3126,9 +3176,12 @@ fn same_match(a: &ir::Frontend, b: &ir::Frontend) -> bool {
 /// uniformly to Ingress and HTTPRoute so no tenant can take a host+path from an
 /// older one by having a "smaller" backend name — the previous policy, which
 /// sorted on the cluster id (`{ns}.{svc}.{port}`) and so followed the *backend*
-/// namespace's spelling. `creationTimestamp` is compared as its fixed-width,
-/// UTC, `Z`-suffixed RFC 3339 string, which sorts chronologically. The
-/// namespace and name are compared as the single `namespace/name` spelling,
+/// namespace's spelling. It settles one key, not the hostname: another path on
+/// it is another key, which a newer object of any namespace may add and Sōzu
+/// may rank higher, unless [`BuildConfig::ingress_hostname_ownership`] binds an
+/// Ingress hostname to a namespace. `creationTimestamp` is compared as its
+/// fixed-width, UTC, `Z`-suffixed RFC 3339 string, which sorts chronologically.
+/// The namespace and name are compared as the single `namespace/name` spelling,
 /// not as a `(namespace, name)` tuple: `-` sorts before `/`, so `a-b/z` must
 /// beat `a/a`, which a tuple comparison reverses.
 type OwnerClaim = (bool, Option<String>, String);
@@ -3141,6 +3194,49 @@ pub(crate) fn owner_claim(
 ) -> OwnerClaim {
     let ts = creation_key(meta);
     (ts.is_none(), ts, format!("{namespace}/{name}"))
+}
+
+/// The hostname an Ingress rule is for, `*` for a rule without one: Sōzu's
+/// catch-all (`DomainRule::Any`).
+fn rule_host(rule: &IngressRule) -> &str {
+    rule.host.as_deref().unwrap_or("*")
+}
+
+/// The namespace each Ingress hostname belongs to, under
+/// [`BuildConfig::ingress_hostname_ownership`]: that of the oldest Ingress of
+/// our class with a rule for it, in the [`OwnerClaim`] order that settles a
+/// route key.
+///
+/// A rule claims its hostname by naming it, whatever it then programs: were
+/// the claim to follow the programmed frontends, a Service missing for a
+/// moment would hand the hostname to another namespace. Hostnames are compared
+/// as written (the apiserver admits lowercase only), so a wildcard, a name it
+/// covers and the hostless `*` are owned separately.
+fn ingress_hostname_owners<'a>(
+    cfg: &BuildConfig,
+    ingresses: &'a [Arc<Ingress>],
+) -> BTreeMap<&'a str, String> {
+    let mut oldest_first: Vec<(OwnerClaim, String, &Ingress)> = ingresses
+        .iter()
+        .filter(|ingress| is_ours(ingress, cfg))
+        .map(|ingress| {
+            let (namespace, name) = meta_nn(&ingress.metadata.namespace, &ingress.metadata.name);
+            let claim = owner_claim(&namespace, &name, &ingress.metadata);
+            (claim, namespace, ingress.as_ref())
+        })
+        .collect();
+    oldest_first.sort_by(|(a, ..), (b, ..)| a.cmp(b));
+
+    let mut owners = BTreeMap::new();
+    for (_, namespace, ingress) in oldest_first {
+        let rules = ingress.spec.iter().flat_map(|s| s.rules.iter().flatten());
+        for rule in rules {
+            owners
+                .entry(rule_host(rule))
+                .or_insert_with(|| namespace.clone());
+        }
+    }
+    owners
 }
 
 /// `(kind, namespace, name)` — a source object's identity, kind distinguishing
@@ -4995,6 +5091,9 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
     let mut certificates: Vec<ClaimedCert> = Vec::new();
     let mut results: Vec<IngressResult> = Vec::new();
     let mut referenced: BTreeSet<String> = BTreeSet::new();
+    let hostname_owners = cfg
+        .ingress_hostname_ownership
+        .then(|| ingress_hostname_owners(cfg, &inputs.ingresses));
 
     for ingress in &inputs.ingresses {
         if !is_ours(ingress, cfg) {
@@ -5089,18 +5188,26 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
         }
 
         // ---- Rules: clusters + backends + frontends ----
+        let mut owned_elsewhere: BTreeSet<String> = BTreeSet::new();
         for rule in spec.rules.iter().flatten() {
             let Some(http) = &rule.http else { continue };
             // A hostless rule becomes a catch-all (`*`) frontend, which Sōzu
             // routes as DomainRule::Any. `tls_covers` returns false for `*`, so
             // it stays plain-HTTP (no `*`-named cert frontend).
-            let host = rule.host.clone().unwrap_or_else(|| "*".to_string());
+            let host = rule_host(rule).to_string();
             // A host Sōzu cannot parse takes out the whole rule before any
             // backend is resolved: every one of its paths would carry it.
             if let Err(problem) = admit_hostname(&host) {
                 if !problems.contains(&problem) {
                     problems.push(problem);
                 }
+                continue;
+            }
+            // Another namespace's hostname: like the host above, it takes out
+            // the whole rule before any backend is resolved.
+            let owner = hostname_owners.as_ref().and_then(|o| o.get(host.as_str()));
+            if owner.is_some_and(|owner| *owner != namespace) {
+                owned_elsewhere.insert(host);
                 continue;
             }
             for path in &http.paths {
@@ -5231,6 +5338,11 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
                     }
                 }
             }
+        }
+        if !owned_elsewhere.is_empty() {
+            problems.push(Problem::HostnameOwnedByOtherNamespace {
+                hostnames: owned_elsewhere.into_iter().collect(),
+            });
         }
 
         results.push(IngressResult {

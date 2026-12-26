@@ -186,6 +186,11 @@ spec:
             - name: SOZU_GW_KUBE_READ_TIMEOUT_SECS
               value: {{ .Values.controller.kubeReadTimeoutSecs | quote }}
             {{- end }}
+            {{- if .Values.controller.ingressHostnameOwnership }}
+            # An Ingress hostname belongs to the namespace of its oldest Ingress.
+            - name: SOZU_GW_INGRESS_HOSTNAME_OWNERSHIP
+              value: "true"
+            {{- end }}
             # Health-check default for Services without `sozu.io/health-check`,
             # from `sozu.healthCheck` (off unless set).
             {{- include "sozu-gateway.healthCheckEnv" . | nindent 12 }}

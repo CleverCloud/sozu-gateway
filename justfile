@@ -153,6 +153,13 @@ chart-lint:
     ! helm template {{HELM_RELEASE}} {{CHART}} | grep -q SOZU_GW_SOZU_H2C_PRIOR_KNOWLEDGE
     ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.h2cPriorKnowledge=null | grep -q SOZU_GW_SOZU_H2C_PRIOR_KNOWLEDGE
     helm template {{HELM_RELEASE}} {{CHART}} --set sozu.h2cPriorKnowledge=true | grep -A1 SOZU_GW_SOZU_H2C_PRIOR_KNOWLEDGE | grep -q '"true"'
+    # Ingress hostnames stay shared between namespaces unless asked for, an
+    # absent key (--reuse-values from a release predating it) included; a value
+    # that is no boolean must fail rather than leave them shared silently.
+    ! helm template {{HELM_RELEASE}} {{CHART}} | grep -q SOZU_GW_INGRESS_HOSTNAME_OWNERSHIP
+    ! helm template {{HELM_RELEASE}} {{CHART}} --set controller.ingressHostnameOwnership=null | grep -q SOZU_GW_INGRESS_HOSTNAME_OWNERSHIP
+    helm template {{HELM_RELEASE}} {{CHART}} --set controller.ingressHostnameOwnership=true | grep -A1 SOZU_GW_INGRESS_HOSTNAME_OWNERSHIP | grep -q '"true"'
+    helm template {{HELM_RELEASE}} {{CHART}} --set-string controller.ingressHostnameOwnership=true 2>&1 | grep -q 'controller.ingressHostnameOwnership must be true or false'
     # Both sides of the metrics switch, asserted rather than merely rendered.
     helm template {{HELM_RELEASE}} {{CHART}} | grep -q SOZU_GW_METRICS_LISTEN
     ! helm template {{HELM_RELEASE}} {{CHART}} --set metrics.enabled=false | grep -q SOZU_GW_METRICS_LISTEN
