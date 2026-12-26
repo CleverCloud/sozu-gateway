@@ -13,10 +13,10 @@
 //! [`policy_ancestors`]).
 //!
 //! **Loop-safe:** it reads the current status, reuses `lastTransitionTime` for
-//! conditions whose (status, reason, message) are unchanged, and skips the PATCH
-//! entirely when nothing changed — so the controller's own status writes never
-//! re-trigger a reconcile. **Best-effort:** every failure is logged, never
-//! propagated, so status reporting can never break routing.
+//! conditions whose `status` is unchanged, and skips the PATCH entirely when
+//! nothing changed — so the controller's own status writes never re-trigger a
+//! reconcile. **Best-effort:** every failure is logged, never propagated, so
+//! status reporting can never break routing.
 //!
 //! **Read-merge-write:** what this controller does not own is written back
 //! exactly as it was read, in its place: a condition of a type the Gateway API
@@ -87,13 +87,13 @@ struct Desired {
 /// Compose a condition message from problem details, so `kubectl describe`
 /// shows *which* Secret/Service/port is wrong instead of a generic sentence
 /// (the detail otherwise only reaches controller logs). Sorted and deduped —
-/// the message participates in `lastTransitionTime` reuse, so it must be
-/// deterministic across reconciles — and capped so a pathological object
-/// cannot bloat its own status: five problems shown, the others counted,
-/// within [`MAX_MESSAGE_BYTES`] shared out among them ([`share_out`]). A
-/// tenant sets the length of some details (a regex diagnostic quotes its
-/// pattern), so each problem shown is clipped rather than left to push the
-/// message past what the CRDs accept.
+/// the no-op guards compare the message, so it must be deterministic across
+/// reconciles — and capped so a pathological object cannot bloat its own
+/// status: five problems shown, the others counted, within
+/// [`MAX_MESSAGE_BYTES`] shared out among them ([`share_out`]). A tenant sets
+/// the length of some details (a regex diagnostic quotes its pattern), so each
+/// problem shown is clipped rather than left to push the message past what the
+/// CRDs accept.
 fn problems_message(problems: &[&Problem], fallback: &str) -> String {
     if problems.is_empty() {
         return fallback.to_string();
@@ -148,8 +148,8 @@ fn share_out(entries: &[String], suffix: &str, max: usize) -> String {
 /// to start with "Dropped Rule" and say which rules were dropped, so it gives
 /// one entry per rule, in rule order: its index, its name when it has one, the
 /// matches dropped when the rule's other matches are kept, and why.
-/// Deterministic, since it takes part in `lastTransitionTime` reuse, and
-/// bounded, so a route cannot bloat its own status: in entries like
+/// Deterministic, since the no-op guards compare it, and bounded, so a route
+/// cannot bloat its own status: in entries like
 /// [`problems_message`], the others counted, then in bytes. The byte budget
 /// is shared out among the entries shown ([`share_out`]), so long reasons in
 /// one entry clip that entry and never push a later one out of the message:
@@ -367,8 +367,7 @@ where
 
 /// The whole `conditions` list to write back: `current` with our conditions
 /// merged in, reusing the previous `lastTransitionTime`, as read, when a
-/// condition's observable fields are unchanged (so repeated writes are
-/// byte-identical).
+/// condition's `status` is unchanged (so repeated writes are byte-identical).
 ///
 /// `level` names the types this controller is responsible for on that object
 /// (one of the lists above; a type in `desired` is ours too), and `desired`
@@ -384,17 +383,19 @@ where
 ///
 /// Every message of ours is held to [`MAX_MESSAGE_BYTES`] here, whatever
 /// composed it, so no condition this controller writes can get its status
-/// patch refused; the clipped message is the one compared, or the reuse would
-/// never hold. A foreign condition is carried through as read, never clipped.
+/// patch refused; the clipped message is the one returned, so the caller's
+/// no-op guard compares it with what is stored. A foreign condition is carried
+/// through as read, never clipped.
 ///
 /// `observed_generation` must be a `metadata.generation` the desired conditions
 /// hold for: the Gateway API requires every condition to carry it, and
 /// conformance checks that it tracks the latest generation. The Gateway and
 /// route writers pass the generation their build saw, never that of a later
 /// read, which would declare a spec observed that no build has seen.
-/// `lastTransitionTime` still only moves when `status` flips — a generation
-/// bump alone updates `observedGeneration` without resetting the transition
-/// time.
+/// `lastTransitionTime` only moves when `status` flips, as `metav1.Condition`
+/// defines it: a new reason, message or generation is written without
+/// resetting the transition time, so the age of a condition says how long its
+/// status has held.
 fn build_conditions(
     level: &[&str],
     desired: &[Desired],
@@ -410,8 +411,8 @@ fn build_conditions(
 }
 
 /// Each of `desired` as [`build_conditions`] writes it, under its type: its
-/// message clipped, its `lastTransitionTime` reused from `current` when
-/// nothing observable changed. Split out for the one writer that keeps some of
+/// message clipped, its `lastTransitionTime` reused from `current` when its
+/// `status` is unchanged. Split out for the one writer that keeps some of
 /// its own conditions as read before merging ([`policy_conditions`]).
 fn desired_conditions(
     desired: &[Desired],
@@ -424,7 +425,7 @@ fn desired_conditions(
         let last_transition_time = current
             .iter()
             .find(|c| condition_type(c) == Some(d.type_))
-            .filter(|p| p["status"] == status && p["reason"] == d.reason && p["message"] == message)
+            .filter(|p| p["status"] == status)
             .and_then(|p| p.get("lastTransitionTime"))
             .cloned()
             .unwrap_or_else(|| json!(now()));
@@ -3173,9 +3174,9 @@ mod tests {
             invalid[0]["message"],
             "Dropped Rule 1: unsupported filter: CORS"
         );
-        assert_ne!(
-            invalid[0]["lastTransitionTime"],
-            stale["lastTransitionTime"]
+        assert_eq!(
+            invalid[0]["lastTransitionTime"], stale["lastTransitionTime"],
+            "other rules are dropped, but the condition was True all along"
         );
 
         let mut rejected = parent(None, false);
@@ -3380,9 +3381,9 @@ mod tests {
     }
 
     /// Whatever composed it, no message of ours leaves [`build_conditions`]
-    /// longer than [`MAX_MESSAGE_BYTES`], and the clipped one is what is
-    /// compared on the next pass, so its `lastTransitionTime` holds. Another
-    /// controller's condition goes back as read, its message never clipped.
+    /// longer than [`MAX_MESSAGE_BYTES`], and the clipped one is what the
+    /// next pass returns, so the no-op guard holds. Another controller's
+    /// condition goes back as read, its message never clipped.
     #[test]
     fn every_condition_message_is_held_to_the_byte_budget() {
         let desired = [Desired {
@@ -3997,8 +3998,8 @@ mod tests {
     fn problems_message_is_deterministic_deduped_and_capped() {
         assert_eq!(problems_message(&[], "fallback"), "fallback");
 
-        // Order-insensitive and deduped: the message participates in
-        // lastTransitionTime reuse, so it must not flap across reconciles.
+        // Order-insensitive and deduped: the no-op guards compare the
+        // message, so it must not flap across reconciles.
         let a = Problem::ServiceNotFound {
             service: "z".into(),
         };
@@ -6035,7 +6036,7 @@ mod tests {
 
     /// `metav1.Condition` would re-spell a `lastTransitionTime` written with a
     /// fraction of a second or an offset. Kept as read, a foreign condition
-    /// goes back exactly as it was, one of ours whose content did not move
+    /// goes back exactly as it was, one of ours whose status did not move
     /// keeps the time it holds, and neither spelling alone makes us write.
     #[test]
     fn conditions_go_back_exactly_as_read() {
@@ -6061,6 +6062,50 @@ mod tests {
             "\"2026-01-01T00:00:00.5Z\"",
         ] {
             assert!(patch.contains(spelled), "{patch}");
+        }
+    }
+
+    /// `lastTransitionTime` is the last change of `status`: a new reason or
+    /// message is written without moving it, and only a flip renews it. The
+    /// same holds in the policy writer, which merges on its own.
+    #[test]
+    fn a_condition_keeps_its_transition_time_until_its_status_flips() {
+        let since = json!("2026-01-01T00:00:00Z");
+        let current = vec![json!({
+            "type": "ResolvedRefs", "status": "False", "reason": "BackendNotFound",
+            "message": "a missing", "observedGeneration": 1, "lastTransitionTime": since
+        })];
+        let desired = |status, reason, message: &str| {
+            [Desired {
+                type_: "ResolvedRefs",
+                status,
+                reason,
+                message: message.to_string(),
+            }]
+        };
+        type Write = fn(&[Desired], &[RawCondition]) -> Vec<RawCondition>;
+        let writers: [Write; 2] = [
+            |d, c| build_conditions(ROUTE_PARENT_CONDITIONS, d, Some(c), Some(2)),
+            |d, c| policy_conditions(d, Some(c), Some(2)),
+        ];
+        for write in writers {
+            for (reason, message) in [
+                ("BackendNotFound", "a missing; b missing"),
+                ("RefNotPermitted", "a missing"),
+            ] {
+                assert_eq!(
+                    write(&desired(false, reason, message), &current),
+                    [json!({
+                        "type": "ResolvedRefs", "status": "False", "reason": reason,
+                        "message": message, "observedGeneration": 2,
+                        "lastTransitionTime": since
+                    })]
+                );
+            }
+            // Only the status differs from what is stored.
+            let flipped = write(&desired(true, "BackendNotFound", "a missing"), &current);
+            assert_eq!(flipped[0]["status"], "True");
+            assert_ne!(flipped[0]["lastTransitionTime"], since);
         }
     }
 

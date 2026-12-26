@@ -4,6 +4,19 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## `lastTransitionTime` moves only when a condition's status changes
+
+The Gateway API conditions this controller writes used to get a new
+`lastTransitionTime` whenever their reason or message changed: a route
+`ResolvedRefs: False` for days read as if it had just failed once a second
+backend went missing, or once an upgrade reworded a message. The time now moves
+only when `status` itself changes, as Kubernetes defines the field, so the age
+of a condition says how long its status has held.
+
+Times already stored are kept, those an earlier build renewed included. If
+something you run reads `lastTransitionTime` to notice a new reason or message,
+compare those fields instead. Otherwise, nothing to do.
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The
