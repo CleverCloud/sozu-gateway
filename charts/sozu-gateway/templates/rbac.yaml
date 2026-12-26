@@ -26,15 +26,18 @@ rules:
   - apiGroups: ["discovery.k8s.io"]
     resources: ["endpointslices"]
     verbs: ["get", "list", "watch"]
+{{- if .Values.rbac.allowGatewayStatusWrites }}
   # ConfigMaps are read for one key, `ca.crt`, the CA a BackendTLSPolicy may
   # name: whether it holds one decides the policy's ResolvedRefs reason. The
   # controller keeps nothing else of them, and watches them only where the
   # BackendTLSPolicy CRD and the rest of the Gateway API are served (a policy's
-  # status names Gateways). Routing never reads them: without this grant the
-  # targeted ports are still closed, but no policy status is written.
+  # status names Gateways). Only that status reads them, so the grant comes with
+  # the status writes below; routing never does, and the targeted ports are
+  # closed without it.
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["get", "list", "watch"]
+{{- end }}
   - apiGroups: ["networking.k8s.io"]
     resources: ["ingresses", "ingressclasses"]
     verbs: ["get", "list", "watch"]

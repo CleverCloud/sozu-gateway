@@ -64,6 +64,9 @@ chart-lint:
     helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/rbac.yaml | grep -qx '      - backendtlspolicies'
     helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/rbac.yaml | grep -qx '      - backendtlspolicies/status'
     out="$(helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/rbac.yaml --set rbac.allowGatewayStatusWrites=false)" && ! printf '%s\n' "$out" | grep -q 'backendtlspolicies/status'
+    # ConfigMaps are read for policy status alone: no status write, no grant.
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/rbac.yaml | grep -qx '    resources: \["configmaps"\]'
+    out="$(helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/rbac.yaml --set rbac.allowGatewayStatusWrites=false)" && ! printf '%s\n' "$out" | grep -q '"configmaps"'
     helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/rbac.yaml | grep -qx '      - grpcroutes'
     helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/rbac.yaml | grep -qx '      - grpcroutes/status'
     out="$(helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/rbac.yaml --set rbac.allowGatewayStatusWrites=false)" && ! printf '%s\n' "$out" | grep -q 'grpcroutes/status'
