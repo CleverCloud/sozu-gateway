@@ -2949,8 +2949,8 @@ fn assert_refused(parent: &RouteParentResult, named: &str, case: &str) {
 /// `UNAVAILABLE` there: each refusal settles the hostname again. On a route
 /// without hostnames, where any two matches one call can meet are settled by
 /// Sōzu's order, a chain of such routes refuses one more route each round;
-/// past three rounds, every route answering `UNAVAILABLE` on that hostname is
-/// refused, even one no match skips.
+/// past three rounds, every GRPCRoute answering `UNAVAILABLE` on that hostname
+/// is refused, even one no match skips.
 #[test]
 fn refusals_that_bring_about_others_settle_in_bounded_rounds() {
     let exact = |service: &str, method: &str| {

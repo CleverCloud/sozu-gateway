@@ -9113,3 +9113,580 @@ mod backend_ref_filters {
         assert_eq!(ports, vec![(8080, None), (18080, Some(8080))]);
     }
 }
+
+/// An `ExtensionRef` filter names a policy this controller cannot resolve,
+/// often an authentication one, and the Gateway API forbids skipping it: the
+/// requests it would have processed MUST receive an HTTP error response. The
+/// rule keeps its matches, answered `503` from a cluster without backends, and
+/// never forwards.
+mod extension_ref {
+    use super::*;
+
+    const UNAVAILABLE: &str = "sozu-gateway.unavailable";
+
+    fn extension() -> serde_json::Value {
+        json!({ "type": "ExtensionRef", "extensionRef": {
+            "group": "auth.example.com", "kind": "Middleware", "name": "basic-auth" } })
+    }
+
+    fn prefix(path: &str) -> serde_json::Value {
+        json!([{ "path": { "type": "PathPrefix", "value": path } }])
+    }
+
+    /// A rule on `matches` to `web:80`, its own filters holding the
+    /// `ExtensionRef`, with `extra` fields set over it.
+    fn guarded(matches: serde_json::Value, extra: serde_json::Value) -> serde_json::Value {
+        let mut rule = json!({
+            "matches": matches,
+            "filters": [extension()],
+            "backendRefs": [{ "name": "web", "port": 80 }]
+        });
+        for (key, value) in extra.as_object().expect("fields") {
+            rule[key] = value.clone();
+        }
+        rule
+    }
+
+    fn plain(path_type: &str, path: &str) -> serde_json::Value {
+        json!({ "matches": [{ "path": { "type": path_type, "value": path } }],
+                "backendRefs": [{ "name": "web", "port": 80 }] })
+    }
+
+    fn route(name: &str, rules: serde_json::Value) -> HttpRoute {
+        from_json(json!({
+            "metadata": { "name": name, "namespace": "demo" },
+            "spec": { "parentRefs": [{ "name": "gw" }], "hostnames": ["app.example.com"],
+                      "rules": rules }
+        }))
+    }
+
+    fn build_on(gateway: Gateway, routes: Vec<HttpRoute>) -> sozu_gw_builder::BuildOutput {
+        let inputs = Inputs {
+            gateway_classes: arcs(vec![gateway_class("sozu.io/gateway-controller")]),
+            gateways: arcs(vec![gateway]),
+            http_routes: arcs(routes),
+            services: arcs(vec![web_service()]),
+            endpointslices: arcs(vec![web_slice()]),
+            secrets: arcs(vec![tls_secret()]),
+            ..Default::default()
+        };
+        build(&BuildConfig::default(), &inputs)
+    }
+
+    /// Every frontend as (path, cluster), in path order.
+    fn routing(out: &sozu_gw_builder::BuildOutput) -> Vec<(String, Option<&str>)> {
+        let mut routing: Vec<_> = out
+            .ir
+            .frontends
+            .iter()
+            .map(|f| {
+                let path = match &f.path {
+                    ir::PathMatch::Prefix(p) => format!("prefix {p}"),
+                    ir::PathMatch::Exact(p) => format!("exact {p}"),
+                    ir::PathMatch::Regex(p) => format!("regex {p}"),
+                };
+                (path, f.cluster_id.as_deref())
+            })
+            .collect();
+        routing.sort();
+        routing
+    }
+
+    fn answered(parent: &sozu_gw_builder::RouteParentResult) -> bool {
+        parent
+            .problems
+            .iter()
+            .any(|p| matches!(p, Problem::AnsweredUnavailable { cause } if cause.contains("ExtensionRef")))
+    }
+
+    /// Wherever the filter sits, on either listener protocol, and beside a
+    /// catch-all rule of the same route that would otherwise take the
+    /// requests.
+    #[test]
+    fn the_rule_is_answered_an_error_and_never_forwarded() {
+        let cases = [
+            ("on the rule", json!({})),
+            (
+                "on the only backendRef",
+                json!({ "filters": [],
+                        "backendRefs": [{ "name": "web", "port": 80, "filters": [extension()] }] }),
+            ),
+            (
+                "on one backendRef among several",
+                json!({ "filters": [], "backendRefs": [
+                    { "name": "web", "port": 80 },
+                    { "name": "web", "port": 80, "filters": [extension()] }] }),
+            ),
+            (
+                "beside filters that would be programmed",
+                json!({ "filters": [
+                    { "type": "RequestHeaderModifier", "requestHeaderModifier": {
+                        "set": [{ "name": "X-Env", "value": "prod" }] } },
+                    extension()] }),
+            ),
+            (
+                "beside a redirect, without a backendRef",
+                json!({ "backendRefs": [], "filters": [extension(),
+                    { "type": "RequestRedirect", "requestRedirect": { "scheme": "https" } }] }),
+            ),
+            (
+                "to a missing Service",
+                json!({ "backendRefs": [{ "name": "nope", "port": 80 }] }),
+            ),
+        ];
+        for (case, extra) in cases {
+            for (gateway, tls) in [(http_gateway(), false), (https_gateway(), true)] {
+                let case = format!("{case}, tls {tls}");
+                let rule = guarded(prefix("/admin"), extra.clone());
+                let out = build_on(
+                    gateway.clone(),
+                    vec![route(
+                        "route",
+                        json!([rule.clone(), plain("PathPrefix", "/")]),
+                    )],
+                );
+                assert_eq!(
+                    routing(&out),
+                    [
+                        ("prefix /".to_string(), Some("demo.web.80")),
+                        ("prefix /admin".to_string(), Some(UNAVAILABLE)),
+                    ],
+                    "{case}"
+                );
+                for f in &out.ir.frontends {
+                    assert_eq!(f.tls, tls, "{case}");
+                    assert_eq!(f.filters, ir::FrontendFilters::default(), "{case}");
+                }
+                assert!(out.ir.clusters.iter().any(|c| c.id == UNAVAILABLE));
+                assert!(!out.ir.backends.iter().any(|b| b.cluster_id == UNAVAILABLE));
+
+                let parent = &out.routes[0].parents[0];
+                assert_eq!(
+                    (parent.accepted, parent.accepted_reason),
+                    (true, "Accepted"),
+                    "{case}"
+                );
+                assert_eq!(
+                    (parent.resolved_refs, parent.resolved_refs_reason),
+                    (false, "InvalidKind"),
+                    "{case}"
+                );
+                assert!(parent.dropped_rules.is_empty(), "{case}: {parent:?}");
+                assert!(answered(parent), "{case}: {:?}", parent.problems);
+                assert_eq!(out.gateways[0].listeners[0].attached_routes, 1, "{case}");
+
+                // Alone, it declares nothing of the Service it never reaches.
+                let out = build_on(gateway, vec![route("route", json!([rule]))]);
+                assert_eq!(
+                    routing(&out),
+                    [("prefix /admin".to_string(), Some(UNAVAILABLE))],
+                    "{case}"
+                );
+                assert_eq!(out.ir.clusters.len(), 1, "{case}");
+                assert!(out.ir.backends.is_empty(), "{case}");
+            }
+        }
+    }
+
+    /// A rule without matches is the catch-all: all of it is answered.
+    #[test]
+    fn a_rule_without_matches_is_answered_whole() {
+        for matches in [json!(null), json!([])] {
+            let out = build_on(
+                http_gateway(),
+                vec![route("route", json!([guarded(matches, json!({}))]))],
+            );
+            assert_eq!(routing(&out), [("prefix /".to_string(), Some(UNAVAILABLE))]);
+        }
+    }
+
+    /// What drops the rule anyway leaves its matches answered, still listed as
+    /// dropped: gone, they would leave their requests to the catch-all.
+    #[test]
+    fn a_rule_dropped_for_something_else_is_still_answered() {
+        for (extra, accepted) in [
+            (
+                json!({ "filters": [extension(),
+                    { "type": "CORS", "cors": { "allowOrigins": ["https://a.example"] } }] }),
+                true,
+            ),
+            (
+                json!({ "filters": [extension(), { "type": "AFilterFromAFutureRelease" }] }),
+                false,
+            ),
+            (json!({ "retry": { "backoff": "100ms" } }), false),
+        ] {
+            let out = build_on(
+                http_gateway(),
+                vec![route(
+                    "route",
+                    json!([
+                        guarded(prefix("/admin"), extra.clone()),
+                        plain("PathPrefix", "/")
+                    ]),
+                )],
+            );
+            assert_eq!(
+                routing(&out),
+                [
+                    ("prefix /".to_string(), Some("demo.web.80")),
+                    ("prefix /admin".to_string(), Some(UNAVAILABLE)),
+                ],
+                "{extra}"
+            );
+            let parent = &out.routes[0].parents[0];
+            assert_eq!(parent.accepted, accepted, "{extra}");
+            assert_eq!(parent.resolved_refs_reason, "InvalidKind", "{extra}");
+            assert!(answered(parent), "{extra}: {:?}", parent.problems);
+            let [dropped] = parent.dropped_rules.as_slice() else {
+                panic!("{extra}: {:?}", parent.dropped_rules);
+            };
+            assert_eq!((dropped.index, dropped.matches.as_ref()), (0, None));
+        }
+    }
+
+    /// A rule that forwards nothing makes no retry and needs no timeout: it
+    /// is not told it "routes without" them.
+    #[test]
+    fn nothing_is_said_of_forwarding() {
+        let out = build_on(
+            http_gateway(),
+            vec![route(
+                "route",
+                json!([guarded(
+                    prefix("/admin"),
+                    json!({ "retry": { "attempts": 0, "codes": [503] },
+                            "timeouts": { "request": "5s" } })
+                )]),
+            )],
+        );
+        let parent = &out.routes[0].parents[0];
+        assert!(parent.accepted, "{:?}", parent.problems);
+        let reasons: Vec<_> = parent.problems.iter().map(Problem::reason).collect();
+        assert_eq!(reasons, ["FilterUnsupported", "AnsweredUnavailable"]);
+    }
+
+    /// A match that cannot be programmed cannot be answered either, and its
+    /// requests would go to the catch-all without the filter: nothing of the
+    /// route is served, as on a GRPCRoute. Another route is untouched.
+    #[test]
+    fn a_match_that_cannot_be_programmed_refuses_its_route() {
+        for (refused, needle) in [
+            (
+                json!({ "queryParams": [{ "name": "q", "value": "1" }] }),
+                "query parameter",
+            ),
+            (
+                json!({ "path": { "type": "PathPrefix", "value": "/new" }, "method": "QUERY" }),
+                "match method",
+            ),
+            (
+                json!({ "path": { "type": "RegularExpression", "value": "/(" } }),
+                "not a regular expression",
+            ),
+            (
+                json!({ "headers": [{ "name": "x-a", "type": "RegularExpression", "value": "(" }] }),
+                "header match on",
+            ),
+        ] {
+            let mut named = plain("PathPrefix", "/");
+            named["name"] = json!("fallback");
+            let out = build_on(
+                http_gateway(),
+                vec![
+                    route(
+                        "route",
+                        json!([
+                            guarded(
+                                json!([{ "path": { "type": "PathPrefix", "value": "/ok" } }, refused]),
+                                json!({})
+                            ),
+                            named
+                        ]),
+                    ),
+                    route("other", json!([plain("PathPrefix", "/other")])),
+                ],
+            );
+            assert_eq!(
+                routing(&out),
+                [("prefix /other".to_string(), Some("demo.web.80"))],
+                "{needle}"
+            );
+            let result = |name: &str| {
+                let r = out.routes.iter().find(|r| r.name == name).expect("route");
+                &r.parents[0]
+            };
+            let parent = result("route");
+            assert_eq!(
+                (parent.accepted, parent.accepted_reason),
+                (false, "UnsupportedValue"),
+                "{needle}"
+            );
+            assert!(!answered(parent), "{needle}: {:?}", parent.problems);
+            assert!(
+                parent.problems.iter().any(|p| matches!(p,
+                    Problem::UnavailableMatchRefused { refusal, .. }
+                        if refusal.contains(needle) && !refusal.contains("skipped"))),
+                "{needle}: {:?}",
+                parent.problems
+            );
+            assert_eq!(
+                parent
+                    .dropped_rules
+                    .iter()
+                    .map(|d| (d.index, d.name.as_deref(), d.matches.as_ref()))
+                    .collect::<Vec<_>>(),
+                [(0, None, None), (1, Some("fallback"), None)],
+                "{needle}"
+            );
+            let other = result("other");
+            assert!(other.accepted && other.problems.is_empty(), "{other:?}");
+            assert_eq!(out.gateways[0].listeners[0].attached_routes, 1);
+        }
+    }
+
+    /// A header match Gateway API precedence would have skipped on a hostname
+    /// (Sōzu settles the copies of `/foo`'s two plain routes by insertion
+    /// order) takes its route off that hostname rather than leave its requests
+    /// to them. The plain routes, which are another route's, stay as they are.
+    #[test]
+    fn a_header_match_sozu_cannot_order_refuses_its_route_on_the_hostname() {
+        let out = build_on(
+            http_gateway(),
+            vec![
+                route(
+                    "guarded",
+                    json!([
+                        guarded(
+                            json!([{ "headers": [{ "name": "x-tenant", "value": "a" }] }]),
+                            json!({})
+                        ),
+                        plain("PathPrefix", "/own")
+                    ]),
+                ),
+                route(
+                    "other",
+                    json!([
+                        plain("Exact", "/foo"),
+                        {
+                            "matches": [{ "path": { "type": "PathPrefix", "value": "/foo" } }],
+                            "filters": [{ "type": "RequestHeaderModifier",
+                                "requestHeaderModifier": { "remove": ["X-Debug"] } }],
+                            "backendRefs": [{ "name": "web", "port": 80 }]
+                        }
+                    ]),
+                ),
+            ],
+        );
+        assert_eq!(
+            routing(&out),
+            [
+                ("exact /foo".to_string(), Some("demo.web.80")),
+                ("prefix /foo".to_string(), Some("demo.web.80")),
+            ]
+        );
+        let guarded = &out.routes[0].parents[0];
+        assert_eq!(
+            (guarded.accepted, guarded.accepted_reason),
+            (false, "UnsupportedValue")
+        );
+        assert!(!answered(guarded), "{:?}", guarded.problems);
+        assert!(guarded.problems.iter().any(|p| matches!(p,
+            Problem::UnavailableMatchUnordered { hostname, .. } if hostname == "app.example.com")));
+        let other = &out.routes[1].parents[0];
+        assert!(other.accepted && other.problems.is_empty(), "{other:?}");
+    }
+
+    /// Two overlapping plain matches are left to Sōzu's own order, as any two
+    /// are (#80): neither is skipped, refused or reported for the other.
+    #[test]
+    fn overlapping_plain_matches_are_left_as_they_are() {
+        let out = build_on(
+            http_gateway(),
+            vec![
+                route("guarded", json!([guarded(prefix("/a/b"), json!({}))])),
+                route(
+                    "other",
+                    json!([plain("PathPrefix", "/a"), plain("Exact", "/a/b/c")]),
+                ),
+            ],
+        );
+        assert_eq!(
+            routing(&out),
+            [
+                ("exact /a/b/c".to_string(), Some("demo.web.80")),
+                ("prefix /a".to_string(), Some("demo.web.80")),
+                ("prefix /a/b".to_string(), Some(UNAVAILABLE)),
+            ]
+        );
+        let guarded = &out.routes[0].parents[0];
+        assert!(guarded.accepted && answered(guarded), "{guarded:?}");
+        let other = &out.routes[1].parents[0];
+        assert!(other.accepted && other.problems.is_empty(), "{other:?}");
+    }
+
+    fn header_match(path: &str, header: &str) -> serde_json::Value {
+        json!([{ "path": { "type": "PathPrefix", "value": path },
+                 "headers": [{ "name": header, "value": "1" }] }])
+    }
+
+    fn created(mut route: HttpRoute, at: &str) -> HttpRoute {
+        route.metadata.creation_timestamp = from_json(json!(at));
+        route
+    }
+
+    /// Each refused `g` gives back the `/qN/r/s` header match that skips the
+    /// next one's, so the refusals outlast the rounds that refuse exactly the
+    /// routes skipped. What is refused beyond them is what a pass can skip: a
+    /// route answering on plain matches alone meets none of it, and refusing
+    /// it would forward its `/admin` through the catch-all.
+    #[test]
+    fn refusals_of_header_matches_leave_a_plain_match_answered() {
+        let mut routes = vec![
+            created(
+                route(
+                    "plain",
+                    json!([
+                        guarded(prefix("/admin"), json!({})),
+                        plain("PathPrefix", "/public")
+                    ]),
+                ),
+                "2024-01-01T00:00:00Z",
+            ),
+            created(
+                route("catch", json!([plain("PathPrefix", "/")])),
+                "2024-01-01T00:00:00Z",
+            ),
+            // Skipped by nothing, but it could be.
+            created(
+                route(
+                    "header",
+                    json!([guarded(header_match("/alone", "z"), json!({}))]),
+                ),
+                "2024-01-01T00:00:00Z",
+            ),
+        ];
+        for i in 1..=3 {
+            let to_web = json!({ "matches": header_match(&format!("/q{i}/r"), "x"),
+                                 "backendRefs": [{ "name": "web", "port": 80 }] });
+            let given_back = json!({
+                "matches": [{ "path": { "type": "PathPrefix", "value": format!("/q{}/r/s", i + 1) },
+                              "headers": [{ "name": "y", "value": "2" }] }],
+                "filters": [{ "type": "RequestHeaderModifier",
+                    "requestHeaderModifier": { "remove": ["X-Debug"] } }],
+                "backendRefs": [{ "name": "web", "port": 80 }]
+            });
+            routes.push(created(
+                route(&format!("o{i}"), json!([to_web])),
+                "2025-01-01T00:00:00Z",
+            ));
+            routes.push(created(
+                route(
+                    &format!("g{i}"),
+                    json!([
+                        guarded(header_match(&format!("/q{i}"), "y"), json!({})),
+                        given_back
+                    ]),
+                ),
+                "2025-01-01T00:00:00Z",
+            ));
+        }
+        let out = build_on(http_gateway(), routes);
+        let parent = |name: &str| {
+            let r = out.routes.iter().find(|r| r.name == name).expect("route");
+            &r.parents[0]
+        };
+        assert!(
+            parent("header").problems.iter().any(|p| matches!(p,
+                Problem::UnavailableMatchUnordered { cause, .. } if cause.contains("3 rounds over"))),
+            "{:?}",
+            parent("header")
+        );
+        let kept = parent("plain");
+        assert!(kept.accepted && answered(kept), "{kept:?}");
+        let routing = routing(&out);
+        for (path, cluster) in [
+            ("prefix /admin", UNAVAILABLE),
+            ("prefix /public", "demo.web.80"),
+        ] {
+            assert!(
+                routing.contains(&(path.to_string(), Some(cluster))),
+                "{path}: {routing:?}"
+            );
+        }
+    }
+
+    /// A header match precedence ranks below a filtered plain match no longer
+    /// has its effect, even to the same Service: where Sōzu cannot order the
+    /// two it is skipped, as beside any other target, or it would forward
+    /// requests the filter covers.
+    #[test]
+    fn a_header_match_a_filtered_match_outranks_is_skipped() {
+        let header = json!({ "matches": header_match("/a", "x"),
+                             "backendRefs": [{ "name": "web", "port": 80 }] });
+        for (filtered_at, other_at) in [
+            ("2024-01-01T00:00:00Z", "2025-01-01T00:00:00Z"),
+            ("2025-01-01T00:00:00Z", "2024-01-01T00:00:00Z"),
+        ] {
+            let build_with = |rule: serde_json::Value| {
+                build_on(
+                    http_gateway(),
+                    vec![
+                        created(route("filtered", json!([rule])), filtered_at),
+                        created(route("other", json!([header.clone()])), other_at),
+                    ],
+                )
+            };
+            let problems = |out: &sozu_gw_builder::BuildOutput| {
+                let r = out
+                    .routes
+                    .iter()
+                    .find(|r| r.name == "other")
+                    .expect("route");
+                assert!(r.parents[0].accepted, "{:?}", r.parents[0]);
+                r.parents[0].problems.clone()
+            };
+
+            let without = build_with(plain("PathPrefix", "/a/b"));
+            assert_eq!(problems(&without), []);
+
+            let with = build_with(guarded(prefix("/a/b"), json!({})));
+            assert_eq!(
+                routing(&with),
+                [("prefix /a/b".to_string(), Some(UNAVAILABLE))]
+            );
+            assert!(
+                matches!(
+                    problems(&with).as_slice(),
+                    [Problem::HeaderMatchOutranksRoute { .. }]
+                ),
+                "{:?}",
+                problems(&with)
+            );
+        }
+    }
+
+    /// A mirror this controller does not send opens nothing: the rule is
+    /// served without it, and reported.
+    #[test]
+    fn a_request_mirror_is_still_served_without() {
+        let out = build_on(
+            http_gateway(),
+            vec![route(
+                "route",
+                json!([guarded(
+                    prefix("/"),
+                    json!({ "filters": [{ "type": "RequestMirror", "requestMirror": {
+                        "backendRef": { "name": "mirror", "port": 80 } } }] })
+                )]),
+            )],
+        );
+        assert_eq!(
+            routing(&out),
+            [("prefix /".to_string(), Some("demo.web.80"))]
+        );
+        let parent = &out.routes[0].parents[0];
+        assert!(parent.accepted && parent.resolved_refs, "{parent:?}");
+        assert_eq!(parent.problems.len(), 1);
+    }
+}

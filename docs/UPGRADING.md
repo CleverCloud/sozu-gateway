@@ -4,6 +4,68 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## An HTTPRoute rule with an `ExtensionRef` filter answers `503`
+
+This controller resolves no `ExtensionRef` filter. It used to report one on an
+HTTPRoute with a Warning Event only and serve the rule without it, `Accepted:
+True` and `ResolvedRefs: True`: a route whose filter carried authentication
+was served open. The Gateway API forbids skipping such a filter and asks for
+an HTTP error response instead. A rule carrying one, among its own filters or
+those of any of its backendRefs, now never forwards:
+
+- **Its matches are answered `503`**, sent to a cluster without backends
+  (`sozu-gateway.unavailable`), as a GRPCRoute's are, rather than left to
+  another rule. The route reads `ResolvedRefs: False` / `InvalidKind` and
+  gets an `AnsweredUnavailable` Warning Event; its other rules are served as
+  before. That holds as far as Sōzu serves the match first: where another
+  plain match overlaps it, other than the catch-all `/` of a named host,
+  either can answer
+  ([#80](https://github.com/CleverCloud/sozu-gateway/issues/80), and the
+  `ExtensionRef` row of [features.md](features.md)).
+- **A match of such a rule that cannot be programmed takes its whole route
+  offline on that parent** (a query match, a refused header match, a
+  `RegularExpression` Sōzu cannot compile, a value the controller does not
+  know): `Accepted: False` / `UnsupportedValue`, `UnavailableMatchRefused`. A
+  header match that would be skipped on a hostname for precedence takes the
+  route off that hostname the same way (`UnavailableMatchUnordered`), and the
+  match that outranks it can belong to any route there, a newer one or
+  another namespace's included. When refusals keep bringing back matches that
+  unsettle others, after three rounds every route with such a header match on
+  that hostname is refused there, including ones nothing skipped. A refused
+  route no longer answers the `503` either: a broader match of another route
+  or of an Ingress, a separate catch-all for example, then takes its requests
+  without the filter.
+- **Two routes with the same match to the same Service no longer share it**
+  when only one of them carries the filter: they answer differently, so the
+  older route keeps the match and the newer one reads `Accepted: False` /
+  `RouteCollision`.
+- **A header match of another route can stop being served** where it overlaps
+  such a rule, for the same reason: while both went to one Service, which of
+  them Sōzu served made no difference. Now a header match the filtered rule's
+  match outranks (`/a` with a header, beside a filtered `/a/b`) is skipped on
+  that hostname where Sōzu cannot keep the two in order, whichever route is
+  older, or it would forward requests the filter covers. Its route stays
+  `Accepted` and gets a `HeaderMatchOutranksRoute` Warning Event
+  (`HeaderMatchOverlap` when the filtered match is a header match too).
+
+Before upgrading, list the HTTPRoutes concerned:
+
+```sh
+kubectl get httproutes -A -o json | jq -r '.items[]
+  | select(any(.spec.rules[]?;
+      any(.filters[]?, .backendRefs[]?.filters[]?; .type == "ExtensionRef")))
+  | "\(.metadata.namespace)/\(.metadata.name)"'
+```
+
+On each, remove the filter where the rule may be served without it, or enforce
+it elsewhere (in the application, or a proxy in front of it) and then remove
+it. `RequestMirror` is unchanged: reported, and the rule served without it.
+
+The IR and the shadow format are unchanged. A downgraded controller serves
+those rules without the filter again on its first reconcile.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The
@@ -86,7 +148,7 @@ may notice on the first reconcile after the upgrade:
     namespace's included, so one `UNAVAILABLE` match — a Service missing for a
     moment — takes every rule of an older route offline there while a higher
     match meets it. When refusals keep bringing back matches that unsettle
-    others, after three rounds every route answering `UNAVAILABLE` on that
+    others, after three rounds every GRPCRoute answering `UNAVAILABLE` on that
     hostname is refused there, including ones nothing skipped. A route
     refused on a hostname this way no longer counts in its listener's
     `attachedRoutes`, and drops each `AnsweredUnavailable` Event whose
@@ -411,9 +473,11 @@ kubectl get httproute -A -o json | jq -r '
 - **A route that loses a key to a redirect** reads `<redirect>` as the
   winner of its `RouteCollision`, also when that redirect carries a cluster
   (an Ingress's HTTPS redirect used to be named by its cluster).
-- **Unchanged:** `RequestMirror` and `ExtensionRef` on a backendRef are still
-  reported and the rule served without them, as on a rule, and so is a
-  `URLRewrite` `ReplacePrefixMatch`. A rule with several backendRefs is still
+- **Unchanged:** a `RequestMirror` on a backendRef is still reported and the
+  rule served without it, as on a rule, and so is a `URLRewrite`
+  `ReplacePrefixMatch` (an `ExtensionRef` is
+  [answered `503`](#an-httproute-rule-with-an-extensionref-filter-answers-503)
+  on either). A rule with several backendRefs is still
   not programmed, reported in `ResolvedRefs` alone; filters on any of them are
   now reported as well.
 

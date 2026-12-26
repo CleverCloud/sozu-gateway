@@ -110,7 +110,15 @@ pub(crate) fn port_cluster(cluster_id: &str) -> &str {
 /// dot-separated parts: a Service cluster id has at least three
 /// (`namespace.service.port`, each a DNS label without a dot), so no Service
 /// port ever spells it.
+///
+/// An HTTPRoute rule with an `ExtensionRef` is sent there too.
 pub(crate) const UNAVAILABLE_CLUSTER: &str = "sozu-gateway.unavailable";
+
+/// Why a rule with an `ExtensionRef` is answered `UNAVAILABLE`, on either
+/// route kind.
+pub(super) const EXTENSION_REF_CAUSE: &str =
+    "it carries an ExtensionRef filter, which this controller does not resolve and the Gateway \
+     API forbids skipping";
 
 /// One path segment of a gRPC request, `service` or `method`: any bytes but
 /// `/`, as bytes, since Sōzu matches with `regex::bytes`.
@@ -243,7 +251,7 @@ fn shapes_meet(a: &MethodShape, b: &MethodShape, regexes: &mut HeaderRegexes) ->
 }
 
 /// The id of [`UNAVAILABLE_CLUSTER`], declared once among the clusters.
-fn unavailable_cluster(clusters: &mut BTreeMap<String, ir::Cluster>) -> String {
+pub(super) fn unavailable_cluster(clusters: &mut BTreeMap<String, ir::Cluster>) -> String {
     clusters
         .entry(UNAVAILABLE_CLUSTER.to_string())
         .or_insert_with(|| ir::Cluster {
@@ -431,10 +439,7 @@ pub(super) fn attach_rule(
         (true, _) => (
             unavailable_cluster(clusters),
             ir::FrontendFilters::default(),
-            Some(
-                "it carries an ExtensionRef filter, which this controller does not resolve \
-                 and the Gateway API forbids skipping",
-            ),
+            Some(EXTENSION_REF_CAUSE),
         ),
         (false, None) => (
             unavailable_cluster(clusters),
@@ -726,7 +731,7 @@ fn resolve_refs(
 
 /// What a match refusal says of the match, without what it leaves of the
 /// rule, each tenant-chosen piece clipped.
-fn refused_match(problem: &Problem) -> String {
+pub(super) fn refused_match(problem: &Problem) -> String {
     match problem {
         Problem::GrpcMethodMatchRefused { method, reason } => format!(
             "gRPC method match {:?}: {}",
@@ -738,23 +743,31 @@ fn refused_match(problem: &Problem) -> String {
             crate::clip(header, crate::MESSAGE_PIECE),
             crate::clip(reason, 2 * crate::MESSAGE_PIECE)
         ),
+        Problem::QueryMatchUnsupported => {
+            "query parameter matches are not supported by Sōzu".to_string()
+        }
+        Problem::UnknownMatchValue { field } => format!(
+            "match {field} holds a value this controller build does not know (its Gateway API \
+             CRDs are newer than the types it was generated against)"
+        ),
         other => other.to_string(),
     }
 }
 
-/// Once every rule of one GRPCRoute parent is attached from `before` on: a
-/// parent refused ([`ParentOutcome::refused`]) programs nothing, and none of
-/// its matches is answered `UNAVAILABLE` either. Every rule of it is then
-/// listed as dropped whole, each with the refusals that took the parent, so
-/// the parent reads `Accepted: False` / `UnsupportedValue` and counts toward
-/// no listener's `attachedRoutes`: listing only the rule whose match was
-/// refused would leave it `Accepted` beside `PartiallyInvalid` while it
-/// serves nothing. What a rule was already dropped for stays among its
-/// reasons, a value this build does not know included.
+/// Once every rule of one HTTPRoute or GRPCRoute parent is attached from
+/// `before` on: a parent refused ([`ParentOutcome::refused`]) programs
+/// nothing, and none of its matches is answered `UNAVAILABLE` either. Every
+/// rule of it is then listed as dropped whole, each with the refusals that
+/// took the parent, so the parent reads `Accepted: False` /
+/// `UnsupportedValue` and counts toward no listener's `attachedRoutes`:
+/// listing only the rule whose match was refused would leave it `Accepted`
+/// beside `PartiallyInvalid` while it serves nothing. What a rule was already
+/// dropped for stays among its reasons, a value this build does not know
+/// included. `rule_names` holds the `name` of every rule, in order.
 pub(super) fn settle_parent(
     frontends: &mut Vec<SourcedFrontend>,
     before: usize,
-    rules: &[GrpcRouteRules],
+    rule_names: impl Iterator<Item = Option<String>>,
     outcome: &mut ParentOutcome,
 ) {
     if !outcome.refused {
@@ -771,10 +784,9 @@ pub(super) fn settle_parent(
         .cloned()
         .collect();
     let earlier = std::mem::take(&mut outcome.dropped_rules);
-    outcome.dropped_rules = rules
-        .iter()
+    outcome.dropped_rules = rule_names
         .enumerate()
-        .map(|(index, rule)| {
+        .map(|(index, name)| {
             let before = earlier.iter().find(|dropped| dropped.index == index);
             let mut problems = before.map(|d| d.problems.clone()).unwrap_or_default();
             for refusal in &refusals {
@@ -784,7 +796,7 @@ pub(super) fn settle_parent(
             }
             DroppedRule {
                 index,
-                name: rule.name.clone(),
+                name,
                 matches: None,
                 problems,
                 unknown_value: before.is_some_and(|d| d.unknown_value),

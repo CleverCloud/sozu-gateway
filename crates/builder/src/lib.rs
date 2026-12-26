@@ -814,18 +814,19 @@ pub enum Problem {
         method: String,
         reason: String,
     },
-    /// A GRPCRoute rule nothing can serve as asked: none of its backendRefs
-    /// can be served (a missing Service or port, a kind other than Service, a
-    /// cross-namespace reference no ReferenceGrant allows, a weighted split
-    /// or a drain Sōzu cannot express, none at all), or it carries an
-    /// `ExtensionRef` filter, which this controller does not resolve and the
-    /// Gateway API forbids skipping. Its matches are kept and sent to a
+    /// A rule nothing can serve as asked: an HTTPRoute or GRPCRoute one that
+    /// carries an `ExtensionRef` filter, on itself or on any backendRef, which
+    /// this controller does not resolve and the Gateway API forbids skipping,
+    /// or a GRPCRoute one none of whose backendRefs can be served (a missing
+    /// Service or port, a kind other than Service, a cross-namespace reference
+    /// no ReferenceGrant allows, a weighted split or a drain Sōzu cannot
+    /// express, none at all). Its matches are kept and sent to a
     /// cluster without backends, which Sōzu answers itself with `503`, read
     /// by a gRPC client as `UNAVAILABLE` — what the GRPCRoute API asks for a
     /// call to an invalid backend — rather than dropped, which would hand
-    /// those calls to another rule. The cause is reported beside it. Where
-    /// Sōzu could not keep such a match in the GRPCRoute order, the route is
-    /// refused on that hostname instead
+    /// those calls to another rule. The cause is reported beside it. Where a
+    /// pass over the hostname would skip such a match (a plain GRPCRoute one,
+    /// or a header match of either kind), the route is refused there instead
     /// ([`Problem::UnavailableMatchUnordered`]), and where such a match
     /// cannot be programmed at all, everywhere
     /// ([`Problem::UnavailableMatchRefused`]). Reported once per cause: a
@@ -860,30 +861,32 @@ pub enum Problem {
         route: String,
         reason: &'static str,
     },
-    /// A GRPCRoute match answered `UNAVAILABLE` ([`Problem::AnsweredUnavailable`])
-    /// that Sōzu would not keep in the GRPCRoute order on `hostname`: a match
+    /// A match answered `UNAVAILABLE` ([`Problem::AnsweredUnavailable`]) that
+    /// Sōzu would not keep in the Gateway API order on `hostname` (a plain
+    /// GRPCRoute match, or a header match of either route kind): a match
     /// to a backend would be skipped there (`cause`, what that skip reads).
     /// Skipping this one would hand the calls it answers to a broader match,
-    /// which the GRPCRoute API forbids for an invalid backend or an
-    /// unresolved filter, so the route is not served on that hostname at all
-    /// (`Accepted: False`, `UnsupportedValue`), its other rules there
+    /// which the Gateway API forbids for a GRPCRoute's invalid backend and
+    /// for an unresolved filter, so the route is not served on that hostname
+    /// at all (`Accepted: False`, `UnsupportedValue`), its other rules there
     /// included.
     UnavailableMatchUnordered {
         hostname: String,
         cause: String,
     },
-    /// A match of a GRPCRoute rule answered `UNAVAILABLE`
+    /// A match of a rule answered `UNAVAILABLE`
     /// ([`Problem::AnsweredUnavailable`], `cause`) that cannot be programmed
-    /// at all (`refusal`): a header match on a method named alone or a
-    /// `RegularExpression`, which Sōzu would serve above the higher matches
-    /// of its hostname, or a header or method match Sōzu cannot hold. On a
+    /// at all (`refusal`): on a GRPCRoute, a header match on a method named
+    /// alone or a `RegularExpression`, which Sōzu would serve above the higher
+    /// matches of its hostname; on either kind, a match Sōzu cannot hold (a
+    /// header or method match, a path regex, an HTTPRoute query match). On a
     /// rule to a backend such a match is skipped and the rule's other matches
     /// program; this one would then hand the calls it answers to a broader
-    /// match, of this route or another, which the GRPCRoute API forbids for an
-    /// invalid backend or an unresolved filter. So nothing of the route is
-    /// programmed on that parent, every rule of it listed as dropped
-    /// (`Accepted: False`, `UnsupportedValue`), and it holds no hostname
-    /// there.
+    /// match, of this route or another, which the Gateway API forbids for a
+    /// GRPCRoute's invalid backend and for an unresolved filter. So nothing of
+    /// the route is programmed on that parent, every rule of it listed as
+    /// dropped (`Accepted: False`, `UnsupportedValue`), and it holds no
+    /// hostname there.
     UnavailableMatchRefused {
         cause: &'static str,
         /// The match and why it cannot be programmed.
@@ -1641,7 +1644,7 @@ impl std::fmt::Display for Unbounded<'_> {
             Problem::UnavailableMatchUnordered { hostname, cause } => write!(
                 f,
                 "this route is not served on {}: a match it answers UNAVAILABLE cannot be kept \
-                 in the GRPCRoute order there, and skipping it would hand its calls to a \
+                 in the Gateway API order there, and skipping it would hand its calls to a \
                  broader match ({})",
                 clip(hostname, MESSAGE_PIECE),
                 clip(cause, 3 * MESSAGE_PIECE)
@@ -3063,9 +3066,9 @@ pub(crate) struct SourcedFrontend {
     /// The GRPCRoute method match it compiles, which the GRPCRoute order
     /// weighs; `None` for every other kind.
     pub(crate) grpc: Option<gateway::grpc::MethodShape>,
-    /// Why its GRPCRoute rule is answered `UNAVAILABLE`, the `cause` of the
-    /// [`Problem::AnsweredUnavailable`] its parent reports; `None` for a
-    /// frontend to a backend, and for every other kind.
+    /// Why its HTTPRoute or GRPCRoute rule is answered `UNAVAILABLE`, the
+    /// `cause` of the [`Problem::AnsweredUnavailable`] its parent reports;
+    /// `None` for a frontend to a backend or a redirect.
     pub(crate) unavailable: Option<&'static str>,
 }
 
@@ -3323,15 +3326,23 @@ struct Arbitrated {
 
 /// Rounds of [`arbitrate_frontends`] that refuse exactly the routes whose
 /// `UNAVAILABLE` match the round skipped; past them, a hostname where the
-/// last round still skipped one has every route answering `UNAVAILABLE` there
-/// refused.
+/// last round still skipped one has every route refused that answers
+/// `UNAVAILABLE` there on a match a round can skip ([`skippable`]).
 const EXACT_REFUSAL_ROUNDS: usize = 3;
 
 /// Whether a frontend is answered by Sōzu itself with `503`, `UNAVAILABLE` to
-/// a gRPC client: a GRPCRoute rule nothing can serve as asked
+/// a gRPC client: an HTTPRoute or GRPCRoute rule nothing can serve as asked
 /// ([`gateway::grpc::UNAVAILABLE_CLUSTER`]).
 fn answers_unavailable(f: &ir::Frontend) -> bool {
     f.cluster_id.as_deref() == Some(gateway::grpc::UNAVAILABLE_CLUSTER)
+}
+
+/// Whether a round of [`arbitrate_frontends`] can skip this frontend: a header
+/// match ([`lift_header_matches`]) or a GRPCRoute match
+/// ([`gateway::grpc::settle_plain_order`]). No pass orders the plain matches
+/// of an HTTPRoute, so refusing one would settle nothing.
+fn skippable(sf: &SourcedFrontend) -> bool {
+    !sf.frontend.header_matches.is_empty() || sf.grpc.is_some()
 }
 
 /// The route parent `source` names, `route_at` indexing `routes` by kind,
@@ -3373,21 +3384,23 @@ fn route_parent<'a>(
 /// Accepted, like every other skipped match: its calls go to whatever else
 /// matches them, and it is reported. Only a collision takes `Accepted` away.
 ///
-/// Except for a GRPCRoute match answered `UNAVAILABLE` ([`answers_unavailable`]):
-/// the GRPCRoute API forbids handing the calls of an invalid backend or of an
-/// unresolved filter to another rule, which skipping it would do. Its route
-/// (the parent that produced it) is refused on that hostname instead, every
-/// rule of it there (`Accepted: False`, `UnsupportedValue`,
+/// Except for a match answered `UNAVAILABLE` ([`answers_unavailable`]): the
+/// Gateway API forbids handing the calls of a GRPCRoute's invalid backend, or
+/// of an unresolved filter, to another rule, which skipping it would do. Its
+/// route (the parent that produced it) is refused on that hostname instead,
+/// every rule of it there (`Accepted: False`, `UnsupportedValue`,
 /// [`Problem::UnavailableMatchUnordered`]), and the hostname is settled again
 /// without it — from the start, since a refused route's matches may have
 /// held a key, skipped a match or stood in for a copy — until no such match
 /// is skipped. Each round refuses at least one route more, the routes it
 /// skipped for one that is then refused come back, and so a refusal can
 /// bring about another: past [`EXACT_REFUSAL_ROUNDS`], a hostname where one
-/// still does has every route answering `UNAVAILABLE` there refused, which
-/// leaves it none, so one more round settles. Hostnames never affect each
-/// other (a Sōzu route key names its listener and hostname), so the others
-/// come out of every round as they went in.
+/// still does has every route refused that answers `UNAVAILABLE` there on a
+/// match a round can skip ([`skippable`]: an HTTPRoute answering on plain
+/// matches alone stays), which leaves none to skip, so one more round
+/// settles. Hostnames never affect each other (a Sōzu route key names its
+/// listener and hostname), so the others come out of every round as they
+/// went in.
 fn arbitrate_frontends(
     frontends: Vec<SourcedFrontend>,
     claims: &BTreeMap<OwnerIdent, OwnerClaim>,
@@ -3432,6 +3445,7 @@ fn arbitrate_frontends(
             for sf in &frontends {
                 let group = group_of(&sf.frontend);
                 if answers_unavailable(&sf.frontend)
+                    && skippable(sf)
                     && unsettled_groups.contains(&group)
                     && !is_refused(&refused, sf)
                 {
@@ -3446,7 +3460,8 @@ fn arbitrate_frontends(
                         cause: format!(
                             "the routes answering UNAVAILABLE on this hostname kept unsettling \
                              one another's order as they were refused, {EXACT_REFUSAL_ROUNDS} \
-                             rounds over; every one of them is refused there"
+                             rounds over; every one of them a match of which could be \
+                             skipped is refused there"
                         ),
                     },
                 );
@@ -5286,7 +5301,7 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
         let claim = owner_claim(&ns, &name, &gateway.metadata);
         owner_claims.insert((GATEWAY_OWNER, ns, name), claim);
     }
-    // What each GRPCRoute parent answers `UNAVAILABLE`, by cause, before
+    // What each route parent answers `UNAVAILABLE`, by cause, before
     // arbitration may take every match of one away.
     let answering: BTreeSet<(FrontendSource, &'static str)> = frontends
         .iter()
@@ -5297,7 +5312,7 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
     // A match either has to skip is reported and leaves the route's
     // conditions as they are: it is skipped on one hostname because of the
     // routes around it, not refused for what it says, so it is no dropped
-    // rule (`PartiallyInvalid`). Only a collision, or a GRPCRoute refused on
+    // rule (`PartiallyInvalid`). Only a collision, or a route refused on
     // a hostname, downgrades `Accepted`.
     let Arbitrated {
         frontends,

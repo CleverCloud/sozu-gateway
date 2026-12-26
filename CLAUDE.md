@@ -396,8 +396,10 @@ instead, every rule of it there (`UnavailableMatchUnordered`, same status), whic
 higher match caused the skip, and the hostname is settled again without it, from collision
 resolution on (`arbitrate_frontends`, which skips all of that when nothing answers `UNAVAILABLE`);
 a refusal can bring back a match it had skipped, which can skip another, so past
-`EXACT_REFUSAL_ROUNDS` (3) a hostname still refusing has every route answering `UNAVAILABLE` there
-refused. Holds are settled at attachment, before arbitration, so a route refused on a hostname
+`EXACT_REFUSAL_ROUNDS` (3) a hostname still refusing has every route refused that answers
+`UNAVAILABLE` there on a match a pass can skip (`skippable`: any GRPCRoute match, a header match of
+either kind, never a plain HTTPRoute match). Holds are settled at attachment, before arbitration, so
+a route refused on a hostname
 there keeps its hostnames held (as a `RouteCollision` loser does); `attachedRoutes` is counted at
 attachment too, then uncounted for every parent arbitration takes `Accepted` away from
 (`GatewayBuildResults::attachments`), collision losers included, as the Gateway API counts only
@@ -438,7 +440,11 @@ that is no RFC 9110 token (a `remove` name is never written, and the CRD leaves 
 writes the edit as given and keeps the framing it received, so a response `Content-Length`
 desynchronises the client connection and a request one smuggles the body to the backend as a
 request (measured, `framing-headers_sozu-2.3.7_*`). Unsupported
-sub-fields (`RequestMirror`, for example) are reported, never half-applied. The filters of a
+sub-fields (`RequestMirror`, for example) are reported, never half-applied. An `ExtensionRef`, on
+the rule or on any backendRef, is never skipped either: the rule never forwards, its matches go to
+`sozu-gateway.unavailable` through the GRPCRoute machinery above (`grpc::settle_parent` and
+`arbitrate_frontends` included, `ResolvedRefs: False` / `InvalidKind`), but no pass orders plain
+HTTPRoute matches for it: which of two overlapping ones Sōzu serves stays #80's. The filters of a
 rule's **only `backendRef`** are that rule's, run after its own and checked with them
 (`gateway::parse_filters`, one `URLRewrite` across both levels, the same header checks): a
 header a later filter `set`s or `remove`s drops the values earlier ones appended
