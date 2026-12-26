@@ -4,6 +4,28 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## Hostnames served with Sōzu's default certificate are reported
+
+A Gateway HTTPS listener without a `hostname` takes every hostname a route
+brings, but its certificates answer only for the names they carry. For any
+other name Sōzu completes the handshake with its built-in default certificate,
+which clients refuse, and nothing said so. Such an HTTPRoute or GRPCRoute now
+gets a `DefaultCertificateServed` Warning Event naming the listener and the
+first few hostnames, and the same text in the message of its `Accepted: True`
+condition.
+
+Nothing is routed differently: those names are still served, the route stays
+accepted and still counts in `attachedRoutes`. To clear the report, add a
+certificate naming the hostname to the listener, or to another one on the same
+port, or remove the hostname from the route. A certificate counts when it is
+registered at the same Sōzu listener for that exact name or for a `*.` one
+label above it. A wildcard hostname (`*.example.com`) is reported unless a
+certificate is registered for that wildcard, even when names under it have
+certificates of their own: the others get the default one. A route without
+hostnames is not reported.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The

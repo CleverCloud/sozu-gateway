@@ -1485,7 +1485,8 @@ fn route_parents(
                         .iter()
                         .copied()
                         .filter(|problem| match problem {
-                            Problem::L4RouteConflict { .. } => true,
+                            Problem::L4RouteConflict { .. }
+                            | Problem::DefaultCertificateServed { .. } => true,
                             Problem::RetryUnsupported { gap } => !gap.skips_rule(),
                             _ => false,
                         })
@@ -2878,6 +2879,45 @@ mod tests {
         assert_eq!(refs.status, "False");
         assert_eq!(refs.reason, "BackendNotFound");
         assert!(refs.message.contains("missing-backend"));
+    }
+
+    /// A name served with Sōzu's default certificate leaves the route accepted,
+    /// and stays in the `Accepted: True` message, where it outlives the
+    /// one-shot Warning Event, until a certificate covers it.
+    #[test]
+    fn a_name_served_with_the_default_certificate_stays_in_the_accepted_message() {
+        let controller = "sozu.io/gateway-controller";
+        let mut uncovered = parent(None, true);
+        uncovered.problems.push(Problem::DefaultCertificateServed {
+            hostnames: vec!["uncovered.example.org".into()],
+            listener: "https".into(),
+        });
+        let mut r = route(vec![uncovered]);
+        let first = route_parents(controller, &r, &[], Some(3), &GatewayScope::default());
+        let accepted = typed(&first[0].conditions[0]);
+        assert_eq!(
+            (accepted.status.as_str(), accepted.reason.as_str()),
+            ("True", "Accepted")
+        );
+        assert!(
+            accepted.message.contains("\"uncovered.example.org\"")
+                && accepted.message.contains("default certificate"),
+            "{}",
+            accepted.message
+        );
+        assert_eq!(typed(&first[0].conditions[1]).status, "True");
+        assert_eq!(
+            route_parents(controller, &r, &first, Some(3), &GatewayScope::default()),
+            first,
+            "a second pass is a no-op"
+        );
+
+        r.parents[0].problems.clear();
+        let covered = route_parents(controller, &r, &first, Some(3), &GatewayScope::default());
+        assert_eq!(
+            covered[0].conditions[0]["message"],
+            "Route accepted by sozu-gateway"
+        );
     }
 
     #[test]

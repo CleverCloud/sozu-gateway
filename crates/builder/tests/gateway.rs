@@ -2355,6 +2355,162 @@ fn deep_names_are_looked_up_among_many_registered_names_quickly() {
     assert_eq!(tls_hostnames(&out).len(), 17);
 }
 
+fn default_certificate(hostnames: &[&str], listener: &str) -> Problem {
+    Problem::DefaultCertificateServed {
+        hostnames: hostnames.iter().map(|h| h.to_string()).collect(),
+        listener: listener.to_string(),
+    }
+}
+
+/// An HTTPS listener without a hostname takes every name a route brings, but
+/// its certificate is registered under its SANs alone (`app.example.com`
+/// here): Sōzu answers the other names with its default certificate. They stay
+/// served, the route accepted and counted, and the route is told, once per
+/// listener, wildcards included. Repeating a name does not repeat it there.
+#[test]
+fn names_served_with_the_default_certificate_are_reported() {
+    let out = build_https(
+        &BuildConfig::default(),
+        vec![https_listener("any", 443, None)],
+        route_on_section(
+            "any",
+            &[
+                "app.example.com",
+                "uncovered.example.org",
+                "*.example.com",
+                "uncovered.example.org",
+            ],
+        ),
+        vec![],
+        CERT_A,
+    );
+    assert!(tls_hostnames(&out).contains(&"uncovered.example.org"));
+    assert!(tls_hostnames(&out).contains(&"*.example.com"));
+    let parent = &out.routes[0].parents[0];
+    assert!(parent.accepted, "{}", parent.accepted_reason);
+    assert_eq!(out.gateways[0].listeners[0].attached_routes, 1);
+    assert_eq!(
+        parent.problems,
+        [default_certificate(
+            &["uncovered.example.org", "*.example.com"],
+            "any"
+        )]
+    );
+}
+
+/// What Sōzu's SNI lookup selects at that Sōzu listener decides, wherever the
+/// certificate comes from: a sibling listener's hostname covers a name, and so
+/// does a SAN one label above it. A bare `*` SAN answers for a single label
+/// only (`cert_gateway.pem` names `*`, `*.org` and `*.wildcard.org`). A route
+/// without hostnames names nothing to check.
+#[test]
+fn names_a_certificate_covers_are_not_reported_on_a_listener_without_hostname() {
+    const CERT_SANS: &str = include_str!("fixtures/cert_gateway.pem");
+    for (hostnames, crt, uncovered) in [
+        (&["app.example.com"][..], CERT_A, &[][..]),
+        (&["deep.sibling.example.net"], CERT_A, &[]),
+        (&[], CERT_A, &[]),
+        (
+            &["example.org", "a.wildcard.org", "intranet"],
+            CERT_SANS,
+            &[],
+        ),
+        (
+            &["a.b.wildcard.org", "app.example.com"],
+            CERT_SANS,
+            &["a.b.wildcard.org", "app.example.com"],
+        ),
+    ] {
+        let out = build_https(
+            &BuildConfig::default(),
+            vec![
+                https_listener("any", 443, None),
+                https_listener("sibling", 443, Some("*.sibling.example.net")),
+            ],
+            route_on_section("any", hostnames),
+            vec![],
+            crt,
+        );
+        let expected: Vec<Problem> = (!uncovered.is_empty())
+            .then(|| default_certificate(uncovered, "any"))
+            .into_iter()
+            .collect();
+        assert_eq!(out.routes[0].parents[0].problems, expected, "{hostnames:?}");
+        assert_eq!(tls_hostnames(&out).len(), hostnames.len().max(1));
+    }
+}
+
+/// Nothing is served with the default certificate where nothing is served:
+/// over plain HTTP, on a listener whose certificate did not load, for a route
+/// whose backend does not exist, or for a name Sōzu cannot parse, which is
+/// reported as such.
+#[test]
+fn names_not_served_over_https_are_not_reported_with_the_default_certificate() {
+    let reported = |out: &sozu_gw_builder::BuildOutput| {
+        out.routes[0].parents[0]
+            .problems
+            .iter()
+            .any(|p| p.reason() == "DefaultCertificateServed")
+    };
+    let https = || vec![https_listener("any", 443, None)];
+    let uncovered = || route_on_section("any", &["uncovered.example.org"]);
+    let cfg = BuildConfig::default();
+
+    let http = json!({ "name": "any", "protocol": "HTTP", "port": 80 });
+    assert!(!reported(&build_https(
+        &cfg,
+        vec![http],
+        uncovered(),
+        vec![],
+        CERT_A
+    )));
+
+    let mut inputs = https_inputs(https(), vec![uncovered()], vec![], CERT_A);
+    assert!(reported(&build(&cfg, &inputs)));
+    inputs.services.clear();
+    assert!(!reported(&build(&cfg, &inputs)));
+
+    let mut inputs = https_inputs(https(), vec![uncovered()], vec![], CERT_A);
+    inputs.secrets.clear();
+    assert!(!reported(&build(&cfg, &inputs)));
+
+    let out = build_https(
+        &cfg,
+        https(),
+        route_on_section("any", &["app.example.com", "xn--a.example.com"]),
+        vec![],
+        CERT_A,
+    );
+    assert_eq!(tls_hostnames(&out), ["app.example.com"]);
+    assert!(!reported(&out), "{:?}", out.routes[0].parents[0].problems);
+}
+
+/// The message lists a few names and counts the others, and fits an Event
+/// note uncut whatever their length, its advice included.
+#[test]
+fn the_default_certificate_message_is_bounded() {
+    let short = default_certificate(&["a.example.org", "b.example.org"], "any").to_string();
+    assert!(
+        short.contains(r#"for "a.example.org", "b.example.org": still served"#),
+        "{short}"
+    );
+    assert!(!short.contains("wildcard"), "{short}");
+
+    let long: Vec<String> = (0..16)
+        .map(|i| format!("*.n{i}.{}", "x".repeat(245)))
+        .collect();
+    let long: Vec<&str> = long.iter().map(String::as_str).collect();
+    let note = default_certificate(&long, &"l".repeat(253)).to_string();
+    assert!(note.len() <= 900, "{} bytes", note.len());
+    assert!(
+        note.contains("\"*.n2.x") && !note.contains("*.n3."),
+        "{note}"
+    );
+    assert!(note.contains(" and 13 more"), "{note}");
+    assert!(note.contains("under a wildcard"), "{note}");
+    assert!(note.ends_with("to the listener"), "{note}");
+}
+
 fn inputs_with(route: HttpRoute) -> Inputs {
     Inputs {
         gateway_classes: arcs(vec![gateway_class("sozu.io/gateway-controller")]),
