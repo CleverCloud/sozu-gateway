@@ -4,6 +4,23 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## Warning Events no longer hold routing back
+
+The Warning Events that report problems on Ingresses, Gateways, routes and
+ListenerSets used to be published one by one before each push to Sōzu. An
+object with thousands of problems, or an apiserver slow to take Events or
+refusing them for a while (each call was then retried for minutes), kept every
+routing change of the instance waiting, endpoint withdrawals included. They are
+now published beside the reconcile, which never waits for them. Nothing to
+configure; what you may notice:
+
+- **An Event can appear a little after the routing change it goes with**, and a
+  problem that comes and goes while the publisher is busy may get none: only
+  the problems of the latest pass are published.
+- **Each publication has 5 seconds** and is not retried on the spot.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The

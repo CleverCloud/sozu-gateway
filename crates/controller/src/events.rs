@@ -16,6 +16,13 @@
 //! control.) A problem that clears and later reappears re-publishes: that is
 //! a new occurrence, users should see it again.
 //!
+//! **Off the reconcile path:** a tenant sets how many problems there are and
+//! the apiserver how long each publication takes, so a pass only hands its
+//! problems over and goes on to Sōzu. A task of its own publishes them, one
+//! at a time and each under a deadline. It keeps the latest hand-over only: a
+//! newer pass takes the place of one not yet published. At shutdown the task
+//! stops where it is; the next start publishes every standing problem again.
+//!
 //! **Best-effort:** like status writes, a publish failure is logged and
 //! swallowed — events can never break routing.
 //!
@@ -26,12 +33,14 @@
 //! Every problem now has one: layer-4 routing is a TCPRoute or a UDPRoute, not
 //! an entry in a cluster-global map with nobody to describe.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::time::Duration;
 
 use k8s_openapi::api::core::v1::ObjectReference;
 use kube::runtime::events::{Event, EventType, Recorder, Reporter};
 use kube::Client;
 use sozu_gw_builder::{BuildOutput, ListenerSetResult, Problem};
+use tokio::sync::watch;
 use tracing::debug;
 
 const GW_API_VERSION: &str = "gateway.networking.k8s.io/v1";
@@ -74,56 +83,132 @@ type Rendered = (String, String);
 /// lost for good. Notes are clipped on a character boundary instead.
 const EVENT_NOTE_MAX: usize = 1024;
 
-/// Publisher with the memory of the previous pass (the spam control).
+/// The longest one publication may take, connecting included. An apiserver
+/// slower than this gives the turn to the next Event.
+const PUBLICATION_DEADLINE: Duration = Duration::from_secs(5);
+
+/// One problem on its owner: what one Event tells.
+type Told = (Owner, Rendered);
+
+/// The reconcile loop's side of the publisher: where a pass leaves its
+/// problems.
 pub struct ProblemEvents {
-    recorder: Recorder,
-    seen: BTreeMap<Owner, BTreeSet<Rendered>>,
+    latest: watch::Sender<ProblemMap>,
 }
 
 impl ProblemEvents {
-    pub fn new(client: Client) -> Self {
+    /// Start the publisher task. It ends when this handle is dropped.
+    pub fn spawn(client: Client) -> Self {
+        let (latest, handed_over) = watch::channel(ProblemMap::new());
+        tokio::spawn(Publisher::new(client).run(handed_over));
+        Self { latest }
+    }
+
+    /// Hand the problems of a pass to the publisher, in place of an earlier
+    /// pass it has not taken yet. Never waits, whatever the publisher is
+    /// doing. The ListenerSet refusals are answered apart from the build
+    /// (`status::answer_listener_sets_then_scope`).
+    pub fn hand_over(&self, out: &BuildOutput, listener_sets: &[ListenerSetResult]) {
+        let mut problems = collect_problems(out);
+        add_listener_set_problems(&mut problems, listener_sets);
+        self.latest.send_replace(problems);
+    }
+}
+
+/// The publisher task, with the memory of what it published (the spam
+/// control).
+struct Publisher {
+    recorder: Recorder,
+    /// The problems standing in the last pass taken.
+    wanted: BTreeSet<Told>,
+    /// Those of them already published.
+    shown: BTreeSet<Told>,
+    /// Those of them still to publish. A newer pass adds its new problems
+    /// behind the ones already waiting, so an object whose problems change on
+    /// every pass cannot keep the others from their turn.
+    waiting: VecDeque<Told>,
+}
+
+impl Publisher {
+    fn new(client: Client) -> Self {
         let reporter = Reporter {
             controller: "sozu-gateway-controller".into(),
             instance: None,
         };
         Self {
             recorder: Recorder::new(client, reporter),
-            seen: BTreeMap::new(),
+            wanted: BTreeSet::new(),
+            shown: BTreeSet::new(),
+            waiting: VecDeque::new(),
         }
     }
 
-    /// Publish a Warning Event for every problem that is new since the
-    /// previous pass, then remember the current pass as the baseline. The
-    /// ListenerSet refusals are answered apart from the build
-    /// (`status::answer_listener_sets_then_scope`).
-    pub async fn publish_new(&mut self, out: &BuildOutput, listener_sets: &[ListenerSetResult]) {
-        let mut desired = collect_problems(out);
-        add_listener_set_problems(&mut desired, listener_sets);
-        for (owner, problems) in &desired {
-            let previously = self.seen.get(owner);
-            for (reason, note) in problems {
-                if previously.is_some_and(|seen| seen.contains(&(reason.clone(), note.clone()))) {
-                    continue;
-                }
-                let event = Event {
-                    type_: EventType::Warning,
-                    reason: reason.clone(),
-                    note: Some(note.clone()),
-                    action: "Reconcile".into(),
-                    secondary: None,
-                };
-                if let Err(e) = self.recorder.publish(&event, &owner.reference()).await {
-                    debug!(
-                        kind = owner.kind,
-                        namespace = %owner.namespace,
-                        name = %owner.name,
-                        error = %e,
-                        "failed to publish problem event (best-effort; needs events.k8s.io create/patch RBAC)"
-                    );
-                }
-            }
+    async fn run(mut self, mut latest: watch::Receiver<ProblemMap>) {
+        while latest.changed().await.is_ok() {
+            let problems = latest.borrow_and_update().clone();
+            self.take_pass(problems);
+            self.publish_waiting(&latest).await;
         }
-        self.seen = desired;
+    }
+
+    /// Make `problems` the ones to tell: forget those that cleared, so they
+    /// are told again if they come back, and queue the new ones.
+    fn take_pass(&mut self, problems: ProblemMap) {
+        self.wanted = problems
+            .into_iter()
+            .flat_map(|(owner, rendered)| {
+                rendered
+                    .into_iter()
+                    .map(move |problem| (owner.clone(), problem))
+            })
+            .collect();
+        self.shown.retain(|told| self.wanted.contains(told));
+        self.waiting.retain(|told| self.wanted.contains(told));
+        let queued: BTreeSet<&Told> = self.waiting.iter().collect();
+        let new: Vec<Told> = self
+            .wanted
+            .iter()
+            .filter(|told| !self.shown.contains(*told) && !queued.contains(told))
+            .cloned()
+            .collect();
+        self.waiting.extend(new);
+    }
+
+    /// Publish a Warning Event for each problem waiting, until none is left, a
+    /// newer pass was handed over or the controller stops.
+    async fn publish_waiting(&mut self, latest: &watch::Receiver<ProblemMap>) {
+        while !latest.has_changed().unwrap_or(true) {
+            let Some(told) = self.waiting.pop_front() else {
+                break;
+            };
+            if let Err(error) = self.publish(&told).await {
+                let (owner, _) = &told;
+                debug!(
+                    kind = owner.kind,
+                    namespace = %owner.namespace,
+                    name = %owner.name,
+                    error,
+                    "failed to publish problem event (best-effort; needs events.k8s.io create/patch RBAC)"
+                );
+            }
+            self.shown.insert(told);
+        }
+    }
+
+    async fn publish(&self, (owner, (reason, note)): &Told) -> Result<(), String> {
+        let event = Event {
+            type_: EventType::Warning,
+            reason: reason.clone(),
+            note: Some(note.clone()),
+            action: "Reconcile".into(),
+            secondary: None,
+        };
+        let reference = owner.reference();
+        let publication = self.recorder.publish(&event, &reference);
+        match tokio::time::timeout(PUBLICATION_DEADLINE, publication).await {
+            Ok(published) => published.map_err(|e| e.to_string()),
+            Err(_) => Err(format!("no answer within {PUBLICATION_DEADLINE:?}")),
+        }
     }
 }
 
@@ -208,8 +293,11 @@ fn add_listener_set_problems(map: &mut ProblemMap, listener_sets: &[ListenerSetR
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http_body_util::BodyExt;
+    use kube::client::Body;
     use sozu_gw_builder::{ClaimedName, IngressResult};
     use std::sync::Arc;
+    use tokio::sync::mpsc;
 
     fn out_with_ingress_problem(service: &str) -> BuildOutput {
         BuildOutput {
@@ -453,23 +541,174 @@ mod tests {
         assert!(collect_problems(&out).is_empty());
     }
 
-    /// The diff-not-flood contract: an unchanged problem set must publish
-    /// nothing on the next pass; a new problem must publish exactly itself.
-    /// Exercised through the pure map + the `seen` baseline the way
-    /// `publish_new` consumes them.
-    #[test]
-    fn only_new_problems_survive_the_baseline_diff() {
-        let pass1 = collect_problems(&out_with_ingress_problem("demo/web"));
-        // Same problems next pass: everything is filtered by the baseline.
-        let pass2 = collect_problems(&out_with_ingress_problem("demo/web"));
-        for (owner, problems) in &pass2 {
-            let seen = pass1.get(owner).expect("same owner");
-            assert!(problems.iter().all(|p| seen.contains(p)));
+    /// An apiserver answering each Event request as `answer` says: a status, or
+    /// `None` to hold it for good. Every request reaches the receiver as its
+    /// method, the object it is about and its note, before it is answered.
+    fn apiserver(
+        answer: impl Fn(&Post) -> Option<u16> + Clone + Send + 'static,
+    ) -> (Client, mpsc::UnboundedReceiver<Post>) {
+        let (posted, posts) = mpsc::unbounded_channel();
+        let service = tower::service_fn(move |request: http::Request<Body>| {
+            let (answer, posted) = (answer.clone(), posted.clone());
+            async move {
+                let method = request.method().to_string();
+                let body = request.into_body().collect().await.unwrap().to_bytes();
+                let event: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let text = |value: &serde_json::Value| value.as_str().unwrap().to_string();
+                let post = Post {
+                    method,
+                    name: text(&event["regarding"]["name"]),
+                    note: text(&event["note"]),
+                };
+                let code = answer(&post);
+                let _ = posted.send(post);
+                let Some(code) = code else {
+                    return std::future::pending().await;
+                };
+                let body = if code < 300 {
+                    body.to_vec()
+                } else {
+                    serde_json::to_vec(&serde_json::json!({
+                        "apiVersion": "v1", "kind": "Status", "status": "Failure",
+                        "code": code, "reason": "Refused", "message": "refused"
+                    }))
+                    .unwrap()
+                };
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(code)
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+            }
+        });
+        (Client::new(service, "default"), posts)
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    struct Post {
+        method: String,
+        name: String,
+        note: String,
+    }
+
+    /// A build where each Ingress of `demo` misses the Services listed.
+    fn missing(ingresses: &[(&str, &[&str])]) -> BuildOutput {
+        let mut out = out_with_ingress_problem("unused");
+        out.results = ingresses
+            .iter()
+            .map(|(name, services)| IngressResult {
+                namespace: "demo".into(),
+                name: name.to_string(),
+                uid: Some(format!("{name}-uid")),
+                problems: services
+                    .iter()
+                    .map(|service| Problem::ServiceNotFound {
+                        service: service.to_string(),
+                    })
+                    .collect(),
+            })
+            .collect();
+        out
+    }
+
+    /// Let the publisher finish everything it can do. The tests calling it run
+    /// on a paused clock, which moves only once every task is idle.
+    async fn settle() {
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+    }
+
+    fn drain(posts: &mut mpsc::UnboundedReceiver<Post>) -> Vec<String> {
+        std::iter::from_fn(|| posts.try_recv().ok())
+            .map(|post| format!("{}: {}", post.name, post.note))
+            .collect()
+    }
+
+    /// The diff-not-flood contract: an unchanged problem set publishes nothing
+    /// on the next pass, a new problem publishes itself alone, and one that
+    /// comes back after clearing is told again.
+    #[tokio::test(start_paused = true)]
+    async fn only_new_problems_are_published() {
+        let (client, mut posts) = apiserver(|_| Some(201));
+        let events = ProblemEvents::spawn(client);
+        let web = r#"web: backend Service "demo/a" not found"#;
+
+        events.hand_over(&missing(&[("web", &["demo/a"])]), &[]);
+        settle().await;
+        assert_eq!(drain(&mut posts), [web]);
+
+        events.hand_over(&missing(&[("web", &["demo/a"])]), &[]);
+        settle().await;
+        assert_eq!(drain(&mut posts), [""; 0]);
+
+        events.hand_over(&missing(&[("api", &["demo/b"]), ("web", &["demo/a"])]), &[]);
+        settle().await;
+        assert_eq!(
+            drain(&mut posts),
+            [r#"api: backend Service "demo/b" not found"#]
+        );
+
+        events.hand_over(&missing(&[]), &[]);
+        settle().await;
+        events.hand_over(&missing(&[("web", &["demo/a"])]), &[]);
+        settle().await;
+        assert_eq!(drain(&mut posts), [web]);
+    }
+
+    /// An apiserver that never answers costs one deadline per Event, and the
+    /// next one gets its turn.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_publication_is_given_up() {
+        let (client, mut posts) = apiserver(|post| (post.name != "api").then_some(201));
+        let events = ProblemEvents::spawn(client);
+        let started = tokio::time::Instant::now();
+        events.hand_over(&missing(&[("api", &["demo/a"]), ("web", &["demo/a"])]), &[]);
+
+        assert_eq!(posts.recv().await.unwrap().name, "api");
+        assert_eq!(posts.recv().await.unwrap().name, "web");
+        assert_eq!(started.elapsed(), PUBLICATION_DEADLINE);
+    }
+
+    /// Passes handed over while a publication is held cost nothing: only the
+    /// latest is published, and the problems it no longer has are not.
+    #[tokio::test(start_paused = true)]
+    async fn a_newer_pass_takes_the_place_of_one_not_yet_published() {
+        let (client, mut posts) = apiserver(|post| (post.name != "held").then_some(201));
+        let events = ProblemEvents::spawn(client);
+        events.hand_over(
+            &missing(&[
+                ("held", &["demo/a"]),
+                ("old", &["demo/a"]),
+                ("web", &["demo/a"]),
+            ]),
+            &[],
+        );
+        assert_eq!(posts.recv().await.unwrap().name, "held");
+        for pass in 0..100 {
+            let service = format!("demo/{pass}");
+            events.hand_over(&missing(&[("a", &[&service]), ("web", &["demo/a"])]), &[]);
         }
-        // A different problem is new against the same baseline.
-        let pass3 = collect_problems(&out_with_ingress_problem("demo/other"));
-        let (owner, problems) = pass3.first_key_value().expect("one owner");
-        let seen = pass1.get(owner).expect("same owner");
-        assert!(problems.iter().any(|p| !seen.contains(p)));
+        settle().await;
+        assert_eq!(
+            drain(&mut posts),
+            [
+                // Waiting since the first pass: ahead of what came later.
+                r#"web: backend Service "demo/a" not found"#,
+                r#"a: backend Service "demo/99" not found"#,
+            ]
+        );
+    }
+
+    /// Dropping the handle, as the loop does at shutdown, stops the publisher
+    /// whatever is left to publish.
+    #[tokio::test(start_paused = true)]
+    async fn the_publisher_stops_with_the_reconcile_loop() {
+        let (client, mut posts) = apiserver(|_| None);
+        let events = ProblemEvents::spawn(client);
+        events.hand_over(&missing(&[("api", &["demo/a"]), ("web", &["demo/a"])]), &[]);
+        assert_eq!(posts.recv().await.unwrap().name, "api");
+        drop(events);
+        // The sender lives in the client, which the task owned.
+        assert!(posts.recv().await.is_none(), "no other Event was tried");
     }
 }
