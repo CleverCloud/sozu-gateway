@@ -584,7 +584,9 @@ pub enum Problem {
     /// apiserver and then refused by Sōzu when the frontend is added. Emitting
     /// it would fail every reconcile of the shared instance, as with
     /// [`Problem::InvalidPathRegex`]. The frontends that would carry it are
-    /// skipped (fail closed); the rest of the object still programs.
+    /// skipped (fail closed); the rest of the object still programs. A route
+    /// parent left with no other hostname is not accepted
+    /// (`UnsupportedValue`).
     /// `listener` names the Gateway listener whose own `hostname` it is; it is
     /// `None` on an Ingress rule or an HTTPRoute.
     InvalidHostname {
@@ -1134,6 +1136,29 @@ impl Problem {
             Problem::AllowedListenersUnsupported { .. } => "AllowedListenersUnsupported",
             Problem::ListenerSetNotAllowed { .. } => "ListenerSetNotAllowed",
             Problem::ListenerSetUnsupported { .. } => "ListenerSetUnsupported",
+        }
+    }
+
+    /// Whether this problem says why a route's backendRef is not served, which
+    /// a parent reading `ResolvedRefs: False` tells in that condition. A
+    /// Service without a ready pod is none: its reference resolves
+    /// (`<none>` stands for a rule without backendRefs, which does not).
+    pub fn fails_resolved_refs(&self) -> bool {
+        match self {
+            Problem::NonServiceBackend
+            | Problem::ServiceNotFound { .. }
+            | Problem::ServicePortNotFound { .. }
+            | Problem::ServicePortProtocolMismatch { .. }
+            | Problem::BackendRefNotPermitted { .. }
+            | Problem::WeightedBackendsUnsupported
+            | Problem::WeightedRuleNotServed { .. }
+            | Problem::ZeroWeightBackendUnsupported { .. }
+            | Problem::UnsupportedAppProtocol { .. }
+            | Problem::UnsupportedGrpcAppProtocol { .. }
+            | Problem::BackendTlsPolicyUnsupported { .. }
+            | Problem::AnsweredUnavailable { .. } => true,
+            Problem::NoReadyEndpoints { service } => service == "<none>",
+            _ => false,
         }
     }
 
@@ -5295,10 +5320,11 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
     // Then the GRPCRoute order and Gateway API precedence, as far as Sōzu
     // keeps them in every order it holds frontends in (`arbitrate_frontends`).
     // A match either has to skip is reported and leaves the route's
-    // conditions as they are: it is skipped on one hostname because of the
-    // routes around it, not refused for what it says, so it is no dropped
-    // rule (`PartiallyInvalid`). Only a collision, or a GRPCRoute refused on
-    // a hostname, downgrades `Accepted`.
+    // conditions as they are, but for the `Accepted` message, which lists
+    // it: it is skipped on one hostname because of the routes around it, not
+    // refused for what it says, so it is no dropped rule
+    // (`PartiallyInvalid`). Only a collision, or a GRPCRoute refused on a
+    // hostname, downgrades `Accepted`.
     let Arbitrated {
         frontends,
         folded,

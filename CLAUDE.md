@@ -292,8 +292,8 @@ connection), within its own `max_connection_attempts`, which the controller does
 never on a response status. So `backoff` (the API's own MUST: `Accepted=False`/`UnsupportedValue`
 on the route, whatever its other rules: `RetryGap::rejects_route`) and `attempts: 0` (MUST disable
 retries; a dropped rule, below) skip the rule; `codes` and `attempts` ≥ 1 are reported
-(`RetryUnsupported`, also kept in the `Accepted: True` message, as `L4RouteConflict` is: the Event
-is published once and expires) and the rule served as without them — refusing those would drop
+(`RetryUnsupported`, also kept in the `Accepted: True` message, as every caveat of an accepted
+route is, below) and the rule served as without them — refusing those would drop
 traffic for a resilience knob the CRD writes on every `retry` (`attempts` defaults to 1). An unset
 `attempts` (experimental-channel CRDs before v1.7.0, where it is implementation-specific) is no
 gap, and neither is anything but `backoff` on a rule that forwards nothing (a redirect Sōzu
@@ -582,7 +582,13 @@ API wants `ResolvedRefs: True` and the split or the `500`), and its `ResolvedRef
 `BackendNotFound` is this controller's own deviation, kept as it was. Cross-object outcomes are
 not dropped rules either: a lost route key keeps its `RouteCollision` (`Accepted: False`, and uncounted from
 `attachedRoutes` once arbitration settles it, as the GRPCRoute paragraph says), and a header match
-`lift_header_matches` skips on a hostname is an Event only.
+`lift_header_matches` skips on a hostname leaves it `Accepted`, the skip told in that message.
+**The `Accepted: True` message lists every problem of the parent no other condition tells**
+(`status::accepted_caveats`: all but the reasons of a `DroppedRule` no kept rule shares and,
+beside `ResolvedRefs: False`, `Problem::fails_resolved_refs`), because the Event is published once
+and expires; a new `Problem` is listed unless it is added there. A route none of whose hostnames Sōzu can parse on a
+parent reads `Accepted: False` / `UnsupportedValue` there and is uncounted, settled on the names
+alone in `attach_http_family_route`; it still holds them against the other kind.
 The route writer is **generic over the route kind** (kopium emits one status triple per kind with no
 trait in common, so `RouteParents` is declared controller-side and implemented per kind) and keys a
 `status.parents[]` entry on the **whole** parentRef, `sectionName` and `port` included: one route may

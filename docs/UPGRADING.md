@@ -4,6 +4,50 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## Route status tells what an accepted route is served without
+
+What Sōzu serves does not change; the status of HTTPRoutes, GRPCRoutes,
+TCPRoutes and UDPRoutes does, on the first reconcile after the upgrade:
+
+- **The `Accepted: True` message lists every problem of that parent that no
+  other condition tells**, where it read `Route accepted by sozu-gateway` but
+  for a layer-4 port conflict and `retry`: a `URLRewrite` path, a
+  `RequestMirror` or `rule.timeouts` not applied, a hostname Sōzu cannot parse
+  or one without a certificate, a header or gRPC match skipped on a hostname,
+  a health check not run, a Service without a ready pod, and so on. They were
+  Warning Events only, which expire. At most five are shown, the others
+  counted, Services without a ready pod last. `status`, `reason` and
+  `lastTransitionTime` stay as they are, so only a check that compares the
+  message needs changing. A dropped rule is
+  still told in `PartiallyInvalid`, and a backend reference that cannot be
+  served in `ResolvedRefs`.
+- **A route none of whose hostnames Sōzu can parse on a parent** (they fail
+  IDNA, `xn--a.example.com`) **reads `Accepted: False` / `UnsupportedValue`
+  there**, with the names first in its message, and no longer counts in its
+  listeners' `attachedRoutes`. It read `Accepted: True` and answered `404`. A route that
+  keeps another hostname stays accepted, and is not counted on a listener
+  where it would serve only such names.
+
+Expect one status write per affected route, and per Gateway whose counts
+change. The message follows the problems: a Service losing its last ready pod,
+or getting one back, now writes the status of the routes to it. While old and
+new Pods run side by side, each writes the message it knows, so it can flip
+until the rollout is over. To list the accepted routes served with less than
+they ask for:
+
+```sh
+kubectl get httproutes,grpcroutes,tcproutes,udproutes -A -o json | jq -r '.items[]
+  | . as $r | .status.parents[]?.conditions[]?
+  | select(.type == "Accepted" and .status == "True"
+      and .message != "Route accepted by sozu-gateway")
+  | "\($r.kind) \($r.metadata.namespace)/\($r.metadata.name): \(.message)"'
+```
+
+(Leave out the kinds your cluster does not serve; another controller's routes
+are listed too, with its own message.)
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The
@@ -105,12 +149,13 @@ may notice on the first reconcile after the upgrade:
   (`HeaderMatchOutranksRoute`), and the lower of two header matches with the
   same method match that one call can meet, to another backend or with other
   filters, on every hostname: Sōzu never serves the GRPCRoute's "more header
-  matches wins" (`HeaderMatchOverlap`, #80). These leave the route's status
-  as it is, as on an HTTPRoute. A header match on a method named alone or a
-  `RegularExpression` is refused (`GrpcMethodMatchRefused`), a dropped match.
-  On a rule to a backend each is reported and the route's other matches are
-  served; on a rule answered `UNAVAILABLE`, see the previous bullet. An
-  `Exact` service and method matches `POST` only, which every gRPC call is.
+  matches wins" (`HeaderMatchOverlap`, #80). These leave the route
+  `Accepted`, the skip told in that condition's message, as on an HTTPRoute. A
+  header match on a method named alone or a `RegularExpression` is refused
+  (`GrpcMethodMatchRefused`), a dropped match. On a rule to a backend each is
+  reported and the route's other matches are served; on a rule answered
+  `UNAVAILABLE`, see the previous bullet. An `Exact` service and method matches
+  `POST` only, which every gRPC call is.
 - **`status.listeners[].attachedRoutes` no longer counts a route parent
   that loses a Sōzu route key** (`Accepted: False` / `RouteCollision`), an
   HTTPRoute's included, nor a GRPCRoute refused on a hostname: the Gateway
@@ -2428,9 +2473,11 @@ Such a name is now refused in the controller, with a Warning Event
 `InvalidHostname` on the object that carries it, and only the frontends that
 would carry it are skipped. On an Ingress, the rule with that `host` is
 skipped. On an HTTPRoute, the hostname is dropped and the route stays
-`Accepted`, as with an uncompilable regex. A Gateway listener whose own
-`hostname` cannot be parsed is `Accepted: False` / `UnsupportedValue`, and
-routes attach to it no more than to any other refused listener. One subtlety
+`Accepted`, as with an uncompilable regex (since then, only while it
+[keeps another hostname](#route-status-tells-what-an-accepted-route-is-served-without)).
+A Gateway listener whose own `hostname` cannot be parsed is `Accepted: False` /
+`UnsupportedValue`, and routes attach to it no more than to any other refused
+listener. One subtlety
 follows Sōzu exactly: in a right-to-left domain the `*` label itself fails, so a
 `*.xn--4gbrim.example.com` listener keeps serving the names beneath it, and
 only a frontend carrying the wildcard is refused.

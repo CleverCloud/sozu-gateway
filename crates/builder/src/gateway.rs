@@ -217,6 +217,13 @@ pub struct RouteParentResult {
     /// empty for a TCPRoute or a UDPRoute, whose rules carry nothing but
     /// backend references.
     pub dropped_rules: Vec<DroppedRule>,
+    /// Sōzu can parse none of the hostnames the route would serve here: the
+    /// [`Problem::InvalidHostname`]s among `problems` are what refuses it.
+    pub hostnames_refused: bool,
+    /// The filters, among `problems`, that rules not dropped are served
+    /// without. A dropped rule can report the very same one, which
+    /// `problems`, holding no rule, cannot tell apart.
+    pub kept_filter_gaps: Vec<Problem>,
 }
 
 /// One HTTPRoute or GRPCRoute rule, or some of its matches, that the builder
@@ -1041,6 +1048,7 @@ pub(crate) fn build_gateway(
                                 &mut outcome.resolved_refs,
                                 &mut outcome.resolved_refs_reason,
                                 &mut outcome.dropped_rules,
+                                &mut outcome.kept_filter_gaps,
                             );
                         }
                         frontends.len() > before
@@ -1328,6 +1336,9 @@ struct ParentOutcome {
     /// The rules, or matches, not programmed for what they ask for
     /// ([`RouteParentResult::dropped_rules`]).
     dropped_rules: Vec<DroppedRule>,
+    /// What filters the rules not dropped are served without
+    /// ([`RouteParentResult::kept_filter_gaps`]).
+    kept_filter_gaps: Vec<Problem>,
     /// Set when a rule leaves the parent nothing it may serve: none of the
     /// frontends its rules emitted is programmed, and every rule is listed
     /// as dropped ([`Problem::UnavailableMatchRefused`], `grpc::settle_parent`).
@@ -1400,6 +1411,7 @@ fn attach_http_family_route(
             resolved_refs: true,
             resolved_refs_reason: "ResolvedRefs",
             dropped_rules: Vec::new(),
+            kept_filter_gaps: Vec::new(),
             refused: false,
         };
         // Of the admitting listeners, those whose hostname the route's
@@ -1472,8 +1484,18 @@ fn attach_http_family_route(
         // and adding or removing a certificate must not read as a hostname
         // mismatch. (The Gateway API lets a controller raise `Accepted` with
         // reasons of its own.) An older route of the other kind holding a
-        // name there -> RouteKindConflict.
+        // name there -> RouteKindConflict. Bound, but every hostname one Sōzu
+        // cannot parse -> UnsupportedValue: nothing is programmed for it.
         let mut serves = false;
+        let mut binds = false;
+        let mut hostnames_refused = false;
+        // Per matching listener, whether Sōzu can parse a hostname served
+        // there. Settled on the names alone, like the intersection: were it
+        // read from the frontends, an unresolved backend would hide it.
+        let nameable: Vec<bool> = matching
+            .iter()
+            .map(|(_, hosts)| hosts.iter().any(|h| crate::hostname_refusal(h).is_none()))
+            .collect();
         let (accepted, accepted_reason) = if addressable.is_empty() {
             (false, "NoMatchingParent")
         } else if candidates.is_empty() {
@@ -1506,7 +1528,20 @@ fn attach_http_family_route(
                 .filter(|dropped| dropped.matches.is_none())
                 .count();
             let rejected = outcome.dropped_rules.iter().any(DroppedRule::rejects_route);
-            if rejected || (route.rule_count > 0 && wholly_dropped == route.rule_count) {
+            binds = !(rejected || (route.rule_count > 0 && wholly_dropped == route.rule_count));
+            hostnames_refused = !nameable.contains(&true);
+            if hostnames_refused {
+                // The reason must be told even when no rule got as far as a
+                // frontend (`emit_frontends`).
+                for hostname in matching.iter().flat_map(|(_, hosts)| hosts) {
+                    if let Err(problem) = crate::admit_hostname(hostname) {
+                        if !outcome.problems.contains(&problem) {
+                            outcome.problems.push(problem);
+                        }
+                    }
+                }
+            }
+            if !binds || hostnames_refused {
                 (false, "UnsupportedValue")
             } else {
                 (true, "Accepted")
@@ -1516,17 +1551,21 @@ fn attach_http_family_route(
         // An accepted route binds to each candidate listener (programmed or
         // not) — count it toward that listener's attachedRoutes, until
         // arbitrating the frontends takes `Accepted` away (`attachments`).
+        // Not toward one where Sōzu can parse none of its hostnames.
         // A route whose rules are served there holds its hostnames against a
         // newer route of the other kind, accepted or not, and keeps them
         // whatever arbitration does: a route rejected for one rule (a value
         // this build does not know) leaves its other rules programmed, which
-        // a route of the other kind must not be merged with either.
-        if accepted || serves {
+        // a route of the other kind must not be merged with either. One
+        // refused for its hostnames alone holds them too, as it did when it
+        // read `Accepted: True`: its status does not decide what a route of
+        // the other kind may program.
+        if binds || serves {
             let holder = format!("{} {rns}/{rname}", route.kind.as_str());
             let mut counted = Vec::new();
-            for (c, hosts) in &matching {
+            for ((c, hosts), nameable) in matching.iter().zip(&nameable) {
                 let key = (gw_ns.clone(), pref.name.clone(), c.name.clone());
-                if accepted {
+                if accepted && *nameable {
                     *attached.entry(key.clone()).or_insert(0) += 1;
                     counted.push(c.name.clone());
                 }
@@ -1553,6 +1592,8 @@ fn attach_http_family_route(
             resolved_refs_reason: outcome.resolved_refs_reason,
             problems: outcome.problems,
             dropped_rules: outcome.dropped_rules,
+            hostnames_refused,
+            kept_filter_gaps: outcome.kept_filter_gaps,
         });
     }
 
@@ -1898,6 +1939,7 @@ fn attach_rule(
     resolved_refs: &mut bool,
     resolved_refs_reason: &mut &'static str,
     dropped: &mut Vec<DroppedRule>,
+    kept_filter_gaps: &mut Vec<Problem>,
 ) {
     // backendRefs: exactly one Service backend (Sōzu cannot weight-split).
     let refs: Vec<_> = rule.backend_refs.iter().flatten().collect();
@@ -1943,6 +1985,7 @@ fn attach_rule(
         keeps_query_on_rewrite(rule),
         problems,
     );
+    let filter_gaps = problems[filter_problems..].to_vec();
     // `rule.retry` (v1.7.0). What Sōzu cannot do either takes the rule out,
     // where serving it would contradict the field, or is reported and dropped
     // like a timeout below (`retry_gaps`). A skipped rule reports only what
@@ -2062,6 +2105,7 @@ fn attach_rule(
     // served: one whose every match was refused is a dropped rule, listed in
     // `PartiallyInvalid`, which "routes without it" would contradict.
     if !route_matches.is_empty() {
+        kept_filter_gaps.extend(filter_gaps);
         for problem in reported {
             if !problems.contains(&problem) {
                 problems.push(problem);
@@ -4736,6 +4780,8 @@ fn attach_l4_routes(
                 resolved_refs_reason,
                 problems,
                 dropped_rules: Vec::new(),
+                hostnames_refused: false,
+                kept_filter_gaps: Vec::new(),
             });
         }
         for listener in route_listeners {

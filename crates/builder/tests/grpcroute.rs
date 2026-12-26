@@ -1494,6 +1494,41 @@ fn header_matches_go_through_the_http_route_refusals() {
     );
 }
 
+/// A filter a served rule goes without is recorded apart from a dropped
+/// rule's identical one, so the status can still tell it; a dropped rule's
+/// alone is not.
+#[test]
+fn a_served_rule_keeps_the_filter_gap_a_dropped_rule_shares() {
+    let mirror = json!({ "type": "RequestMirror",
+        "requestMirror": { "backendRef": { "name": "api", "port": 8080 } } });
+    let bad_edit = json!({ "type": "RequestHeaderModifier",
+        "requestHeaderModifier": { "set": [{ "name": "X-Empty", "value": "" }] } });
+    let rule = |method: &str, filters: serde_json::Value| {
+        json!({
+            "matches": [{ "method": { "service": "pkg.Echo", "method": method } }],
+            "filters": filters,
+            "backendRefs": [{ "name": "grpc", "port": 8080 }]
+        })
+    };
+    let served = rule("Served", json!([mirror]));
+    let dropped = rule("Dropped", json!([mirror, bad_edit]));
+    let plain = rule("Plain", json!([]));
+    let gap = Problem::FilterUnsupported {
+        kind: "RequestMirror".into(),
+    };
+    for (rules, kept) in [
+        (json!([dropped, served]), vec![gap.clone()]),
+        (json!([dropped, plain]), vec![]),
+    ] {
+        let echo = grpc_route("echo", Some("http"), rules);
+        let out = build(&h2c(), &inputs(vec![echo]));
+        let parent = &route(&out, RouteKind::GrpcRoute, "echo").parents[0];
+        assert!(parent.accepted, "{parent:?}");
+        assert!(parent.dropped_rules[0].problems.contains(&gap));
+        assert_eq!(parent.kept_filter_gaps, kept);
+    }
+}
+
 #[test]
 fn filters_follow_the_http_route_policy() {
     let mirrored = grpc_route(

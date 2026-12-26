@@ -15,7 +15,7 @@ use k8s_openapi::api::networking::v1::Ingress;
 use serde_json::json;
 use sozu_command_lib::proto::command::request::RequestType;
 use sozu_gw_builder::{build, BuildConfig, BuildOutput, Inputs, Problem};
-use sozu_gw_gateway_api::{Gateway, GatewayClass, HttpRoute};
+use sozu_gw_gateway_api::{Gateway, GatewayClass, GrpcRoute, HttpRoute};
 use sozu_gw_ir as ir;
 
 /// Names Sōzu 2.3.6 refuses ("parsing hostname failed"; measured, and all but
@@ -372,9 +372,167 @@ fn a_right_to_left_wildcard_listener_keeps_the_names_beneath_it() {
     assert!(rtl.accepted && rtl.programmed, "{rtl:?}");
 
     assert!(route_parent(&out, "tenant", "named").problems.is_empty());
+    let inherit = route_parent(&out, "tenant", "inherit");
     assert_eq!(
-        invalid_hostnames(&route_parent(&out, "tenant", "inherit").problems),
+        invalid_hostnames(&inherit.problems),
         vec![("*.xn--4gbrim.example.com", None)]
     );
+    // The one name it would serve is refused, so it is attached to nothing.
+    assert_eq!(
+        (inherit.accepted, inherit.accepted_reason),
+        (false, "UnsupportedValue")
+    );
+    assert_eq!(rtl.attached_routes, 1, "`named` alone");
     assert_eq!(emitted_hosts(&out), vec!["a.xn--4gbrim.example.com"]);
+}
+
+fn attached(out: &BuildOutput, listener: &str) -> i32 {
+    out.gateways[0]
+        .listeners
+        .iter()
+        .find(|l| l.name == listener)
+        .unwrap()
+        .attached_routes
+}
+
+#[test]
+fn a_route_with_every_hostname_refused_is_not_accepted() {
+    let names = ["xn--a.example.com", "0.xn--4gbrim.example.com"];
+    let mut no_service = route("tenant", "no-service", "http", Some(&names));
+    no_service.spec.rules.as_mut().unwrap()[0]
+        .backend_refs
+        .as_mut()
+        .unwrap()[0]
+        .name = "missing".to_string();
+    let inputs = gateway_inputs(
+        gateway(&[]),
+        vec![
+            route("tenant", "r", "http", Some(&names)),
+            // What the backend resolves to does not decide it, or creating
+            // the Service would take `Accepted` away.
+            no_service,
+            route("victim", "r", "http", Some(&["victim.example.com"])),
+        ],
+    );
+    let out = build(&BuildConfig::default(), &inputs);
+
+    for name in ["r", "no-service"] {
+        let parent = route_parent(&out, "tenant", name);
+        assert_eq!(
+            (parent.accepted, parent.accepted_reason),
+            (false, "UnsupportedValue"),
+            "{parent:?}"
+        );
+        assert_eq!(
+            invalid_hostnames(&parent.problems),
+            names.map(|n| (n, None)).to_vec(),
+            "each name is told, once"
+        );
+        assert!(parent.dropped_rules.is_empty(), "no rule is at fault");
+    }
+    // `ResolvedRefs` still tells what the backendRefs resolve to.
+    assert!(route_parent(&out, "tenant", "r").resolved_refs);
+    assert!(!route_parent(&out, "tenant", "no-service").resolved_refs);
+    assert!(route_parent(&out, "victim", "r").accepted);
+    assert_eq!(attached(&out, "http"), 1, "only the victim's route");
+    assert_eq!(emitted_hosts(&out), vec!["victim.example.com"]);
+}
+
+#[test]
+fn a_route_counts_only_on_listeners_that_serve_one_of_its_hostnames() {
+    // Addressed as a whole, the Gateway serves the hostname-less route on
+    // `http` (any host), not on `rtl`, whose wildcard Sōzu cannot parse.
+    let mut both = route("tenant", "both", "http", None);
+    both.spec.parent_refs.as_mut().unwrap()[0].section_name = None;
+    let inputs = gateway_inputs(gateway(&[("rtl", "*.xn--4gbrim.example.com")]), vec![both]);
+    let out = build(&BuildConfig::default(), &inputs);
+
+    let parent = route_parent(&out, "tenant", "both");
+    assert!(parent.accepted, "{parent:?}");
+    assert_eq!(
+        invalid_hostnames(&parent.problems),
+        vec![("*.xn--4gbrim.example.com", None)]
+    );
+    assert_eq!((attached(&out, "http"), attached(&out, "rtl")), (1, 0));
+    assert_eq!(emitted_hosts(&out), vec!["*"]);
+}
+
+/// A GRPCRoute is refused the same way, and is not told that its calls are
+/// answered `UNAVAILABLE`: on no hostname are they.
+#[test]
+fn a_grpcroute_with_every_hostname_refused_answers_nothing() {
+    let grpc: GrpcRoute = from_json(json!({
+        "metadata": { "name": "g", "namespace": "tenant" },
+        "spec": {
+            "parentRefs": [{ "name": "gw", "namespace": "infra", "sectionName": "http" }],
+            "hostnames": ["xn--a.example.com"],
+            "rules": [{ "backendRefs": [{ "name": "missing", "port": 80 }] }]
+        }
+    }));
+    let mut inputs = gateway_inputs(gateway(&[]), vec![]);
+    inputs.grpc_routes = arcs(vec![grpc]);
+    let cfg = BuildConfig {
+        h2c_prior_knowledge: true,
+        ..Default::default()
+    };
+    let out = build(&cfg, &inputs);
+
+    let parent = route_parent(&out, "tenant", "g");
+    assert_eq!(
+        (parent.accepted, parent.accepted_reason),
+        (false, "UnsupportedValue")
+    );
+    assert_eq!(
+        invalid_hostnames(&parent.problems),
+        vec![("xn--a.example.com", None)]
+    );
+    assert!(
+        !parent
+            .problems
+            .iter()
+            .any(|p| matches!(p, Problem::AnsweredUnavailable { .. })),
+        "{:?}",
+        parent.problems
+    );
+    assert_eq!(attached(&out, "http"), 0);
+    assert!(emitted_hosts(&out).is_empty());
+}
+
+/// Refusing a route for its hostnames changes its status, not what a route of
+/// the other kind may program beside it.
+#[test]
+fn a_route_refused_for_its_hostnames_still_holds_them_against_the_other_kind() {
+    let grpc: GrpcRoute = from_json(json!({
+        "metadata": { "name": "z", "namespace": "victim" },
+        "spec": {
+            "parentRefs": [{ "name": "gw", "namespace": "infra", "sectionName": "http" }],
+            "hostnames": ["a.xn--4gbrim.example.com"],
+            "rules": [{ "backendRefs": [{ "name": "web", "port": 80 }] }]
+        }
+    }));
+    let mut inputs = gateway_inputs(
+        gateway(&[]),
+        vec![route(
+            "tenant",
+            "older",
+            "http",
+            Some(&["*.xn--4gbrim.example.com"]),
+        )],
+    );
+    inputs.grpc_routes = arcs(vec![grpc]);
+    let cfg = BuildConfig {
+        h2c_prior_knowledge: true,
+        ..Default::default()
+    };
+    let out = build(&cfg, &inputs);
+
+    assert_eq!(
+        route_parent(&out, "tenant", "older").accepted_reason,
+        "UnsupportedValue"
+    );
+    assert_eq!(
+        route_parent(&out, "victim", "z").accepted_reason,
+        "RouteKindConflict"
+    );
+    assert_eq!(attached(&out, "http"), 0);
 }
