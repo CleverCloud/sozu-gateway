@@ -67,6 +67,10 @@ ingressClass:
   name: sozu
   # Mark as the cluster's default IngressClass (handles class-less Ingresses).
   default: false
+  # `spec.controller` of that IngressClass, and the `controllerName` of the
+  # GatewayClasses served. If the IngressClass of this name carries another
+  # value, none of its Ingresses are served; if there is no such object, they
+  # are served by name.
   controllerValue: sozu.io/gateway-controller
 
 controller:

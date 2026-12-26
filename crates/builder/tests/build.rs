@@ -236,6 +236,53 @@ fn ignores_other_ingress_class() {
     );
 }
 
+/// An IngressClass with our name that names another controller takes every
+/// Ingress away, however it selects the class: the field, the legacy
+/// annotation, or no class at all under the default-class annotation. Each is
+/// served otherwise, a class without an object included.
+#[test]
+fn an_ingress_class_of_another_controller_serves_no_ingress() {
+    let by_field = ingress_tls();
+    let mut classless = ingress_tls();
+    classless.spec.as_mut().unwrap().ingress_class_name = None;
+    let mut by_annotation = classless.clone();
+    by_annotation.metadata.annotations = Some(BTreeMap::from([(
+        "kubernetes.io/ingress.class".to_string(),
+        "sozu".to_string(),
+    )]));
+
+    for (selected_by, ingress) in [
+        ("ingressClassName", by_field),
+        ("annotation", by_annotation),
+        ("default class", classless),
+    ] {
+        let inputs = Inputs {
+            ingresses: arcs(vec![ingress]),
+            services: arcs(vec![web_service()]),
+            endpointslices: arcs(vec![web_slice()]),
+            secrets: arcs(vec![tls_secret("demo", "app-tls", CERT_A, KEY_A)]),
+            ..Default::default()
+        };
+        let build_when = |class_is_foreign| {
+            let cfg = BuildConfig {
+                class_is_default: true,
+                class_is_foreign,
+                ..Default::default()
+            };
+            build(&cfg, &inputs)
+        };
+
+        let ours = build_when(false);
+        assert_eq!(ours.ir.frontends.len(), 2, "{selected_by}");
+        assert_eq!(ours.results.len(), 1, "{selected_by}");
+
+        let foreign = build_when(true);
+        assert_eq!(foreign.ir, ir::Ir::default(), "{selected_by}");
+        // No result means no Event and no address in the Ingress status.
+        assert!(foreign.results.is_empty(), "{selected_by}");
+    }
+}
+
 #[test]
 fn missing_secret_reports_problem_and_skips_tls() {
     let inputs = Inputs {

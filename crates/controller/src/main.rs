@@ -27,7 +27,7 @@ use k8s_openapi::api::networking::v1::{Ingress, IngressClass};
 use kube::api::ListParams;
 use kube::runtime::reflector::{
     store::{Writer, WriterDropped},
-    Lookup, Store,
+    Lookup, ObjectRef, Store,
 };
 use kube::runtime::{reflector, watcher, WatchStreamExt};
 use kube::{Api, Client, Resource};
@@ -83,10 +83,13 @@ struct Args {
     /// Pin an automatically provisioned worker to one Gateway incarnation.
     #[arg(long, env = "SOZU_GW_GATEWAY_UID", requires = "gateway_scope")]
     gateway_uid: Option<String>,
-    /// IngressClass name we own.
+    /// IngressClass name we own. When an IngressClass has this name, its
+    /// Ingresses are served only if its `spec.controller` is
+    /// `--controller-name`; when none does, they are served by name.
     #[arg(long, env = "SOZU_GW_CLASS", default_value = "sozu")]
     class_name: String,
-    /// GatewayClass controllerName we own (Gateway API).
+    /// Controller name we own: a GatewayClass's `controllerName` (Gateway API)
+    /// and an IngressClass's `spec.controller`.
     #[arg(
         long,
         env = "SOZU_GW_CONTROLLER",
@@ -669,18 +672,44 @@ async fn maybe_tick(interval: Option<&mut tokio::time::Interval>) {
     }
 }
 
-/// Is our IngressClass marked as the cluster default?
-fn class_is_default(stores: &Stores, class_name: &str) -> bool {
-    stores.ingress_classes.state().iter().any(|ic| {
-        ic.metadata.name.as_deref() == Some(class_name)
-            && ic
-                .metadata
-                .annotations
-                .as_ref()
-                .and_then(|a| a.get(DEFAULT_CLASS_ANNOTATION))
-                .map(|v| v == "true")
-                .unwrap_or(false)
-    })
+/// Is this IngressClass, the one with our name, marked as the cluster default?
+fn class_is_default(class: Option<&IngressClass>) -> bool {
+    class
+        .and_then(|ic| ic.metadata.annotations.as_ref())
+        .and_then(|a| a.get(DEFAULT_CLASS_ANNOTATION))
+        .is_some_and(|v| v == "true")
+}
+
+/// Does this IngressClass, the one with our name, belong to another
+/// controller? `spec.controller` is what decides who implements a class. No
+/// object is no claim by anyone: its Ingresses then select us by name.
+fn class_is_foreign(class: Option<&IngressClass>, controller_name: &str) -> bool {
+    class.is_some_and(|ic| class_controller(ic) != Some(controller_name))
+}
+
+fn class_controller(class: &IngressClass) -> Option<&str> {
+    class.spec.as_ref()?.controller.as_deref()
+}
+
+/// What the IngressClass with our name makes of
+/// `BuildConfig::{class_is_default, class_is_foreign}`, in that order.
+///
+/// The object is read once: a class replaced between two reads would pair one
+/// object's default annotation with the other's controller. A scoped instance
+/// neither watches IngressClasses nor serves Ingresses, so it finds none.
+fn ingress_class_flags(classes: &Store<IngressClass>, args: &Args) -> (bool, bool) {
+    let class = classes.get(&ObjectRef::new(&args.class_name));
+    let class = class.as_deref();
+    let foreign = class_is_foreign(class, &args.controller_name);
+    if foreign {
+        warn!(
+            class = %args.class_name,
+            controller = class.and_then(class_controller).unwrap_or_default(),
+            expected = %args.controller_name,
+            "the IngressClass belongs to another controller; serving no Ingress"
+        );
+    }
+    (class_is_default(class), foreign)
 }
 
 /// Latch readiness on a successful reconcile (logging the transition). A later
@@ -1156,9 +1185,11 @@ async fn reconcile(
     exposure: &[ExposedPort],
 ) -> Result<()> {
     verify_gateway_identity(args, client).await?;
+    let (class_is_default, class_is_foreign) = ingress_class_flags(&stores.ingress_classes, args);
     let cfg = BuildConfig {
         class_name: args.class_name.clone(),
-        class_is_default: class_is_default(stores, &args.class_name),
+        class_is_default,
+        class_is_foreign,
         controller_name: args.controller_name.clone(),
         exposure: exposure.to_vec(),
         health_check: health_check_default(args),
@@ -2071,6 +2102,104 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ingress_class(annotations: serde_json::Value, spec: serde_json::Value) -> IngressClass {
+        serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "sozu", "annotations": annotations }, "spec": spec
+        }))
+        .expect("valid IngressClass")
+    }
+
+    /// Whoever `spec.controller` names implements the class. Only a missing
+    /// object leaves the name alone to decide.
+    #[test]
+    fn an_ingress_class_is_foreign_when_it_names_another_controller() {
+        let ours = "sozu.io/gateway-controller";
+        let class = |spec| ingress_class(serde_json::json!({}), spec);
+        for (spec, foreign) in [
+            (serde_json::json!({ "controller": ours }), false),
+            (
+                serde_json::json!({ "controller": "example.com/other" }),
+                true,
+            ),
+            (serde_json::json!({}), true),
+            (serde_json::Value::Null, true),
+        ] {
+            assert_eq!(
+                class_is_foreign(Some(&class(spec.clone())), ours),
+                foreign,
+                "{spec}"
+            );
+        }
+        assert!(!class_is_foreign(None, ours), "no object: served by name");
+        // The configured name, not the default one, is what must match.
+        let renamed = class(serde_json::json!({ "controller": "example.com/other" }));
+        assert!(!class_is_foreign(Some(&renamed), "example.com/other"));
+    }
+
+    #[test]
+    fn an_ingress_class_is_the_default_only_when_annotated_true() {
+        let class = |value: &str| {
+            ingress_class(
+                serde_json::json!({ DEFAULT_CLASS_ANNOTATION: value }),
+                serde_json::json!({ "controller": "sozu.io/gateway-controller" }),
+            )
+        };
+        assert!(class_is_default(Some(&class("true"))));
+        assert!(!class_is_default(Some(&class("false"))));
+        assert!(!class_is_default(Some(&ingress_class(
+            serde_json::json!({}),
+            serde_json::json!({})
+        ))));
+        assert!(!class_is_default(None));
+    }
+
+    /// The flags come from the cached class that has the configured name, read
+    /// against the configured controller, and follow the object as it goes and
+    /// comes back.
+    #[test]
+    fn the_ingress_class_flags_follow_the_cached_class_of_our_name() {
+        let named = |name: &str, default: &str, controller: &str| {
+            let mut class = ingress_class(
+                serde_json::json!({ DEFAULT_CLASS_ANNOTATION: default }),
+                serde_json::json!({ "controller": controller }),
+            );
+            class.metadata.name = Some(name.to_string());
+            class
+        };
+        let args = Args::parse_from([
+            "sozu-gw-controller",
+            "--class-name",
+            "edge",
+            "--controller-name",
+            "example.com/edge",
+        ]);
+        let (store, mut writer) = reflector::store();
+        let default_and_foreign = || ingress_class_flags(&store, &args);
+
+        // Another class says nothing about ours, not even one with the
+        // default name.
+        writer.apply_watcher_event(&watcher::Event::Apply(named(
+            "sozu",
+            "true",
+            "example.com/other",
+        )));
+        assert_eq!(default_and_foreign(), (false, false), "no object");
+
+        let ours = named("edge", "true", "example.com/edge");
+        writer.apply_watcher_event(&watcher::Event::Apply(ours.clone()));
+        assert_eq!(default_and_foreign(), (true, false), "ours");
+
+        writer.apply_watcher_event(&watcher::Event::Delete(ours));
+        assert_eq!(default_and_foreign(), (false, false), "deleted");
+
+        writer.apply_watcher_event(&watcher::Event::Apply(named(
+            "edge",
+            "false",
+            "example.com/other",
+        )));
+        assert_eq!(default_and_foreign(), (false, true), "recreated");
+    }
 
     #[test]
     fn provisioning_and_worker_modes_cannot_be_combined() {
