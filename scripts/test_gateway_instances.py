@@ -131,7 +131,7 @@ class GatewayProvisioning(RenderedChart):
         self.assertEqual(config(resources)["service"]["metadata"]["annotations"], {"child": "gateway"})
 
     def test_generated_resources_inherit_release_configuration(self):
-        resources = self.render(gatewayProvisioning={"enabled": True}, replicaCount=3,
+        resources = self.render(gatewayProvisioning={"enabled": True}, replicaCount=3, minReadySeconds=30,
             image={"controller": {"repository": "registry.example/controller", "digest": "sha256:" + "a" * 64}},
             resources={"sozu": {"requests": {"cpu": "350m"}}, "controller": {"limits": {"memory": "256Mi"}}},
             sozu={"workerCount": 4, "timeouts": {"connect": 8}, "drain": {"delaySeconds": 8, "gracePeriodSeconds": 45},
@@ -141,6 +141,7 @@ class GatewayProvisioning(RenderedChart):
         parent = select(resources, "Deployment", "sozu")
         worker = template["deployment"]
         self.assertEqual(worker["spec"]["replicas"], 3)
+        self.assertEqual(worker["spec"]["minReadySeconds"], 30)
         self.assertEqual(template["config_map"]["data"], select(resources, "ConfigMap", "sozu-sozu")["data"])
         # A provisioned instance gets the release's connection ceiling, not Sōzu's own.
         lines = template["config_map"]["data"]["config.toml"].splitlines()

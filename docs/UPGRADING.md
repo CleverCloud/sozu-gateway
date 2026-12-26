@@ -2678,12 +2678,13 @@ Each worker still keeps its own Kubernetes caches and programs its co-located
 Sōzu through the local command socket. This change automates infrastructure; a
 shared routing controller and remote configuration transport are separate work.
 
-Instances inherit images, resources, exposure, scheduling, drain, TLS hardening,
-timeouts and metrics settings from the release. `gatewayProvisioning.replicaCount`
-and `gatewayProvisioning.service` override the generated instances only. An
-explicit Service field replaces that field, including maps: `annotations: {}`
-clears inherited annotations. Listener ports still use the chart's `exposure`
-table; automatic provisioning does not add support for arbitrary HTTP binds.
+Instances inherit images, resources, exposure, scheduling, `minReadySeconds`,
+drain, TLS hardening, timeouts and metrics settings from the release.
+`gatewayProvisioning.replicaCount` and `gatewayProvisioning.service` override
+the generated instances only. An explicit Service field replaces that field,
+including maps: `annotations: {}` clears inherited annotations. Listener ports
+still use the chart's `exposure` table; automatic provisioning does not add
+support for arbitrary HTTP binds.
 
 Names and ownership distinguish the installation UID and Gateway UID. Recreating
 a Gateway under the same namespace/name creates a new instance; an old worker
@@ -2877,7 +2878,8 @@ sending only once its own health check fails (often 10–30s). Before this chang
 Sōzu kept accepting for the whole 30s grace and covered that window by accident;
 now the listener closes at 5s and connections arriving after that are refused.
 If you depend on an external LB, raise `sozu.drain.delaySeconds` to at least its
-depool time.
+depool time, and `minReadySeconds` (0 by default) to at least the time it takes
+to admit a node, so that a rollout does not outrun it.
 
 **What is drained** is HTTP/1 exchanges in progress, for the whole budget.
 HTTP/2 streams are force-closed 5 s into the soft stop (Sōzu's default

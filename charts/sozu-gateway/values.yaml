@@ -14,6 +14,23 @@
 # first. Raise it above two if you want that margin as well.
 replicaCount: 2
 
+# Seconds a new Pod must stay Ready before a rollout counts it as available and
+# goes on to take down an old one. Ready only means the Pod serves its routes; it
+# says nothing of an external load balancer, which under
+# `service.externalTrafficPolicy: Local` sends to a node only once its own
+# health check has passed there. A rollout that moves every Pod to new nodes
+# faster than that can leave the load balancer without a healthy node.
+#
+# If you depend on such a load balancer, set this to at least its healthy
+# threshold x its check interval (3 checks 10 s apart: 30). It covers the node
+# coming in; `sozu.drain.delaySeconds` covers the one going out. It paces
+# rollouts only: a node drain follows the budget below, which counts Ready Pods.
+#
+# A rollout takes about this much longer per replica, which `helm --wait` must
+# fit in its `--timeout` (5 minutes by default). At most 599: Kubernetes
+# requires less than the Deployment's progress deadline, 600 s here.
+minReadySeconds: 0
+
 # Disruption budget for the replicas above. Only rendered with more than one
 # replica: over a single Pod a budget can only block every disruption or permit
 # every one of them, and neither is a budget.
@@ -589,7 +606,8 @@ affinity: {}
 gatewayProvisioning:
   enabled: false
   # Null inherits replicaCount. Every instance also inherits images, resources,
-  # exposure, scheduling, drain, TLS hardening, timeouts and metrics settings.
+  # exposure, scheduling, minReadySeconds, drain, TLS hardening, timeouts and
+  # metrics settings.
   replicaCount: null
   # Override selected Service fields for generated Gateways only. An explicit
   # annotations: {} clears the global annotations rather than merging them.

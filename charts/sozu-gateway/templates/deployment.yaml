@@ -1,5 +1,6 @@
 {{- define "sozu-gateway.deployment" -}}
 {{- include "sozu-gateway.validateDrain" . }}
+{{- include "sozu-gateway.validateMinReadySeconds" . }}
 {{- include "sozu-gateway.validateHealthCheck" . }}
 apiVersion: apps/v1
 kind: Deployment
@@ -17,6 +18,11 @@ spec:
     rollingUpdate:
       maxSurge: 1
       maxUnavailable: 0
+  {{- if gt (int .Values.minReadySeconds) 0 }}
+  # Readiness cannot see an external load balancer admit the new node: hold the
+  # rollout between two Pods for as long as that takes (see values.yaml).
+  minReadySeconds: {{ int .Values.minReadySeconds }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "sozu-gateway.selectorLabels" . | nindent 6 }}

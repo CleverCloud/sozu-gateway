@@ -481,6 +481,21 @@ number the user never wrote.
 {{- end -}}
 
 {{/*
+Reject, while rendering, a `minReadySeconds` the apiserver would refuse: it must
+be an integer below the Deployment's progressDeadlineSeconds, which the chart
+leaves at Kubernetes' default of 600. An absent or null key is 0, the
+Kubernetes default. Validated on the raw value, for the reason given above.
+*/}}
+{{- define "sozu-gateway.validateMinReadySeconds" -}}
+{{- $value := .Values.minReadySeconds -}}
+{{- if not (kindIs "invalid" $value) -}}
+  {{- if not (regexMatch "^(0|[1-9][0-9]?|[1-5][0-9][0-9])$" (printf "%v" $value)) -}}
+    {{- fail (printf "minReadySeconds must be a whole number of seconds from 0 to 599, got %v — Kubernetes takes no fraction or unit suffix, and refuses a value that reaches the Deployment's progress deadline (600 s)" $value) -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 The health-check keys the chart exposes, with their defaults, and the
 controller variable each one is rendered into.
 */}}

@@ -129,7 +129,12 @@ A new version bumps both the controller image and the bundled Sōzu version toge
 released as a matched pair, because the controller speaks Sōzu's command protocol through a pinned
 `sozu-command-lib`). The chart rolls Pods with `maxUnavailable=0` and defaults to two replicas, which it
 prefers to spread one per node, so the LoadBalancer path stays gap-free during a
-data-plane bump.
+data-plane bump, provided the load balancer follows the Pods as they move. Under
+`externalTrafficPolicy: Local` (the default) it sends to a new node only once its own health
+check has passed there, which a Pod's readiness does not wait for: set `minReadySeconds` to at
+least its healthy threshold × check interval (and `sozu.drain.delaySeconds` to its depool time),
+so that the rollout waits that long after each new Pod. Each replica then adds about that much
+to the rollout; raise `--timeout` (5 minutes by default) if `--wait` needs more.
 
 ## Uninstall
 

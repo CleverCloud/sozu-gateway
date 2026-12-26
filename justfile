@@ -198,6 +198,18 @@ chart-lint:
     ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.drain.delaySeconds=40 > /dev/null 2>&1
     ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.drain.delaySeconds=-1 > /dev/null 2>&1
     ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.drain.gracePeriodSeconds=30s > /dev/null 2>&1
+    # The wait between two Pods of a rollout is absent unless asked for, also
+    # when the key is (as --reuse-values from a pre-key release replays). The
+    # apiserver refuses one that reaches the Deployment's progress deadline
+    # (600 by default), and a fraction or a unit: those must fail the render.
+    out="$(helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/deployment.yaml)" && ! printf '%s\n' "$out" | grep -q minReadySeconds
+    out="$(helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/deployment.yaml --set minReadySeconds=null)" && ! printf '%s\n' "$out" | grep -q minReadySeconds
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/deployment.yaml --set minReadySeconds=30 | grep -qx '  minReadySeconds: 30'
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/deployment.yaml --set-json minReadySeconds=599 | grep -qx '  minReadySeconds: 599'
+    helm template {{HELM_RELEASE}} {{CHART}} --set minReadySeconds=600 2>&1 | grep -q 'minReadySeconds must be a whole number of seconds from 0 to 599'
+    helm template {{HELM_RELEASE}} {{CHART}} --set minReadySeconds=-1 2>&1 | grep -q 'minReadySeconds must be a whole number of seconds from 0 to 599'
+    helm template {{HELM_RELEASE}} {{CHART}} --set minReadySeconds=30s 2>&1 | grep -q 'minReadySeconds must be a whole number of seconds from 0 to 599'
+    helm template {{HELM_RELEASE}} {{CHART}} --set-json minReadySeconds=1.5 2>&1 | grep -q 'minReadySeconds must be a whole number of seconds from 0 to 599'
     # An exposure table that cannot work must fail the render, not the apiserver.
     ! helm template {{HELM_RELEASE}} {{CHART}} --set-json 'exposure=[{"name":"https","port":443,"bind":8443,"protocol":"HTTPS","transport":"TCP"},{"name":"pass","port":443,"bind":9443,"protocol":"TCP","transport":"TCP"}]' > /dev/null 2>&1
     ! helm template {{HELM_RELEASE}} {{CHART}} --set-json 'exposure=[{"name":"http","port":80,"bind":8080,"protocol":"HTTP","transport":"TCP"},{"name":"pg","port":5432,"bind":8080,"protocol":"TCP","transport":"TCP"}]' > /dev/null 2>&1
