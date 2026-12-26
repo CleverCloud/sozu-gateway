@@ -581,6 +581,7 @@ fn model(http2: bool, a: &Addrs) -> ir::Ir {
         retry_after: None,
         http2,
         health_check: None,
+        expect_proxy: false,
     };
     let backend = |cluster_id: &str, address: SocketAddr| ir::Backend {
         cluster_id: cluster_id.to_string(),

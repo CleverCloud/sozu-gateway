@@ -427,6 +427,7 @@ pub(super) fn build_routed(
             retry_after: None,
             http2: false,
             health_check: plan.health_check,
+            expect_proxy: false,
         });
         let mut reported = Vec::new();
         let addresses: Vec<(u64, Vec<SocketAddr>)> = plan

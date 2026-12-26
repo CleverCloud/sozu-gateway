@@ -2270,6 +2270,7 @@ fn a_deep_name_is_served_under_a_certificate_at_the_same_sozu_listener_only() {
         protocol: ExposedProtocol::Https,
         transport: None,
         owner: None,
+        proxy_protocol: false,
     });
     let out = build_https(
         &cfg,
@@ -2902,6 +2903,7 @@ fn listener_on_the_advertised_port_is_programmed() {
             protocol: ExposedProtocol::Http,
             transport: None,
             owner: None,
+            proxy_protocol: false,
         }],
         ..Default::default()
     };
@@ -2948,6 +2950,7 @@ fn standard_gateway_ports_are_accepted_on_unprivileged_binds() {
                 protocol: ExposedProtocol::Http,
                 transport: None,
                 owner: None,
+                proxy_protocol: false,
             },
             ExposedPort {
                 name: "https".into(),
@@ -2956,6 +2959,7 @@ fn standard_gateway_ports_are_accepted_on_unprivileged_binds() {
                 protocol: ExposedProtocol::Https,
                 transport: None,
                 owner: None,
+                proxy_protocol: false,
             },
         ],
         ..Default::default()
@@ -3443,6 +3447,7 @@ fn l4_config() -> BuildConfig {
         protocol: ExposedProtocol::Tcp,
         transport: Some("TCP".to_string()),
         owner: None,
+        proxy_protocol: false,
     });
     cfg.exposure.push(ExposedPort {
         name: "dns".to_string(),
@@ -3451,6 +3456,7 @@ fn l4_config() -> BuildConfig {
         protocol: ExposedProtocol::Udp,
         transport: Some("UDP".to_string()),
         owner: None,
+        proxy_protocol: false,
     });
     cfg
 }
@@ -4298,6 +4304,7 @@ fn a_listener_binds_to_the_entry_serving_its_own_port() {
                 protocol: ExposedProtocol::Https,
                 transport: Some("TCP".to_string()),
                 owner: None,
+                proxy_protocol: false,
             },
             ExposedPort {
                 name: "https-alt".to_string(),
@@ -4306,6 +4313,7 @@ fn a_listener_binds_to_the_entry_serving_its_own_port() {
                 protocol: ExposedProtocol::Https,
                 transport: Some("TCP".to_string()),
                 owner: None,
+                proxy_protocol: false,
             },
         ],
         ..Default::default()
@@ -4791,6 +4799,7 @@ mod redirect_port {
             protocol,
             transport: Some("TCP".to_string()),
             owner: None,
+            proxy_protocol: false,
         }
     }
 
@@ -9057,6 +9066,7 @@ mod backend_ref_filters {
             protocol: ExposedProtocol::Http,
             transport: Some("TCP".to_string()),
             owner: None,
+            proxy_protocol: false,
         };
         let cfg = BuildConfig {
             exposure: vec![exposed("http", 80, 8080), exposed("http-8080", 8080, 18080)],

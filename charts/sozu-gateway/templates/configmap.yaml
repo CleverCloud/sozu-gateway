@@ -37,6 +37,9 @@ data:
     [[listeners]]
     protocol = {{ lower .protocol | quote }}
     address = "0.0.0.0:{{ .bind }}"
+    {{- if .proxyProtocol }}
+    expect_proxy = true
+    {{- end }}
     {{- if eq .protocol "HTTPS" }}
     tls_versions = ["TLS_V12", "TLS_V13"]
     {{- if not (kindIs "invalid" $.Values.sozu.hardening.strictSniBinding) }}

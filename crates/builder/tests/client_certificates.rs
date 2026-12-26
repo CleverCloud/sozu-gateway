@@ -128,6 +128,7 @@ fn config(https_ports: &[u16]) -> BuildConfig {
         protocol: ExposedProtocol::Http,
         transport: None,
         owner: None,
+        proxy_protocol: false,
     }];
     for port in https_ports {
         exposure.push(ExposedPort {
@@ -137,6 +138,7 @@ fn config(https_ports: &[u16]) -> BuildConfig {
             protocol: ExposedProtocol::Https,
             transport: None,
             owner: None,
+            proxy_protocol: false,
         });
     }
     BuildConfig {

@@ -68,6 +68,7 @@ fn cluster(id: &str, lb: ir::LbAlgorithm, sticky: bool) -> ir::Cluster {
         retry_after: None,
         http2: false,
         health_check: None,
+        expect_proxy: false,
     }
 }
 
@@ -2435,4 +2436,42 @@ fn a_legacy_shadow_moves_each_compiled_route_from_its_r_key_to_its_q_key() {
         frontend_requests(&tr::reconcile(&shadow, &deleted).expect("reconcile")),
         vec![("remove http", PathRuleKind::Regex as i32, r_key)]
     );
+}
+
+/// `pg` behind a TCP listener, expecting the PROXY protocol or not.
+fn proxied_pg(expect_proxy: bool) -> ir::Ir {
+    let mut model = checked_pg(None);
+    model.clusters[0].expect_proxy = expect_proxy;
+    model
+}
+
+/// Sōzu reads the header because of the cluster on a plain TCP listener, and
+/// its config loader sets the listener's flag with it: both are emitted.
+#[test]
+fn ir_to_requests_with_l4_tcp_expecting_the_proxy_protocol() {
+    insta::assert_json_snapshot!(tr::ir_to_requests(&proxied_pg(true)));
+}
+
+/// The diff spells a changed listener Remove + Add + Activate, which the tiers
+/// would turn into a listener removed last. It is patched in place instead,
+/// and what a Sōzu state ends up holding is the desired one.
+#[test]
+fn a_tcp_listener_turning_the_proxy_protocol_on_or_off_is_patched_in_place() {
+    for on in [true, false] {
+        let (from, to) = (proxied_pg(!on), proxied_pg(on));
+        let requests = tr::reconcile(&from, &to).expect("reconcile");
+        let mut state = ConfigState::new();
+        for request in tr::ir_to_requests(&from).iter().chain(&requests) {
+            state.dispatch(request).unwrap_or_else(|e| panic!("{e}"));
+        }
+        let listeners: Vec<(bool, bool)> = state
+            .tcp_listeners
+            .values()
+            .map(|l| (l.active, l.expect_proxy))
+            .collect();
+        assert_eq!(listeners, [(true, on)], "{}", dump(&requests));
+        assert_eq!(state.clusters["pg"].proxy_protocol.is_some(), on);
+        assert_eq!(requests.len(), 2, "{}", dump(&requests));
+        assert!(tr::reconcile(&to, &to).expect("idempotent").is_empty());
+    }
 }

@@ -4,6 +4,26 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## PROXY protocol on chosen ports, opt-in
+
+New and off by default, so nothing changes until you ask: `proxyProtocol: true`
+on an `exposure` entry makes that HTTP, HTTPS or TCP listener read the client
+address from a PROXY protocol v2 header, and close every connection without
+one. Without it the rendered Sōzu config, the controller's settings and the
+commands it sends are the same as before.
+
+Before turning it on, read [PROXY protocol](features.md#proxy-protocol): the
+port must be reachable only through the load balancer that sends the header,
+and the two ends have to change together.
+
+**Before downgrading with a port using it, turn the header off at the load
+balancer.** An older chart ignores the key, and an older listener takes the
+header for the client's first bytes: HTTP and HTTPS connections fail, and a TCP
+backend receives it. The shadow file is no obstacle: the setting is an optional
+field an older controller ignores.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The
@@ -183,7 +203,9 @@ after the upgrade:
   with a single backendRef shares the port's own cluster, so it loses its
   backends too when an Ingress or HTTPRoute (or a GRPCRoute to a port
   declaring `kubernetes.io/h2c`) reaches that port; beside only GRPCRoutes,
-  which reach the port through its `.h2c` cluster, it keeps forwarding. A weighted TCPRoute or UDPRoute rule forwards
+  which reach the port through its `.h2c` cluster, it keeps forwarding, as it
+  does, untold, on a listener [expecting the PROXY protocol](#proxy-protocol-on-chosen-ports-opt-in),
+  where it has a cluster of its own. A weighted TCPRoute or UDPRoute rule forwards
   through a cluster of its own, which pools the endpoints of its Services'
   ports ([weighted backendRefs](#tcproute-and-udproute-rules-split-traffic-over-weighted-backendrefs)),
   so it keeps forwarding, even to a port the policy closes for HTTP routes,

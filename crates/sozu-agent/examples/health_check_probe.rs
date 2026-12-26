@@ -385,6 +385,7 @@ fn graph(
             retry_after: None,
             http2: false,
             health_check: check,
+            expect_proxy: false,
         }],
         backends: backends
             .iter()

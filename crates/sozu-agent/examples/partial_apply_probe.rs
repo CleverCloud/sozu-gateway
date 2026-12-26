@@ -386,6 +386,7 @@ fn cluster(id: &str) -> ir::Cluster {
         retry_after: None,
         http2: false,
         health_check: None,
+        expect_proxy: false,
     }
 }
 

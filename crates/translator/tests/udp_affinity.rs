@@ -14,6 +14,7 @@ fn graph() -> Ir {
             retry_after: None,
             http2: false,
             health_check: None,
+            expect_proxy: false,
         }],
         l4_frontends: vec![L4Frontend {
             cluster_id: "shared".into(),

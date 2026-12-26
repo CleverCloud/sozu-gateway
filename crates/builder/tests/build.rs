@@ -1882,6 +1882,7 @@ fn colliding_binds_are_detected_on_the_bind_not_the_advertised_key() {
                 protocol: ExposedProtocol::Http,
                 transport: None,
                 owner: None,
+                proxy_protocol: false,
             },
             ExposedPort {
                 name: "postgres".into(),
@@ -1890,6 +1891,7 @@ fn colliding_binds_are_detected_on_the_bind_not_the_advertised_key() {
                 protocol: ExposedProtocol::Tcp,
                 transport: None,
                 owner: None,
+                proxy_protocol: false,
             },
         ],
         ..Default::default()
@@ -1918,6 +1920,7 @@ fn the_chart_default_shape_is_collision_free() {
                 protocol: ExposedProtocol::Http,
                 transport: Some("TCP".into()),
                 owner: None,
+                proxy_protocol: false,
             },
             ExposedPort {
                 name: "https".into(),
@@ -1926,6 +1929,7 @@ fn the_chart_default_shape_is_collision_free() {
                 protocol: ExposedProtocol::Https,
                 transport: Some("TCP".into()),
                 owner: None,
+                proxy_protocol: false,
             },
         ],
         ..Default::default()
@@ -1954,6 +1958,7 @@ fn an_l4_port_names_its_owner_and_http_stays_shared() {
                 protocol: ExposedProtocol::Http,
                 transport: None,
                 owner: None,
+                proxy_protocol: false,
             },
             ExposedPort {
                 name: "postgres".into(),
@@ -1962,6 +1967,7 @@ fn an_l4_port_names_its_owner_and_http_stays_shared() {
                 protocol: ExposedProtocol::Tcp,
                 transport: None,
                 owner: Some("data".into()),
+                proxy_protocol: false,
             },
         ],
         ..Default::default()

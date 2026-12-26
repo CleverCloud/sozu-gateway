@@ -671,7 +671,9 @@ changes.
   one, while a weighted rule fails closed as for any invalid reference. Each entry is its own
   cluster — the first carrying a number keeps `namespace.service.port`,
   a later twin gets its protocol appended (`….53.tcp`), whatever route resolves it — so twins never
-  pool their pod ports, and a TCPRoute never shares a cluster with a UDPRoute.
+  pool their pod ports, and a TCPRoute never shares a cluster with a UDPRoute. The one exception
+  is a TCPRoute on an `exposure` entry that expects the PROXY protocol: Sōzu reads that header
+  per cluster, so the route gets a copy of the cluster, `<id>/proxy` (`split_proxy_clusters`).
   `kubernetes.io/h2c` turns `ir::Cluster::http2` on, and the translator emits it as `Some(true)` or
   not at all: an `AddCluster` without it resets Sōzu to HTTP/1.1, measured. `kubernetes.io/wss` is refused **in
   status only**: an HTTPRoute reads `ResolvedRefs: False`/`UnsupportedProtocol`, it and an

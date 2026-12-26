@@ -3785,6 +3785,7 @@ mod tests {
             protocol,
             transport: Some("TCP".into()),
             owner: None,
+            proxy_protocol: false,
         }
     }
 

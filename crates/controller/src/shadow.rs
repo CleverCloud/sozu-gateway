@@ -359,6 +359,7 @@ mod tests {
                 retry_after: None,
                 http2: false,
                 health_check: None,
+                expect_proxy: false,
             }],
             ..Default::default()
         };
@@ -446,6 +447,7 @@ mod tests {
                 retry_after: None,
                 http2: false,
                 health_check: None,
+                expect_proxy: false,
             }],
             ..Default::default()
         };
@@ -488,6 +490,7 @@ mod tests {
                 retry_after: None,
                 http2: false,
                 health_check: None,
+                expect_proxy: false,
             }],
             ..Default::default()
         };
@@ -603,6 +606,7 @@ mod tests {
         assert!(ir.clusters[0].max_connections_per_ip.is_none());
         assert!(!ir.clusters[0].http2);
         assert!(ir.clusters[0].health_check.is_none());
+        assert!(!ir.clusters[0].expect_proxy);
         assert!(ir.frontends[0].filters.redirect.is_none());
         assert!(!ir.frontends[0].path_only);
     }
@@ -653,6 +657,7 @@ mod tests {
                 retry_after: Some(5),
                 http2: true,
                 health_check: None,
+                expect_proxy: false,
             }],
             ..Default::default()
         };
@@ -672,6 +677,18 @@ mod tests {
         ir.clusters[0].http2 = true;
         let h2c = serde_json::to_value(&ir).unwrap();
         assert_eq!(h2c["clusters"][0]["http2"], true);
+    }
+
+    /// As for `http2`: a gateway without the PROXY protocol on a TCP port
+    /// persists the file the previous controller wrote.
+    #[test]
+    fn expect_proxy_is_persisted_only_when_set() {
+        let mut ir = applied_ir();
+        let plain = serde_json::to_string(&ir).unwrap();
+        assert!(!plain.contains("expect_proxy"), "{plain}");
+        ir.clusters[0].expect_proxy = true;
+        let json = serde_json::to_string(&ir).unwrap();
+        assert_eq!(serde_json::from_str::<Ir>(&json).unwrap(), ir);
     }
 
     fn generation_fixture(pids: [i32; 2]) -> SozuGeneration {
@@ -697,6 +714,7 @@ mod tests {
                 retry_after: None,
                 http2: false,
                 health_check: None,
+                expect_proxy: false,
             }],
             ..Default::default()
         }

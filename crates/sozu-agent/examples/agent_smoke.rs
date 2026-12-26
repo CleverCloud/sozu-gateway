@@ -46,6 +46,7 @@ async fn main() -> Result<()> {
             retry_after: None,
             http2: false,
             health_check: None,
+            expect_proxy: false,
         }],
         backends: vec![ir::Backend {
             cluster_id: cluster_id.clone(),

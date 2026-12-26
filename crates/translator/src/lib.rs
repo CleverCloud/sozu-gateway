@@ -38,9 +38,10 @@ use sozu_command_lib::proto::command::{
     request::RequestType, ActivateListener, AddBackend, AddCertificate, CertificateAndKey, Cluster,
     Header, HeaderMatchKind, HeaderPosition, HeaderPredicate, HealthCheckConfig, HealthCheckMode,
     ListenerType, LoadBalancingAlgorithms, LoadBalancingParams, PathRule, PathRuleKind,
-    RedirectPolicy, RedirectScheme, RemoveCertificate, ReplaceCertificate, Request,
-    RequestHttpFrontend, RequestTcpFrontend, RequestUdpFrontend, RulePosition, TcpListenerConfig,
-    UdpAffinityKey, UdpClusterConfig, UdpListenerConfig,
+    ProxyProtocolConfig, RedirectPolicy, RedirectScheme, RemoveCertificate, ReplaceCertificate,
+    Request, RequestHttpFrontend, RequestTcpFrontend, RequestUdpFrontend, RulePosition,
+    SocketAddress, TcpListenerConfig, UdpAffinityKey, UdpClusterConfig, UdpListenerConfig,
+    UpdateTcpListenerConfig,
 };
 use sozu_command_lib::state::ConfigState;
 use sozu_gw_ir as ir;
@@ -143,6 +144,11 @@ fn cluster_request(c: &ir::Cluster, udp: bool) -> Request {
         } else {
             c.health_check.as_ref().map(health_check_config)
         },
+        // What makes Sōzu read and strip the header on a TCP listener; see
+        // `ir::Cluster::expect_proxy`.
+        proxy_protocol: c
+            .expect_proxy
+            .then_some(ProxyProtocolConfig::ExpectHeader as i32),
         ..Default::default()
     })
     .into()
@@ -494,11 +500,14 @@ fn keyed_certs(certs: &[ir::Certificate]) -> Result<Vec<KeyedCert>, TranslatorEr
 // Layer 4 (TCP/UDP)
 // ----------------------------------------------------------------------------
 
-fn tcp_listener_add(addr: SocketAddr) -> Request {
+fn tcp_listener_add(addr: SocketAddr, expect_proxy: bool) -> Request {
     RequestType::AddTcpListener(TcpListenerConfig {
         address: addr.into(),
         public_address: None,
-        expect_proxy: false,
+        // Sōzu consults it only with SNI-scoped frontends, and reads the
+        // cluster's setting otherwise. Set all the same, as its own config
+        // loader does, so `sozu listener list` tells the truth.
+        expect_proxy,
         front_timeout: 60,
         back_timeout: 30,
         connect_timeout: 3,
@@ -600,12 +609,24 @@ fn check_l4_conflicts(l4: &[&ir::L4Frontend]) -> Result<(), TranslatorError> {
 
 /// `AddTcpListener`/`AddUdpListener` for each distinct L4 listen address (active,
 /// so `ConfigState::diff` derives the matching `ActivateListener`).
-fn l4_listener_adds(l4: &[ir::L4Frontend]) -> Vec<Request> {
+///
+/// A TCP listener expects the PROXY protocol when the one cluster it routes to
+/// does.
+fn l4_listener_adds(ir: &ir::Ir) -> Vec<Request> {
+    let expecting: BTreeSet<&str> = ir
+        .clusters
+        .iter()
+        .filter(|c| c.expect_proxy)
+        .map(|c| c.id.as_str())
+        .collect();
     let mut seen: BTreeSet<(ir::L4Protocol, SocketAddr)> = BTreeSet::new();
-    l4.iter()
+    ir.l4_frontends
+        .iter()
         .filter(|f| seen.insert((f.protocol, f.listener)))
         .map(|f| match f.protocol {
-            ir::L4Protocol::Tcp => tcp_listener_add(f.listener),
+            ir::L4Protocol::Tcp => {
+                tcp_listener_add(f.listener, expecting.contains(f.cluster_id.as_str()))
+            }
             ir::L4Protocol::Udp => udp_listener_add(f.listener),
         })
         .collect()
@@ -639,7 +660,7 @@ fn tier(req: &Request) -> u8 {
         | Some(RequestType::AddHttpsListener(_))
         | Some(RequestType::AddTcpListener(_))
         | Some(RequestType::AddUdpListener(_)) => 0,
-        Some(RequestType::ActivateListener(_)) => 1,
+        Some(RequestType::ActivateListener(_)) | Some(RequestType::UpdateTcpListener(_)) => 1,
         Some(RequestType::AddCluster(_)) => 2,
         Some(RequestType::AddBackend(_)) | Some(RequestType::AddUnixBackend(_)) => 3,
         // Within the tier, a request that takes a name off a certificate goes
@@ -1020,6 +1041,50 @@ fn drop_superseded_backend_removes(requests: Vec<Request>) -> Vec<Request> {
         .collect()
 }
 
+/// Patch a TCP listener whose settings changed instead of replacing it.
+///
+/// `ConfigState::diff` spells a changed listener Remove + Add + Activate on one
+/// address, which the tiers would reorder into Add + Activate + Remove: the
+/// listener would be gone at the end of the batch. Whether it expects the PROXY
+/// protocol is the only setting the IR varies, and Sōzu applies it in place,
+/// to the sessions accepted from then on, without closing the socket. With the
+/// chart a changed `exposure` rolls the Pod, so this serves a controller
+/// restarted alone with another table.
+fn update_tcp_listeners_in_place(previous: &ConfigState, requests: Vec<Request>) -> Vec<Request> {
+    let held: BTreeSet<SocketAddr> = previous
+        .tcp_listeners
+        .values()
+        .map(|l| l.address.into())
+        .collect();
+    let changed: BTreeSet<SocketAddr> = requests
+        .iter()
+        .filter_map(|req| match &req.request_type {
+            Some(RequestType::AddTcpListener(l)) => Some(l.address.into()),
+            _ => None,
+        })
+        .filter(|address| held.contains(address))
+        .collect();
+    let is_changed = |address: SocketAddress, proxy: i32| {
+        proxy == ListenerType::Tcp as i32 && changed.contains(&address.into())
+    };
+    requests
+        .into_iter()
+        .filter_map(|req| match &req.request_type {
+            Some(RequestType::AddTcpListener(l)) if changed.contains(&l.address.into()) => Some(
+                RequestType::UpdateTcpListener(UpdateTcpListenerConfig {
+                    address: l.address,
+                    expect_proxy: Some(l.expect_proxy),
+                    ..Default::default()
+                })
+                .into(),
+            ),
+            Some(RequestType::RemoveListener(l)) if is_changed(l.address, l.proxy) => None,
+            Some(RequestType::ActivateListener(l)) if is_changed(l.address, l.proxy) => None,
+            _ => Some(req),
+        })
+        .collect()
+}
+
 // ----------------------------------------------------------------------------
 // Diff building blocks
 // ----------------------------------------------------------------------------
@@ -1037,7 +1102,7 @@ fn routing_state(ir: &ir::Ir) -> Result<ConfigState, TranslatorError> {
     // to already exist in this transient state, and the diff handles activation.
     let l4 = unique_l4_frontends(&ir.l4_frontends);
     check_l4_conflicts(&l4)?;
-    requests.extend(l4_listener_adds(&ir.l4_frontends));
+    requests.extend(l4_listener_adds(ir));
     requests.extend(l4.into_iter().map(l4_frontend_request));
     let mut state = ConfigState::new();
     for req in canonicalize(requests) {
@@ -1169,7 +1234,7 @@ pub fn ir_to_requests(ir: &ir::Ir) -> Vec<Request> {
     requests.extend(http_frontend_requests(ir));
     requests.extend(ir.certificates.iter().map(add_certificate_request));
     // L4: add the listener, activate it, then attach the frontend (tiered).
-    requests.extend(l4_listener_adds(&ir.l4_frontends));
+    requests.extend(l4_listener_adds(ir));
     requests.extend(l4_listener_activations(&ir.l4_frontends));
     requests.extend(
         unique_l4_frontends(&ir.l4_frontends)
@@ -1188,7 +1253,10 @@ pub fn reconcile(previous: &ir::Ir, desired: &ir::Ir) -> Result<Vec<Request>, Tr
     let previous_state = routing_state(previous)?;
     let routing = drop_superseded_backend_removes(expand_cluster_removals(
         &previous_state,
-        previous_state.diff(&routing_state(desired)?),
+        update_tcp_listeners_in_place(
+            &previous_state,
+            previous_state.diff(&routing_state(desired)?),
+        ),
     ));
     let mut requests: Vec<(CertRank, Request)> = routing
         .into_iter()

@@ -1883,6 +1883,7 @@ mod tests {
             retry_after: None,
             http2: false,
             health_check: None,
+            expect_proxy: false,
         };
         let backend = |n: u8| ir::Backend {
             cluster_id: "c".to_string(),

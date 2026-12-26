@@ -228,6 +228,7 @@ fn inferred_names_are_scoped_to_their_listener_bind() {
         protocol: ExposedProtocol::Https,
         transport: Some("TCP".into()),
         owner: None,
+        proxy_protocol: false,
     });
     let out = build(&cfg, &inputs);
     assert_eq!(out.ir.certificates.len(), 2);

@@ -93,6 +93,7 @@ fn contenders(routes: usize, pods: usize, services: &[&str]) -> (BuildConfig, In
         protocol: ExposedProtocol::Tcp,
         transport: Some("TCP".to_string()),
         owner: None,
+        proxy_protocol: false,
     });
     let refs: Vec<Value> = services
         .iter()

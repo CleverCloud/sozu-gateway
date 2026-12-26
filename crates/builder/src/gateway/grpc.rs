@@ -255,6 +255,7 @@ fn unavailable_cluster(clusters: &mut BTreeMap<String, ir::Cluster>) -> String {
             retry_after: None,
             http2: false,
             health_check: None,
+            expect_proxy: false,
         });
     UNAVAILABLE_CLUSTER.to_string()
 }

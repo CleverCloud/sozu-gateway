@@ -1,0 +1,64 @@
+# proxy_protocol_probe (ad hoc: a Rust example built with the change that added `proxyProtocol` to the exposure table, and a Python client; neither source is in this repository) against a local sozu 2.3.7, 2026-12-26
+== binary: sozu 2.3.7 () +jemallocator +crypto-ring, sha256 89f2e729cec8bd712ac977434c1c24e532897cec1f4b3b044ad697a43bfb02a5
+== config: the chart's rendered config.toml (2 workers), socket and pid file moved, for the exposure http 80 -> 28600 and https 443 -> 28601, both with proxyProtocol: true (rendered as expect_proxy = true), tcp 28602 without it and tcp-pp 28603 with it
+== the probe stages one Gateway on the four ports, an HTTPRoute for pp.example.com to a Service `web` and one TCPRoute, attached to both TCP listeners, to a Service `db`, each Service with sozu.io/max-connections-per-ip: "1", through the real builder, translator (reconcile from the previous phase) and agent; three phases in one run, tcp-pp's proxyProtocol on, off, on
+== the client sends the bytes of each header itself, in front of the request or payload: v2 = PROXY, AF_INET/STREAM, from the source named to 192.0.2.1:443; LOCAL = the same with the LOCAL command; v1 = "PROXY TCP4 203.0.113.7 192.0.2.1 4242 443". The HTTP backend answers the X-Forwarded-For it read, the TCP one the bytes it read
+== "closed: <error>" is the client's own error on a connection Sōzu closed; which one it gets depends on timing. Not one of these reached a backend
+== tcp-pp proxyProtocol=true
+emitted ADD_TCP_LISTENER port 28602 expect_proxy=false
+emitted ADD_TCP_LISTENER port 28603 expect_proxy=true
+emitted ACTIVATE_LISTENER 
+emitted ACTIVATE_LISTENER 
+emitted ADD_CLUSTER "demo.db.28611" proxy_protocol=null
+emitted ADD_CLUSTER "demo.db.28611/proxy" proxy_protocol=0
+emitted ADD_CLUSTER "demo.web.28610" proxy_protocol=null
+emitted ADD_BACKEND 
+emitted ADD_BACKEND 
+emitted ADD_BACKEND 
+emitted ADD_CERTIFICATE 
+emitted ADD_HTTPS_FRONTEND 
+emitted ADD_HTTP_FRONTEND 
+emitted ADD_TCP_FRONTEND port 28602 cluster "demo.db.28611"
+emitted ADD_TCP_FRONTEND port 28603 cluster "demo.db.28611/proxy"
+HTTP v2 from 203.0.113.7: 'HTTP/1.1 200 OK | X-Forwarded-For: 203.0.113.7\n'
+HTTP no header: closed without an answer
+HTTP v1 header: closed without an answer
+HTTP v2 LOCAL: closed: ConnectionResetError
+HTTPS v2 from 203.0.113.7: 'HTTP/1.1 200 OK | X-Forwarded-For: 203.0.113.7\n'
+HTTPS no header: closed: SSLEOFError
+HTTPS v1 header: closed: BrokenPipeError
+HTTPS v2 LOCAL: closed: SSLEOFError
+TCP 28602 (plain) no header: "backend read b'hello'"
+TCP 28603 no header: closed without an answer
+TCP 28603 v2 header: "backend read b'hello'"
+TCP 28603 v1 header: closed without an answer
+cap 1 per worker, 2 workers, 8 connections kept open from one source: 2 served
+cap 1 per worker, 2 workers, 8 connections kept open from eight sources: 8 served
+== tcp-pp proxyProtocol=false
+emitted UPDATE_TCP_LISTENER port 28603 expect_proxy=false
+emitted REMOVE_TCP_FRONTEND port 28603 cluster "demo.db.28611/proxy"
+emitted ADD_TCP_FRONTEND port 28603 cluster "demo.db.28611"
+emitted REMOVE_BACKEND 
+emitted REMOVE_CLUSTER 
+TCP 28602 (plain) no header: "backend read b'hello'"
+TCP 28603 no header: "backend read b'hello, sixteen bytes and more'"
+TCP 28603 v2 header: "backend read b'\\r\\n\\r\\n\\x00\\r\\nQUIT\\n!\\x11\\x00\\x0c\\xcb\\x00q\\x07\\xc0\\x00\\x02\\x01\\x10\\x92\\x01\\xbbhello'"
+== tcp-pp proxyProtocol=true
+emitted UPDATE_TCP_LISTENER port 28603 expect_proxy=true
+emitted ADD_CLUSTER "demo.db.28611/proxy" proxy_protocol=0
+emitted ADD_BACKEND 
+emitted REMOVE_TCP_FRONTEND port 28603 cluster "demo.db.28611"
+emitted ADD_TCP_FRONTEND port 28603 cluster "demo.db.28611/proxy"
+TCP 28602 (plain) no header: "backend read b'hello'"
+TCP 28603 no header: closed without an answer
+TCP 28603 v2 header: "backend read b'hello'"
+TCP 28603 v1 header: closed without an answer
+cap 1 per worker, 2 workers, 8 connections kept open from one source: 2 served
+cap 1 per worker, 2 workers, 8 connections kept open from eight sources: 8 served
+HTTP, nothing sent: b'' after 10 s
+TCP 28603, 5 bytes sent and no header: b'' after 0 s
+$ curl --haproxy-protocol (v1): curl: (52) Empty reply from server
+== Sōzu's access log lines for the first three served connections (HTTP, HTTPS, TCP 28603), client address first
+203.0.113.7:4242 127.0.0.1:28610 ... 598μs/187μs/458μs/13μs/- 59 124 [] None http pp.example.com GET / 200 | H1::Complete
+203.0.113.7:4242 127.0.0.1:28610 ... 519μs/124μs/333μs/15μs/6000ns 59 124 [] None https pp.example.com GET / 200 | H1::Complete
+203.0.113.7:4242 127.0.0.1:28611 ... 397μs/90μs/-/4000ns/2000ns 33 21 [] None TCP -

@@ -50,6 +50,7 @@ fn config() -> BuildConfig {
             protocol,
             transport: Some(transport.to_string()),
             owner: None,
+            proxy_protocol: false,
         });
     }
     cfg
@@ -1413,4 +1414,125 @@ fn a_thousand_weighted_routes_contesting_a_socket_stay_linear() {
             winner: "demo/r0000".into()
         }]
     );
+}
+
+/// [`config`] with a second TCP port, 9400, behind a load balancer that sends
+/// the PROXY protocol.
+fn proxied_config() -> BuildConfig {
+    let mut cfg = config();
+    cfg.exposure.push(ExposedPort {
+        name: "proxied".to_string(),
+        port: 9400,
+        bind: 9400,
+        protocol: ExposedProtocol::Tcp,
+        transport: Some("TCP".to_string()),
+        owner: None,
+        proxy_protocol: true,
+    });
+    cfg
+}
+
+/// A TCP frontend: its port, its cluster, whether that expects the header, and
+/// the addresses and weights of its backends.
+type ProxiedFront = (u16, String, bool, Vec<(String, Option<i32>)>);
+
+/// The TCP frontends of one TCPRoute attached to `ports`, checking that no
+/// other cluster is left and that Sōzu's own state takes the whole.
+fn proxied_fronts(ports: &[u16], refs: Value) -> Vec<ProxiedFront> {
+    let listeners: Vec<Value> = ports
+        .iter()
+        .map(|p| json!({ "name": format!("p{p}"), "protocol": "TCP", "port": p }))
+        .collect();
+    let mut inputs = world(vec![], vec![]);
+    inputs.gateways = arcs(vec![from_json(json!({
+        "metadata": { "name": "gw", "namespace": "demo" },
+        "spec": { "gatewayClassName": "sozu", "listeners": listeners }
+    }))]);
+    inputs.tcp_routes = arcs(vec![from_json(json!({
+        "metadata": { "name": "db", "namespace": "demo", "creationTimestamp": OLD },
+        "spec": { "parentRefs": [{ "name": "gw" }], "rules": [{ "backendRefs": refs }] }
+    }))]);
+    let out = build(&proxied_config(), &inputs);
+    let mut state = ConfigState::new();
+    for request in tr::ir_to_requests(&out.ir) {
+        state.dispatch(&request).expect("Sōzu takes it");
+    }
+    let fronts: Vec<_> = out
+        .ir
+        .l4_frontends
+        .iter()
+        .map(|f| {
+            let cluster = out.ir.clusters.iter().find(|c| c.id == f.cluster_id);
+            let backends = out
+                .ir
+                .backends
+                .iter()
+                .filter(|b| b.cluster_id == f.cluster_id)
+                .inspect(|b| assert_eq!(b.backend_id, format!("{}#{}", f.cluster_id, b.address)))
+                .map(|b| (b.address.to_string(), b.weight))
+                .collect();
+            (
+                f.listener.port(),
+                f.cluster_id.clone(),
+                cluster.expect("declared").expect_proxy,
+                backends,
+            )
+        })
+        .collect();
+    assert_eq!(out.ir.clusters.len(), fronts.len());
+    fronts
+}
+
+/// Sōzu takes "expect the header" from the cluster, so one Service port or one
+/// weighted rule reached with and without the header is two clusters over the
+/// same pods; reached with it alone, only the expecting one is left.
+#[test]
+fn a_port_expecting_the_proxy_protocol_gets_a_cluster_of_its_own() {
+    let single = json!([{ "name": "v1", "port": TCP }]);
+    let split = json!([
+        { "name": "v1", "port": TCP, "weight": 7 }, { "name": "v2", "port": TCP, "weight": 3 }
+    ]);
+    for (refs, id) in [
+        (single, format!("demo.v1.{TCP}")),
+        (split, "tcproute/demo/db".to_string()),
+    ] {
+        let both = proxied_fronts(&[9300, 9400], refs.clone());
+        assert_eq!(both.len(), 2);
+        assert_eq!((both[0].0, &both[0].1, both[0].2), (9300, &id, false));
+        let proxied = format!("{id}/proxy");
+        assert_eq!((both[1].0, &both[1].1, both[1].2), (9400, &proxied, true));
+        assert!(!both[0].3.is_empty());
+        assert_eq!(both[0].3, both[1].3, "same pods, same weights");
+
+        assert_eq!(proxied_fronts(&[9400], refs), both[1..]);
+    }
+}
+
+/// The table the chart renders: absent reads false, and the flag is refused
+/// on a listener Sōzu would forward the header through.
+#[test]
+fn the_proxy_protocol_flag_is_read_from_the_exposure_and_refused_on_udp() {
+    let entry = |extra: &str, protocol: &str| -> ExposedPort {
+        serde_json::from_str(&format!(
+            r#"{{"name":"a","port":1,"bind":2000,"protocol":"{protocol}"{extra}}}"#
+        ))
+        .expect("an exposure entry")
+    };
+    assert!(!entry("", "TCP").proxy_protocol);
+    let on = r#","proxyProtocol":true"#;
+    for (protocol, refused) in [
+        ("HTTP", false),
+        ("HTTPS", false),
+        ("TCP", false),
+        ("UDP", true),
+        ("TLS", true),
+    ] {
+        let mut cfg = BuildConfig {
+            exposure: vec![entry("", protocol)],
+            ..Default::default()
+        };
+        assert!(cfg.unsupported_proxy_protocol().is_none());
+        cfg.exposure = vec![entry(on, protocol)];
+        assert_eq!(cfg.unsupported_proxy_protocol().is_some(), refused);
+    }
 }

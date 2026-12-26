@@ -39,6 +39,7 @@ fn config() -> BuildConfig {
         protocol: ExposedProtocol::Tcp,
         transport: Some("TCP".to_string()),
         owner: None,
+        proxy_protocol: false,
     });
     cfg.exposure.push(ExposedPort {
         name: "dns".to_string(),
@@ -47,6 +48,7 @@ fn config() -> BuildConfig {
         protocol: ExposedProtocol::Udp,
         transport: Some("UDP".to_string()),
         owner: None,
+        proxy_protocol: false,
     });
     cfg
 }
@@ -674,6 +676,34 @@ fn a_tcp_route_sharing_a_closed_port_is_told() {
     assert!(!tcp.resolved_refs);
     assert_eq!(tcp.resolved_refs_reason, "UnsupportedProtocol");
     assert_eq!(tcp.problems, vec![unsupported("btls", 443, true)]);
+}
+
+/// On a port expecting the PROXY protocol the TCPRoute has a cluster of its
+/// own, which no HTTP route shares: the port it reaches is closed to HTTP and
+/// keeps forwarding the client's own TLS.
+#[test]
+fn a_tcp_route_behind_the_proxy_protocol_keeps_forwarding_beside_a_closed_port() {
+    let mut inputs = inputs(
+        vec![web_route()],
+        vec![policy(
+            "btls",
+            "2026-01-01T00:00:00Z",
+            &[("tls-backend", Some("https"))],
+            valid_ca(),
+        )],
+    );
+    inputs.tcp_routes = arcs(vec![tcp_route()]);
+    let mut cfg = config();
+    for entry in &mut cfg.exposure {
+        entry.proxy_protocol = entry.protocol == ExposedProtocol::Tcp;
+    }
+    let out = build(&cfg, &inputs);
+    assert_eq!(backends_of(&out, "demo.tls-backend.443"), 0);
+    assert_eq!(backends_of(&out, "demo.tls-backend.443/proxy"), 1);
+    let shared = |id: &str| out.ir.clusters.iter().find(|c| c.id == id);
+    assert!(!shared("demo.tls-backend.443").expect("HTTP's").expect_proxy);
+    let tcp = parent(&out, "passthrough");
+    assert!(tcp.resolved_refs && tcp.problems.is_empty());
 }
 
 #[test]

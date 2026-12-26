@@ -46,6 +46,8 @@ assert [(item["protocol"], item["address"]) for item in listeners] == [
 ]
 assert config["front_timeout"] == 45
 check_h2c(True)
+# Only where the entry asks for it, and absent elsewhere rather than false.
+assert [item.get("expect_proxy") for item in listeners] == [None, None, True, True]
 for listener in listeners:
     assert listener["sozu_id_header"] == "x-proxy-id"
     assert listener["send_x_real_ip"] is True

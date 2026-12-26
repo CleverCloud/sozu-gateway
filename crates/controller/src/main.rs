@@ -106,7 +106,9 @@ struct Args {
     ///
     /// `port` is advertised (what a listener declares, what clients dial),
     /// `bind` is where Sōzu listens in the Pod, and `owner` — optional, layer-4
-    /// only — names the namespace allowed to claim the port. The HTTP ports
+    /// only — names the namespace allowed to claim the port. `proxyProtocol`
+    /// (optional, never on UDP) says a load balancer opens each connection
+    /// with a PROXY protocol v2 header. The HTTP ports
     /// also decide a GatewayClass feature claim (`status::supported_features`).
     /// Defaults to the two ports a gateway has always served, so the binary
     /// stays runnable on its own; the chart always sets it.
@@ -1411,6 +1413,14 @@ async fn main() -> Result<()> {
                 a.name,
                 b.name,
                 a.bind
+            );
+        }
+        if let Some(entry) = probe.unsupported_proxy_protocol() {
+            anyhow::bail!(
+                "exposure entry {:?} sets proxyProtocol on a {:?} listener — Sōzu reads the \
+                 PROXY protocol on HTTP, HTTPS and TCP listeners only",
+                entry.name,
+                entry.protocol
             );
         }
     }

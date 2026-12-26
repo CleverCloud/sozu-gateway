@@ -30,12 +30,14 @@
 //! nothing, so a port that only layer-4 routes reach is left alone. A
 //! single-backendRef TCPRoute shares the port's own cluster whatever the
 //! route kind, though, so it loses its backends too when that cluster is
-//! closed, and is told. A weighted TCPRoute or UDPRoute rule forwards through a
-//! cluster of its own instead, which pools the endpoints of its Service ports
-//! and is no port's cluster: no HTTP(S) frontend shares it, so a policy never
-//! closes it, and the rule keeps forwarding, untold, as on a port only
-//! layer-4 routes reach. A UDP port is never closed: a policy covers none, and
-//! a UDPRoute resolves its Service's UDP entry, a cluster of its own.
+//! closed, and is told; except on a listener expecting the PROXY protocol,
+//! where it has a copy no HTTP(S) frontend shares. A weighted TCPRoute or
+//! UDPRoute rule forwards through a cluster of its own instead, which pools
+//! the endpoints of its Service ports and is no port's cluster: no HTTP(S)
+//! frontend shares it, so a policy never closes it, and the rule keeps
+//! forwarding, untold, as on a port only layer-4 routes reach. A UDP port is
+//! never closed: a policy covers none, and a UDPRoute resolves its Service's
+//! UDP entry, a cluster of its own.
 //!
 //! Every policy closes what it targets, whatever its status: a valid one
 //! cannot be honoured, an invalid one must fail, and a conflicted one's
