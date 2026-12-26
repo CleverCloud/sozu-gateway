@@ -10,22 +10,22 @@
 # automatically; the annotations below only tune them (override host, set TTL).
 #
 # Verify the prerequisite (this controller's side):
-#   kubectl -n sozu-demo get ingress shop -o jsonpath='{.status.loadBalancer.ingress}'
+#   kubectl -n sozu-demo get ingress shop-dns -o jsonpath='{.status.loadBalancer.ingress}'
 #   # -> [{"ip":"<lb-ip>"}]  (this is what external-dns reads)
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: shop
+  name: shop-dns
   namespace: sozu-demo
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: shop
+      app: shop-dns
   template:
     metadata:
       labels:
-        app: shop
+        app: shop-dns
     spec:
       containers:
         - name: whoami
@@ -41,11 +41,11 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: shop
+  name: shop-dns
   namespace: sozu-demo
 spec:
   selector:
-    app: shop
+    app: shop-dns
   ports:
     - name: http
       port: 80
@@ -54,21 +54,21 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-  name: shop
+  name: shop-dns
   namespace: sozu-demo
   annotations:
-    external-dns.alpha.kubernetes.io/hostname: shop.example.com
+    external-dns.alpha.kubernetes.io/hostname: shop-dns.example.com
     external-dns.alpha.kubernetes.io/ttl: "120"
 spec:
   ingressClassName: sozu
   rules:
-    - host: shop.example.com
+    - host: shop-dns.example.com
       http:
         paths:
           - path: /
             pathType: Prefix
             backend:
               service:
-                name: shop
+                name: shop-dns
                 port:
                   number: 80

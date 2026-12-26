@@ -76,11 +76,20 @@ Then create a `GatewayClass` (with `controllerName: sozu.io/gateway-controller`)
 `HTTPRoute` — see [examples/api-gateway/gateway-api.yaml](../../examples/api-gateway/gateway-api.yaml). The controller
 reports `Accepted`/`Programmed`/`ResolvedRefs` status back on those objects.
 
+Apply that example after Step 3, not before: it uses the `sozu-demo` namespace Step 3 creates, and it
+serves the same `app.example.com`, which the older of the two routes would keep. Delete Step 3's
+Ingress first (`kubectl delete ingress whoami -n sozu-demo`), then create the `app-tls` Secret the
+example's HTTPS listener reads, with the commands at the end of
+[examples/ingress/README.md](../../examples/ingress/README.md).
+
 ## Step 3 — Route an application
 
-Deploy a demo app and an Ingress of class `sozu` (see [examples/](../../examples/README.md)):
+Deploy a demo app and an Ingress of class `sozu` (see [examples/](../../examples/README.md)). The
+manifest is a file of this repository, so run this from a checkout; it uses the `sozu-demo` namespace
+but does not create it:
 
 ```sh
+kubectl create namespace sozu-demo
 kubectl apply -f examples/ingress/demo-app.yaml
 ```
 

@@ -3,6 +3,8 @@
 # filters (header edits), and a redirect-only HTTPRoute (HTTP -> HTTPS). The TLS
 # Secret `app-tls` must exist in the gateway namespace (the e2e creates it from a
 # self-signed cert). Requires the Gateway API CRDs to be installed in the cluster.
+# Serves the same host as ../ingress/demo-app.yaml: delete that Ingress first, or
+# the older of the two keeps app.example.com.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
