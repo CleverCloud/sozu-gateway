@@ -1186,9 +1186,10 @@ async fn reconcile(
         config_maps: stores.config_maps.state(),
     };
 
-    // ListenerSets are answered from every Gateway of our class, before the
-    // scope narrows them, and by the default instance only.
-    let listener_sets =
+    // Both come from every Gateway, before the scope narrows them, and only on
+    // the default instance: its answers to ListenerSets, and the Gateways gone
+    // from under our route and policy status entries.
+    let (listener_sets, departed) =
         status::answer_listener_sets_then_scope(&cfg, &mut inputs, &args.gateway_scope);
     if let Some(uid) = &args.gateway_uid {
         anyhow::ensure!(
@@ -1320,6 +1321,11 @@ async fn reconcile(
     // Skippable for least-privilege deployments running without the
     // gateways/status RBAC grants, where every write would 403.
     if args.gateway_status_writes {
+        // First, so that the writes below find the room it frees in the lists
+        // the CRDs bound (32 parents, 16 ancestors). It names no reason a CA
+        // ConfigMap decides, so it does not wait for `policy_status_ready`,
+        // which an Ingress-only instance never reaches.
+        status::prune_departed_gateways(client, &args.controller_name, departed, &inputs).await;
         let route_updates = status::route_updates(
             &out.routes,
             &inputs,

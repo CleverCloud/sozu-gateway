@@ -4,6 +4,33 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## Status entries about a deleted Gateway are removed
+
+With `gatewayProvisioning.enabled`, deleting a Gateway stops the instance
+dedicated to it before that instance can clean up behind itself: the routes
+attached to the Gateway kept its `status.parents` entry, and a
+`BackendTLSPolicy` its `status.ancestors` entry, at their last value
+(`Accepted: True` on a served route) for good. The default instance now
+removes them: every entry under this controller's name whose Gateway no longer
+exists, or is no longer of a GatewayClass of this controller. It does the same
+for a Gateway it leaves to another instance with `--exclude-gateway`.
+
+The first reconcile after the upgrade also removes the entries left by Gateways
+deleted earlier, one status write per route or policy for each such Gateway.
+Nothing is routed differently, and there is nothing to do. Entries written by
+another controller, or about a Gateway of this controller that still exists,
+are left as they are. A deployment made only of `--gateway-scope` instances has
+no default instance: the entries of a Gateway deleted after its instance
+stopped stay there.
+
+The default instance reads the Gateway, then its GatewayClass, from the
+apiserver before it removes anything, which takes `get` on both; the chart
+grants it. Under a ClusterRole of your own without that verb, the entries stay
+and each reconcile logs a warning. With `rbac.allowGatewayStatusWrites: false`
+nothing is removed, like every other Gateway API status write.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The
@@ -2693,9 +2720,11 @@ and checks infrastructure drift every `controller.resyncSecs` (60 by default;
 checks current API identity before updating or removing resources and refuses
 to adopt a foreign object with a colliding name.
 Gateway deletion or loss of class ownership removes that Gateway's generated
-resources. The Helm-managed template ConfigMap owns them within the release
-namespace, so uninstalling the release also triggers Kubernetes garbage
-collection. An absent provisioner delays Gateway cleanup until it returns.
+resources, and the default instance then removes the status entries routes and
+BackendTLSPolicies still carry about it. The Helm-managed template ConfigMap
+owns them within the release namespace, so uninstalling the release also
+triggers Kubernetes garbage collection. An absent provisioner delays Gateway
+cleanup until it returns.
 Recreating the template ConfigMap, including a `fullnameOverride` change,
 changes the installation UID: its old instances are collected and replacements
 receive new names and addresses. Preserve that ConfigMap's identity during

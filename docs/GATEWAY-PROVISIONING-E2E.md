@@ -37,9 +37,10 @@ listener ports, no hostnames, and independent `/` routes. It checks:
    responses through both addresses.
 2. Worker ServiceAccounts cannot create Deployments in either the installation
    namespace or the temporary application namespace.
-3. Deleting one Gateway removes its generated resources. Recreating that name
-   creates a new UID and new resources. The other Gateway keeps its original
-   Deployment and Service, with continuous HTTP sampling during this lifecycle.
+3. Deleting one Gateway removes its generated resources, and its entry from the
+   route's `status.parents`. Recreating that name creates a new UID and new
+   resources. The other Gateway keeps its original Deployment and Service, with
+   continuous HTTP sampling during this lifecycle.
 4. Updating the recreated Gateway's route changes its backend. The installation
    template remains unchanged throughout the test.
 

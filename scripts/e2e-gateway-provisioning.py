@@ -298,6 +298,12 @@ class Run:
                 return True
         return False
 
+    def parent_removed(self, gateway, route):
+        parents = self.get("httproutes", route, namespace=self.test_namespace).get("status", {}).get("parents", [])
+        self.event("route-parents", route=route, parents=parents)
+        return not any(p.get("controllerName") == self.controller_name and p.get("parentRef", {}).get("name") == gateway
+                       for p in parents)
+
     def instance(self, gateway_name, uid, route, backend):
         self.wait(f"Gateway {gateway_name} current status", lambda: self.status_ready(gateway_name, uid, route))
         selector = f"{INSTALLATION}={self.installation_uid},{GATEWAY_UID}={uid}"
@@ -403,6 +409,8 @@ class Run:
             self.wait("first Gateway deletion", lambda: self.get("gateways", "gateway-a", namespace=self.test_namespace, optional=True) is None)
             self.wait("first instance garbage collection", lambda: self.collected(first))
             self.step("deleted-gateway-instance-collected", gateway_uid=first)
+            self.wait("deleted Gateway removed from its route's status", lambda: self.parent_removed("gateway-a", "route-a"))
+            self.step("deleted-gateway-route-status-removed", gateway_uid=first)
             recreated = self.gateway("gateway-a")
             if recreated == first:
                 raise AssertionError("recreated Gateway reused its predecessor's UID")
