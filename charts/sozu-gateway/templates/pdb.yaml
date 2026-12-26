@@ -1,9 +1,12 @@
 {{- define "sozu-gateway.pdb" -}}
-{{- if gt (int .Values.replicaCount) 1 }}
+{{- $autoscaled := and (kindIs "invalid" .Values.replicaCount) (not (kindIs "invalid" (.Values.pdb).maxUnavailable)) }}
+{{- if or $autoscaled (gt (int .Values.replicaCount) 1) }}
 # Only rendered with more than one replica: a budget over a single Pod can only
 # ever block every disruption or permit every one of them, and neither is a
 # budget. `maxUnavailable: 1` there would be the permissive half — an object
-# that says nothing.
+# that says nothing. A count left to an autoscaler (`replicaCount: null`) is
+# unknown here and usually above one, so it gets the budget, unless
+# `pdb.maxUnavailable` is null as well: that pair has always rendered none.
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:

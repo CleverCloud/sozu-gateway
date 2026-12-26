@@ -587,6 +587,9 @@ impl Provisioner {
                     .and_then(|s| serde_json::from_str(s).ok())
                     .unwrap_or_else(|| json!({}));
                 let mut patch = merge_patch(&previous, &desired);
+                if kind == Kind::Deployment {
+                    keep_live_replicas(&mut patch);
+                }
                 patch["metadata"]["uid"] = json!(live.uid().context("live object has no UID")?);
                 patch["metadata"]["resourceVersion"] = json!(live
                     .resource_version()
@@ -856,6 +859,17 @@ fn preserve_service_allocations(desired: &mut Value, live: &Value) {
                     }
                 }
             }
+        }
+    }
+}
+
+/// A template without a replica count leaves it to an autoscaler. Deleting the
+/// count a previous template set would hand over a single Pod instead, the
+/// apiserver's default, so the patch does not name the field at all.
+fn keep_live_replicas(patch: &mut Value) {
+    if let Some(spec) = patch.get_mut("spec").and_then(Value::as_object_mut) {
+        if spec.get("replicas").is_some_and(Value::is_null) {
+            spec.remove("replicas");
         }
     }
 }
