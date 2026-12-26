@@ -221,7 +221,9 @@ The translator deliberately uses **two different diff strategies**, and changes 
 get wrong:
 
 - **Routing graph** (clusters/backends/frontends): reuse Sōzu's own `ConfigState::diff` so the
-  semantics match the data plane exactly. Certificates are kept *out* of this path.
+  semantics match the data plane exactly. Certificates are kept *out* of this path, and so are
+  the backends both sides hold alike (`unchanged_backends`): `ConfigState` re-sorts a cluster's
+  whole list on every add, so folding them on every pass costs the square of the largest Service.
 - **Certificates**: diffed by hand, keyed by `(listener, fingerprint)` — Sōzu's own cert identity.
   This emits `ReplaceCertificate` for zero-gap rotation and, on an unchanged leaf, for a change of
   its names or of its served chain (DER, without copies of the leaf), which 2.3.2 applies in place;
@@ -405,10 +407,10 @@ attachment too, then uncounted for every parent arbitration takes `Accepted` awa
 still answered for (`SourcedFrontend::unavailable`). A rule a filter takes out tells whether a
 backend could serve it from the backendRef and the Service port alone
 (`gateway::rule_backend_servable`, a port without a ready pod counting), never by resolving its
-pods: it programs nothing, so it costs no more than its reference (a served rule still reads its
-Service's pods once per rule, as an HTTPRoute rule does). HTTPS listeners admit it; HTTP ones only with `--sozu-h2c-prior-knowledge`
-(`BuildConfig::h2c_prior_knowledge`), which the chart renders from the same
-`sozu.h2cPriorKnowledge` as Sōzu's listener option — never sent over the socket; off, a
+pods: it programs nothing, so it costs no more than its reference (served rules share one
+read of a Service port's pods per build: `Index::endpoints`). HTTPS listeners admit it; HTTP ones
+only with `--sozu-h2c-prior-knowledge` (`BuildConfig::h2c_prior_knowledge`), which the chart renders
+from the same `sozu.h2cPriorKnowledge` as Sōzu's listener option — never sent over the socket; off, a
 GRPCRoute is told `GrpcNeedsCleartextHttp2` only when no listener of its parent carries it, never
 when it is served over TLS (a permanent Warning on every route otherwise), and an HTTP listener
 whose `allowedRoutes.kinds` names GRPCRoute reads `Accepted: False` / `UnsupportedProtocol` and

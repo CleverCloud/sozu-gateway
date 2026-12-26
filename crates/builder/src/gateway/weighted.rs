@@ -50,6 +50,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
+use std::rc::Rc;
 
 use sozu_gw_ir as ir;
 
@@ -367,7 +368,7 @@ impl Target {
         &self,
         index: &Index,
         problems: &mut Vec<Problem>,
-    ) -> Result<(String, Vec<SocketAddr>), Problem> {
+    ) -> Result<(String, Rc<[SocketAddr]>), Problem> {
         let port = PortRef::L4Number(self.port, self.protocol);
         resolve_backends(index, &self.namespace, &self.service, &port, problems)
             .map(|(cluster_id, _, addresses)| (cluster_id, addresses))
@@ -429,7 +430,7 @@ pub(super) fn build_routed(
             health_check: plan.health_check,
         });
         let mut reported = Vec::new();
-        let addresses: Vec<(u64, Vec<SocketAddr>)> = plan
+        let addresses: Vec<(u64, Rc<[SocketAddr]>)> = plan
             .shares
             .iter()
             .map(|share| {
