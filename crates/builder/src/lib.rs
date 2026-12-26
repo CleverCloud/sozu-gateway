@@ -984,6 +984,15 @@ pub enum Problem {
     GatewaySpecUnsupported {
         field: &'static str,
     },
+    /// A listener sets `tls.options`, none of which this controller reads. The
+    /// listener is served as without them: the keys are each implementation's
+    /// own, so the Gateway API lets one it does not know be ignored, but its
+    /// author (a minimum TLS version, say) must not take it for applied.
+    ListenerTlsOptionsUnsupported {
+        listener: String,
+        /// The option names, sorted.
+        options: Vec<String>,
+    },
     /// An HTTPS listener the Gateway's `spec.tls.frontend` covers with
     /// client-certificate validation (mTLS), which this controller does not
     /// enforce: Sōzu checks client certificates per HTTPS listener, and the
@@ -1123,6 +1132,7 @@ impl Problem {
             Problem::FilterUnsupported { .. } => "FilterUnsupported",
             Problem::BackendRefNotPermitted { .. } => "BackendRefNotPermitted",
             Problem::GatewaySpecUnsupported { .. } => "GatewaySpecUnsupported",
+            Problem::ListenerTlsOptionsUnsupported { .. } => "ListenerTlsOptionsUnsupported",
             Problem::ClientCertificateValidationUnsupported { .. } => {
                 "ClientCertificateValidationUnsupported"
             }
@@ -1144,6 +1154,7 @@ impl Problem {
             Problem::PortNotExposed { listener, .. }
             | Problem::ListenerPortNotOwned { listener, .. }
             | Problem::NamespaceSelectorInvalid { listener, .. }
+            | Problem::ListenerTlsOptionsUnsupported { listener, .. }
             | Problem::ClientCertificateValidationUnsupported { listener, .. }
             | Problem::CACertificateRefInvalid { listener, .. }
             | Problem::CACertificateRefNotResolved { listener, .. }
@@ -1750,6 +1761,25 @@ impl std::fmt::Display for Unbounded<'_> {
                 f,
                 "Gateway field {field} is not honoured by this controller and is ignored"
             ),
+            Problem::ListenerTlsOptionsUnsupported { listener, options } => {
+                // Up to sixteen names of up to 317 bytes each: a few are
+                // listed, each clipped, and the others counted, so the
+                // message keeps its end within the budget.
+                const SHOWN: usize = 3;
+                const NAME: usize = 120;
+                let names: Vec<_> = options.iter().take(SHOWN).map(|o| clip(o, NAME)).collect();
+                let more = match options.len().saturating_sub(SHOWN) {
+                    0 => String::new(),
+                    n => format!(" and {n} more"),
+                };
+                write!(
+                    f,
+                    "listener {:?} sets tls.options {}{more}, which this controller does not \
+                     read: they change nothing about how the listener is served",
+                    clip(listener, MESSAGE_PIECE),
+                    names.join(", ")
+                )
+            }
             // The listener name and the reference are tenant-chosen (up to
             // 253 bytes each, a reference four such pieces), and the message
             // is an Event note, refused past 1 kB and never retried (see

@@ -499,6 +499,20 @@ fn build_listener(
         grpc_needs_h2c: false,
     };
 
+    // Told whatever becomes of the listener, so that one refused for another
+    // reason has both fixed in one round.
+    if let Some(options) = l
+        .tls
+        .as_ref()
+        .and_then(|tls| tls.options.as_ref())
+        .filter(|options| !options.is_empty())
+    {
+        problems.push(Problem::ListenerTlsOptionsUnsupported {
+            listener: l.name.clone(),
+            options: options.keys().cloned().collect(),
+        });
+    }
+
     // A selector that *parses* is just another admission policy and changes
     // nothing about programming the listener. One we cannot evaluate fails
     // closed exactly like the other fail-closed paths: the listener admits no
@@ -816,7 +830,10 @@ pub(crate) fn build_gateway(
     frontends: &mut Vec<SourcedFrontend>,
     certificates: &mut Vec<ClaimedCert>,
 ) -> GatewayBuildResults {
-    // 1. GatewayClasses we own (controllerName matches).
+    // 1. GatewayClasses we own (controllerName matches). A `parametersRef`,
+    // which is not read, does not count: refusing the class for it would take
+    // every Gateway of the class out of service. The class's status says it
+    // is ignored instead.
     let mut classes = Vec::new();
     let mut our_classes: BTreeSet<String> = BTreeSet::new();
     for gc in &inputs.gateway_classes {

@@ -107,6 +107,32 @@ fn problems_message(problems: &[&Problem], fallback: &str) -> String {
     share_out(&lines, &more_suffix(extra), MAX_MESSAGE_BYTES)
 }
 
+/// Whether `problem` can explain a condition that is `False`. Unread
+/// `tls.options` never can: they change nothing about how a listener is served,
+/// so beside a refusal they would name the wrong cause, or push the right one
+/// out of a message that shows only a few. The listener's Programmed message
+/// tells them after everything else instead ([`with_unread_options`]).
+fn is_cause(problem: &Problem) -> bool {
+    !matches!(problem, Problem::ListenerTlsOptionsUnsupported { .. })
+}
+
+/// A listener's Programmed `message`, then the `tls.options` it sets, which are
+/// not read. Every listener tells its own, served or refused: the Event
+/// recorder folds the reports of one Gateway into a single Event, which names
+/// only the first listener. They come after the capped list of problems, so
+/// they neither hide a cause nor get counted out of it; five problems and this
+/// one, at most 900 bytes each, stay well within [`MAX_MESSAGE_BYTES`].
+fn with_unread_options<'a>(
+    mut message: String,
+    problems: impl Iterator<Item = &'a Problem>,
+) -> String {
+    for problem in problems.filter(|p| !is_cause(p)) {
+        message.push_str("; ");
+        message.push_str(&problem.to_string());
+    }
+    message
+}
+
 /// " (+N more)", or nothing when nothing is left out.
 fn more_suffix(extra: usize) -> String {
     if extra > 0 {
@@ -626,6 +652,37 @@ fn features_equal(
     current.is_some() && list_unchanged(current, desired)
 }
 
+/// The `Accepted` message of a class of ours. Its `spec.parametersRef` is not
+/// read, and the class is accepted all the same: the Gateway API would rather
+/// have it refused (`InvalidParameters`, a SHOULD), but every Gateway of a class
+/// that has worked so far would be refused with it. So the message says it.
+fn gatewayclass_accepted_message(class: &DynamicObject) -> String {
+    const ACCEPTED: &str = "Accepted by sozu-gateway";
+    let Some(parameters) = class
+        .data
+        .get("spec")
+        .and_then(|spec| spec.get("parametersRef"))
+        .filter(|parameters| !parameters.is_null())
+    else {
+        return ACCEPTED.to_string();
+    };
+    let field = |key: &str| parameters.get(key).and_then(Value::as_str).unwrap_or("");
+    let group = match field("group") {
+        "" => "core",
+        group => group,
+    };
+    let namespace = match field("namespace") {
+        "" => String::new(),
+        namespace => format!("{namespace}/"),
+    };
+    format!(
+        "{ACCEPTED}; spec.parametersRef {group}/{} {namespace}{} is not read: this controller \
+         supports no parameters, and the class's Gateways are served as without it",
+        field("kind"),
+        field("name")
+    )
+}
+
 async fn write_gatewayclass(
     client: &Client,
     gc: &GatewayClassResult,
@@ -643,11 +700,12 @@ async fn write_gatewayclass(
                 type_: "Accepted",
                 status: true,
                 reason: "Accepted",
-                message: "Accepted by sozu-gateway".to_string(),
+                message: gatewayclass_accepted_message(&current),
             }],
             cur,
             // The live generation is one this condition holds for: it reads only
-            // `controllerName`, which is immutable for the life of the object.
+            // `controllerName`, which is immutable for the life of the object,
+            // and `parametersRef`, off this very read.
             current.metadata.generation,
         );
         // The no-op guard has to cover the features too. Comparing conditions
@@ -719,11 +777,12 @@ fn build_listeners_status(gw: &GatewayResult, current: &DynamicObject) -> Vec<Li
                 .and_then(|cl| raw_list(Some(cl), "conditions"));
             // Problems that name this listener carry the user-facing detail
             // for its False conditions.
-            let listener_problems: Vec<&Problem> = gw
-                .problems
-                .iter()
-                .filter(|p| p.listener() == Some(l.name.as_str()))
-                .collect();
+            let own_problems = || {
+                gw.problems
+                    .iter()
+                    .filter(|p| p.listener() == Some(l.name.as_str()))
+            };
+            let listener_problems: Vec<&Problem> = own_problems().filter(|p| is_cause(p)).collect();
             let conditions = build_conditions(
                 LISTENER_CONDITIONS,
                 &[
@@ -744,24 +803,27 @@ fn build_listeners_status(gw: &GatewayResult, current: &DynamicObject) -> Vec<Li
                         type_: "Programmed",
                         status: l.programmed,
                         reason: l.programmed_reason,
-                        message: if l.programmed {
-                            // A name an older object claims leaves the
-                            // listener programmed — its routes are served,
-                            // under that object's certificate — so the loss is
-                            // told here, as an L4 route conflict is told in a
-                            // route's Accepted condition.
-                            let claimed: Vec<&Problem> = listener_problems
-                                .iter()
-                                .copied()
-                                .filter(|p| matches!(p, Problem::CertificateNameClaimed { .. }))
-                                .collect();
-                            problems_message(&claimed, "Listener programmed into Sōzu")
-                        } else {
-                            problems_message(
-                                &listener_problems,
-                                "Listener could not be programmed into Sōzu",
-                            )
-                        },
+                        message: with_unread_options(
+                            if l.programmed {
+                                // A name an older object claims leaves the
+                                // listener programmed — its routes are served,
+                                // under that object's certificate — so the loss is
+                                // told here, as an L4 route conflict is told in a
+                                // route's Accepted condition.
+                                let claimed: Vec<&Problem> = listener_problems
+                                    .iter()
+                                    .copied()
+                                    .filter(|p| matches!(p, Problem::CertificateNameClaimed { .. }))
+                                    .collect();
+                                problems_message(&claimed, "Listener programmed into Sōzu")
+                            } else {
+                                problems_message(
+                                    &listener_problems,
+                                    "Listener could not be programmed into Sōzu",
+                                )
+                            },
+                            own_problems(),
+                        ),
                     },
                     Desired {
                         type_: "ResolvedRefs",
@@ -807,7 +869,7 @@ fn build_gateway_conditions(
     published: &Publication,
 ) -> Vec<RawCondition> {
     let cur = raw_list(current.data.get("status"), "conditions");
-    let all_problems: Vec<&Problem> = gw.problems.iter().collect();
+    let all_problems: Vec<&Problem> = gw.problems.iter().filter(|p| is_cause(p)).collect();
     let (programmed, reason, mut message) = if !gw.programmed {
         let mut message = problems_message(&all_problems, "No listeners could be programmed");
         // `Invalid` stays the reason, but a requested address that cannot be
@@ -3635,6 +3697,100 @@ mod tests {
         );
     }
 
+    /// A listener's Programmed message ends with the `tls.options` it sets,
+    /// served or refused, and each listener tells its own: one Event may stand
+    /// for all of them. They never explain a False condition: the cause, or the
+    /// generic sentence when none names the listener, comes first, and no other
+    /// condition mentions them.
+    #[test]
+    fn ignored_tls_options_are_told_on_every_listener_after_any_cause() {
+        let https = |name: &str, port: u16| {
+            json!({ "name": name, "protocol": "HTTPS", "port": port, "tls": {
+                "certificateRefs": [{ "name": "missing" }],
+                "options": { (format!("example.com/{name}")): "1.3" } } })
+        };
+        let object = json!({
+            "metadata": { "name": "gw", "namespace": "demo", "generation": 1 },
+            "spec": { "gatewayClassName": "sozu", "listeners": [
+                { "name": "http", "protocol": "HTTP", "port": 80 },
+                https("https-a", 443),
+                https("https-b", 9443)
+            ] }
+        });
+        let inputs = sozu_gw_builder::Inputs {
+            gateway_classes: vec![class_object("sozu", "sozu.io/gateway-controller")],
+            gateways: vec![Arc::new(serde_json::from_value(object).unwrap())],
+            ..Default::default()
+        };
+        let mut gw = sozu_gw_builder::build(&sozu_gw_builder::BuildConfig::default(), &inputs)
+            .gateways
+            .remove(0);
+        let current: DynamicObject = serde_json::from_value(current_gateway()).unwrap();
+        let message = |gw: &GatewayResult, listener: usize, type_: &str| {
+            let listeners = build_listeners_status(gw, &current);
+            let conditions = &listeners[listener].conditions;
+            let condition = conditions.iter().find(|c| c["type"] == type_).unwrap();
+            condition["message"].as_str().unwrap().to_string()
+        };
+        let told = |listener: &str| {
+            format!("; listener {listener:?} sets tls.options example.com/{listener}, which")
+        };
+
+        // No certificate: `SecretNotFound` names no listener.
+        let refused = message(&gw, 1, "Programmed");
+        let cause = "Listener could not be programmed into Sōzu";
+        assert!(
+            refused.starts_with(&format!("{cause}{}", told("https-a"))),
+            "{refused}"
+        );
+        assert_eq!(
+            message(&gw, 1, "ResolvedRefs"),
+            "Listener references could not be resolved"
+        );
+
+        // Refused for its port: the port comes first, and alone elsewhere.
+        let refused = message(&gw, 2, "Programmed");
+        let at = refused.find(&told("https-b")).expect(&refused);
+        assert!(refused[..at].contains("9443"), "{refused}");
+        assert!(!refused.contains("https-a"), "{refused}");
+        let accepted = message(&gw, 2, "Accepted");
+        assert!(accepted.contains("9443"), "{accepted}");
+        assert!(!accepted.contains("tls.options"), "{accepted}");
+        let conditions = build_gateway_conditions(&gw, &current, &Publication::NotPublished);
+        assert_eq!(conditions[0]["reason"], "ListenersNotValid");
+        let invalid = conditions[0]["message"].as_str().unwrap();
+        assert!(invalid.contains("9443"), "{invalid}");
+        for condition in &conditions {
+            let message = condition["message"].as_str().unwrap();
+            assert!(!message.contains("tls.options"), "{message}");
+        }
+
+        // Served, and past more claimed names than a message shows.
+        gw.listeners[1].programmed = true;
+        gw.listeners[1].programmed_reason = "Programmed";
+        assert!(message(&gw, 1, "Programmed")
+            .starts_with(&format!("Listener programmed into Sōzu{}", told("https-a"))));
+        assert_eq!(
+            message(&gw, 0, "Programmed"),
+            "Listener programmed into Sōzu"
+        );
+        gw.problems
+            .extend((0..6).map(|i| Problem::CertificateNameClaimed {
+                secret: format!("tls-{i}"),
+                listener: Some("https-a".into()),
+                names: vec![sozu_gw_builder::ClaimedName {
+                    name: "api.example.com".into(),
+                    owner_kind: "Ingress",
+                    owner: "victim/web".into(),
+                }],
+            }));
+        let served = message(&gw, 1, "Programmed");
+        assert!(
+            served.contains(&format!("(+1 more){}", told("https-a"))),
+            "{served}"
+        );
+    }
+
     /// An HTTPS listener refused for the client-certificate validation it asks
     /// for says why in its Accepted condition, in either mode, and its
     /// unread CA reference fails ResolvedRefs, saying it was not read. The
@@ -5926,6 +6082,59 @@ mod tests {
         );
         assert_eq!(conditions[2]["type"], "Accepted");
         assert_eq!(conditions.len(), 3);
+    }
+
+    /// A class with a `parametersRef` stays accepted, or its Gateways would go
+    /// with it, and its message says the reference is not read. It follows the
+    /// spec it was read with, and a pass that changes nothing writes nothing.
+    #[tokio::test]
+    async fn gatewayclass_status_says_its_parameters_are_not_read() {
+        let class = GatewayClassResult {
+            name: "sozu".into(),
+            accepted: true,
+        };
+        let accepted = |state: &Arc<std::sync::Mutex<MockApi>>| {
+            let state = state.lock().unwrap();
+            let conditions = state.object["status"]["conditions"].as_array().unwrap();
+            typed(conditions.iter().find(|c| c["type"] == "Accepted").unwrap())
+        };
+        for (reference, told) in [
+            (
+                json!({ "group": "example.com", "kind": "GatewayConfig", "name": "internal" }),
+                "spec.parametersRef example.com/GatewayConfig internal is not read",
+            ),
+            (
+                json!({ "group": "", "kind": "ConfigMap", "namespace": "infra", "name": "lb" }),
+                "spec.parametersRef core/ConfigMap infra/lb is not read",
+            ),
+        ] {
+            let mut object = current_gatewayclass();
+            object["spec"]["parametersRef"] = reference;
+            let (client, state) = mock_client(object, false, false);
+            write_gatewayclass(&client, &class, &[]).await.unwrap();
+            let condition = accepted(&state);
+            assert_eq!(
+                (condition.status.as_str(), condition.reason.as_str()),
+                ("True", "Accepted")
+            );
+            assert!(condition.message.contains(told), "{}", condition.message);
+            write_gatewayclass(&client, &class, &[]).await.unwrap();
+            assert_eq!(state.lock().unwrap().patches, 1, "a second pass is a no-op");
+
+            // The reference removed, the message goes with it.
+            {
+                let mut state = state.lock().unwrap();
+                state.object["spec"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("parametersRef");
+                state.object["metadata"]["generation"] = json!(2);
+            }
+            write_gatewayclass(&client, &class, &[]).await.unwrap();
+            let condition = accepted(&state);
+            assert_eq!(condition.message, "Accepted by sozu-gateway");
+            assert_eq!(condition.observed_generation, Some(2));
+        }
     }
 
     /// Every replica of the default instance writes the same GatewayClass

@@ -4,6 +4,27 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## Unread GatewayClass parameters and listener TLS options are reported
+
+`GatewayClass.spec.parametersRef` and a Gateway listener's `tls.options` have
+never been read, and nothing said so. They still are not, and nothing changes
+in what is served or accepted, but on the first reconcile after the upgrade:
+
+- a GatewayClass with a `parametersRef` keeps `Accepted: True`, its message now
+  naming the reference and saying it is not read. While old and new Pods run
+  side by side, that message flips between the two wordings;
+- a Gateway listener with `tls.options` gets a `ListenerTlsOptionsUnsupported`
+  Warning Event on its Gateway, and the message of its `Programmed` condition,
+  whose status does not change, ends with the names of the options (the first
+  three, the others counted). When several listeners of a Gateway set some,
+  one Event may stand for all of them and name only the first: read each
+  listener's `Programmed` message. **If you set a minimum TLS version or a
+  cipher list this way, it was never enforced.**
+
+Remove the fields to clear the reports.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The

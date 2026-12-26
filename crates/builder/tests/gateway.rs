@@ -3236,6 +3236,104 @@ fn an_unsupported_address_report_stays_within_an_event_note() {
     assert!(message.contains("example.com/"), "{message}");
 }
 
+/// A listener's `tls.options` are not read: the listener is served as without
+/// them, and each listener setting some is told, by name, which it set.
+#[test]
+fn listener_tls_options_are_reported_and_change_nothing_served() {
+    let plain = build(
+        &BuildConfig::default(),
+        &served_https_gateway(https_gateway()),
+    );
+    let with_options = |options: serde_json::Value| {
+        let mut gateway = https_gateway();
+        gateway.spec.listeners[0].tls.as_mut().unwrap().options = Some(from_json(options));
+        build(&BuildConfig::default(), &served_https_gateway(gateway))
+    };
+
+    let out = with_options(json!({ "example.com/min-tls-version": "1.3" }));
+    let gateway = &out.gateways[0];
+    assert!(gateway.accepted && gateway.programmed);
+    assert_eq!(gateway.accepted_reason, "Accepted");
+    assert_eq!(gateway.listeners, plain.gateways[0].listeners);
+    assert_eq!(out.ir, plain.ir);
+    let [problem] = gateway.problems.as_slice() else {
+        panic!("one report: {:?}", gateway.problems);
+    };
+    assert_eq!(problem.reason(), "ListenerTlsOptionsUnsupported");
+    assert_eq!(
+        problem.listener(),
+        Some(gateway.listeners[0].name.as_str()),
+        "the listener's own conditions can cite it"
+    );
+    let message = problem.to_string();
+    assert!(message.contains("example.com/min-tls-version"), "{message}");
+    assert!(message.contains("not read"), "{message}");
+
+    // An empty map asks for nothing.
+    let out = with_options(json!({}));
+    assert!(out.gateways[0].problems.is_empty());
+}
+
+/// A listener refused for another reason is told of its options too, so both
+/// are fixed in one round.
+#[test]
+fn a_refused_listener_still_reports_its_tls_options() {
+    let mut gateway = https_gateway();
+    gateway.spec.listeners[0].port = 9443;
+    gateway.spec.listeners[0].tls.as_mut().unwrap().options =
+        Some(from_json(json!({ "example.com/min-tls-version": "1.3" })));
+    let out = build(&BuildConfig::default(), &served_https_gateway(gateway));
+    let reasons: Vec<_> = out.gateways[0]
+        .problems
+        .iter()
+        .map(|p| p.reason())
+        .collect();
+    assert_eq!(reasons, ["ListenerTlsOptionsUnsupported", "PortNotExposed"]);
+    assert_eq!(
+        out.gateways[0].listeners[0].accepted_reason,
+        "PortUnavailable"
+    );
+}
+
+/// The report is an Event note: sixteen options (the CRD's limit) of the
+/// longest names stay within it, the ones not listed counted.
+#[test]
+fn a_tls_options_report_stays_within_an_event_note() {
+    let options: BTreeMap<String, String> = (0..16)
+        .map(|i| {
+            (
+                format!("{i:02}{}/{}", "a".repeat(240), "b".repeat(63)),
+                "v".into(),
+            )
+        })
+        .collect();
+    let mut gateway = https_gateway();
+    gateway.spec.listeners[0].name = "l".repeat(253);
+    gateway.spec.listeners[0].tls.as_mut().unwrap().options = Some(options);
+    let out = build(&BuildConfig::default(), &served_https_gateway(gateway));
+    let message = out.gateways[0].problems[0].to_string();
+    assert!(message.len() <= 900, "{} bytes", message.len());
+    assert!(message.contains("and 13 more"), "{message}");
+    assert!(message.contains("not read"), "{message}");
+}
+
+/// A class is ours by its `controllerName` alone: a `parametersRef`, which is
+/// not read, never takes its Gateways out of service.
+#[test]
+fn a_class_with_parameters_still_serves_its_gateways() {
+    let mut inputs = served_https_gateway(https_gateway());
+    let plain = build(&BuildConfig::default(), &inputs);
+    let mut class = gateway_class("sozu.io/gateway-controller");
+    class.spec.parameters_ref = Some(from_json(json!({
+        "group": "example.com", "kind": "GatewayConfig", "name": "internal"
+    })));
+    inputs.gateway_classes = arcs(vec![class]);
+    let out = build(&BuildConfig::default(), &inputs);
+    assert!(out.gateway_classes[0].accepted);
+    assert_eq!(out.gateways, plain.gateways);
+    assert_eq!(out.ir, plain.ir);
+}
+
 #[test]
 fn infrastructure_without_parameters_does_not_reject_the_gateway() {
     let mut gateway = http_gateway();
