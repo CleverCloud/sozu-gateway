@@ -39,7 +39,7 @@
 //! nothing in common — they are foreign types, so the trait tying them together
 //! ([`RouteParents`]) is declared here and implemented once per kind.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::scope::GatewayScope;
@@ -1136,11 +1136,11 @@ async fn write_gateway(
     let listeners = build_listeners_status(gw, &current);
     // Publish the LoadBalancer address into the Gateway's status (what
     // external-dns's gateway-httproute source reads), at most the sixteen the
-    // CRD admits (`status_addresses`). Skipped when there is no address yet.
-    // Scope alone cannot attribute an old address to a previous instance;
-    // preserve it while Programmed=False signals the pending state.
-    let addresses_unchanged =
-        addresses.is_empty() || list_unchanged(raw_list(status, "addresses"), &addresses);
+    // CRD admits (`status_addresses`). An empty list is written like any other:
+    // an address the Service no longer has may already belong to somebody
+    // else, and DNS automation keeps sending the routes' hostnames to whatever
+    // is listed here, whatever `Programmed` says.
+    let addresses_unchanged = list_unchanged(raw_list(status, "addresses"), &addresses);
     let listeners_unchanged = list_unchanged(raw_list(status, "listeners"), &listeners);
     // Both condition lists, the Gateway's and each listener's, are merged ones
     // that carry other controllers' conditions as read: only ours can differ,
@@ -1171,7 +1171,7 @@ async fn write_gateway(
     let mut status = serde_json::Map::new();
     status.insert("conditions".to_string(), json!(desired));
     status.insert("listeners".to_string(), json!(listeners));
-    if !addresses.is_empty() {
+    if !addresses_unchanged {
         status.insert("addresses".to_string(), json!(addresses));
     }
     if let Some(count) = attached_listener_sets {
@@ -2450,21 +2450,64 @@ pub(crate) fn lb_points(svc: &Service) -> Vec<IngressLoadBalancerIngress> {
     points
 }
 
+/// What this process published into Ingress statuses, by `(namespace, name)`.
+///
+/// Nothing in an Ingress's status says who wrote an entry, and other
+/// controllers write the same list, so withdrawing an address takes a record
+/// of having published it. The record is this process's own: it is rebuilt from
+/// the Ingresses found holding the current address, but an address that went
+/// away while no controller was running is not attributed, and stays.
+#[derive(Debug, Default)]
+pub struct IngressPublications(BTreeMap<(String, String), IngressPublication>);
+
+#[derive(Debug, Default)]
+struct IngressPublication {
+    /// The Ingress written to: a later one of the same name owes us nothing.
+    uid: Option<String>,
+    points: Vec<IngressLoadBalancerIngress>,
+}
+
 /// Publish the gateway's external address into each managed Ingress's
-/// `.status.loadBalancer.ingress`. Loop-safe (skips no-op patches) and
-/// best-effort. Does nothing when there is no address yet, so a still-pending
-/// LoadBalancer never clears an Ingress's status.
+/// `.status.loadBalancer.ingress`, and withdraw what `record` says was
+/// published from the Ingresses that must no longer carry it: all of them when
+/// the Service has no address any more, else those that left our class.
+///
+/// Loop-safe (skips no-op patches) and best-effort. A withdrawal happens once
+/// and is then forgotten, so it never contends with another controller that
+/// publishes the same address; a failed one stays recorded for the next pass.
+/// A LoadBalancer still waiting for its first address clears nothing: nothing
+/// was published.
 pub async fn write_ingress_status(
     client: &Client,
     ingresses: &[IngressResult],
     points: &[IngressLoadBalancerIngress],
+    record: &mut IngressPublications,
 ) {
-    if points.is_empty() {
-        return;
+    let mut stale: BTreeSet<(String, String)> = record.0.keys().cloned().collect();
+    if !points.is_empty() {
+        for r in ingresses {
+            let key = (r.namespace.clone(), r.name.clone());
+            stale.remove(&key);
+            let publication = record.0.entry(key).or_default();
+            if let Err(e) =
+                write_one_ingress(client, &r.namespace, &r.name, points, publication).await
+            {
+                warn!(namespace = %r.namespace, name = %r.name, error = %e, "failed to write Ingress status");
+            }
+        }
     }
-    for r in ingresses {
-        if let Err(e) = write_one_ingress(client, &r.namespace, &r.name, points).await {
-            warn!(namespace = %r.namespace, name = %r.name, error = %e, "failed to write Ingress status");
+    for key in stale {
+        let Some(publication) = record.0.get(&key) else {
+            continue;
+        };
+        let (namespace, name) = &key;
+        match withdraw_from_ingress(client, namespace, name, publication).await {
+            Ok(()) => {
+                record.0.remove(&key);
+            }
+            Err(e) => {
+                warn!(namespace = %namespace, name = %name, error = %e, "failed to withdraw the gateway's address from Ingress status");
+            }
         }
     }
 }
@@ -2474,23 +2517,75 @@ async fn write_one_ingress(
     namespace: &str,
     name: &str,
     points: &[IngressLoadBalancerIngress],
+    publication: &mut IngressPublication,
 ) -> Result<(), kube::Error> {
     let api: Api<Ingress> = Api::namespaced(client.clone(), namespace);
     let current = api.get(name).await?;
-    let cur = current
+    if publication.uid != current.metadata.uid {
+        *publication = IngressPublication {
+            uid: current.metadata.uid.clone(),
+            points: Vec::new(),
+        };
+    }
+    if ingress_points(&current) != points {
+        // Recorded before the patch, next to what it replaces: one whose reply
+        // is lost may have landed, or not.
+        for point in points {
+            if !publication.points.contains(point) {
+                publication.points.push(point.clone());
+            }
+        }
+        let patch = json!({ "status": { "loadBalancer": { "ingress": points } } });
+        api.patch_status(name, &PatchParams::default(), &Patch::Merge(&patch))
+            .await?;
+        debug!(namespace = %namespace, name = %name, "Ingress status updated");
+    }
+    publication.points = points.to_vec();
+    Ok(())
+}
+
+/// Take the entries of `publication` out of an Ingress's status, leaving every
+/// other entry as it is.
+async fn withdraw_from_ingress(
+    client: &Client,
+    namespace: &str,
+    name: &str,
+    publication: &IngressPublication,
+) -> Result<(), kube::Error> {
+    let api: Api<Ingress> = Api::namespaced(client.clone(), namespace);
+    let Some(current) = api.get_opt(name).await? else {
+        return Ok(());
+    };
+    if current.metadata.uid != publication.uid {
+        return Ok(());
+    }
+    let held = ingress_points(&current);
+    let kept: Vec<_> = held
+        .iter()
+        .filter(|point| !publication.points.contains(point))
+        .collect();
+    if kept.len() == held.len() {
+        return Ok(()); // already overwritten or removed
+    }
+    // The list is replaced whole, so the version it was read at goes with it:
+    // an entry another controller adds meanwhile must not be lost.
+    let patch = json!({
+        "metadata": { "resourceVersion": current.metadata.resource_version },
+        "status": { "loadBalancer": { "ingress": kept } },
+    });
+    api.patch_status(name, &PatchParams::default(), &Patch::Merge(&patch))
+        .await?;
+    debug!(namespace = %namespace, name = %name, "gateway address withdrawn from Ingress status");
+    Ok(())
+}
+
+fn ingress_points(ingress: &Ingress) -> &[IngressLoadBalancerIngress] {
+    ingress
         .status
         .as_ref()
         .and_then(|s| s.load_balancer.as_ref())
         .and_then(|lb| lb.ingress.as_deref())
-        .unwrap_or_default();
-    if cur == points {
-        return Ok(()); // already published — skip to stay loop-safe
-    }
-    let patch = json!({ "status": { "loadBalancer": { "ingress": points } } });
-    api.patch_status(name, &PatchParams::default(), &Patch::Merge(&patch))
-        .await?;
-    debug!(namespace = %namespace, name = %name, "Ingress status updated");
-    Ok(())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -4396,6 +4491,9 @@ mod tests {
                     if gateway {
                         assert!(patch["metadata"]["uid"].is_string());
                     }
+                    // An Ingress publication replaces the list whatever it
+                    // held; a withdrawal sends the version it read.
+                    let versioned = versioned || patch["metadata"]["resourceVersion"].is_string();
                     if state.reject_all
                         || (gateway && patch["metadata"]["uid"] != state.object["metadata"]["uid"])
                         || (versioned
@@ -4786,7 +4884,6 @@ mod tests {
 
     #[tokio::test]
     async fn pending_address_blocks_programmed_until_the_new_service_is_assigned() {
-        let old = json!([{ "type": "IPAddress", "value": "198.51.100.10" }]);
         let current = current_gateway();
         let gateway = gateway_result();
         let (client, state) = mock_client(current, false, false);
@@ -4805,8 +4902,9 @@ mod tests {
             assert_eq!(condition["reason"], "AddressNotAssigned");
             assert_eq!(condition["message"], PENDING);
             assert_eq!(
-                state.object["status"]["addresses"], old,
-                "unattributed previous addresses are not blindly removed"
+                state.object["status"]["addresses"],
+                json!([]),
+                "an address the Service does not have is not listed"
             );
             assert_eq!(state.patches, 1);
         }
@@ -4852,14 +4950,204 @@ mod tests {
             2,
             "assigned is a fixed point"
         );
+    }
+
+    /// A Service that stops publishing (a LoadBalancer turned NodePort) takes
+    /// its address out of the Gateways, which stay programmed: the address may
+    /// be somebody else's by now. A Gateway without one is left alone.
+    #[tokio::test]
+    async fn a_gateway_drops_its_address_when_the_service_publishes_none() {
+        let (client, state) = mock_client(current_gateway(), false, false);
+        let gateway = gateway_result();
+        let ready = published(&[("IPAddress", "198.51.100.10")]);
+        for (published, patches, addresses) in [
+            (
+                &ready,
+                1,
+                json!([{ "type": "IPAddress", "value": "198.51.100.10" }]),
+            ),
+            (&Publication::NotPublished, 2, json!([])),
+            (&Publication::NotPublished, 2, json!([])),
+        ] {
+            write_gateway(&client, &gateway, published, None)
+                .await
+                .unwrap();
+            let state = state.lock().unwrap();
+            assert_eq!(state.patches, patches, "{published:?}");
+            assert_eq!(state.object["status"]["addresses"], addresses);
+            let programmed = state.object["status"]["conditions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["type"] == "Programmed")
+                .unwrap();
+            assert_eq!(programmed["status"], "True");
+        }
+
+        // Never assigned: conditions are written, no empty list is.
+        let mut bare = current_gateway();
+        bare["status"] = json!({});
+        let (client, state) = mock_client(bare, false, false);
         write_gateway(&client, &gateway, &Publication::NotPublished, None)
             .await
             .unwrap();
-        assert_eq!(
-            state.lock().unwrap().patches,
-            2,
-            "deployments without a publish Service retain the programming status"
-        );
+        let state = state.lock().unwrap();
+        assert_eq!(state.patches, 1);
+        assert!(state.object["status"].get("addresses").is_none());
+    }
+
+    fn current_ingress(points: serde_json::Value) -> serde_json::Value {
+        json!({
+            "apiVersion":"networking.k8s.io/v1", "kind":"Ingress",
+            "metadata":{"namespace":"demo", "name":"web", "uid":"ingress-original", "resourceVersion":"1"},
+            "spec":{"ingressClassName":"sozu"},
+            "status":{"loadBalancer":{"ingress":points}}
+        })
+    }
+
+    fn managed_ingress() -> [IngressResult; 1] {
+        [IngressResult {
+            namespace: "demo".into(),
+            name: "web".into(),
+            uid: Some("ingress-original".into()),
+            problems: vec![],
+        }]
+    }
+
+    fn held_points(state: &Arc<std::sync::Mutex<MockApi>>) -> serde_json::Value {
+        state.lock().unwrap().object["status"]["loadBalancer"]["ingress"].clone()
+    }
+
+    /// The Service loses its address while the Ingress stays ours: the entry
+    /// published goes, once, and one another controller added stays.
+    #[tokio::test]
+    async fn an_ingress_loses_only_the_published_address_with_the_service() {
+        let ours = managed_ingress();
+        let points = lb_points(&svc_with_ips(&["198.51.100.10"]));
+        let (client, state) = mock_client(current_ingress(json!([])), false, false);
+        let mut record = IngressPublications::default();
+        write_ingress_status(&client, &ours, &points, &mut record).await;
+        assert_eq!(held_points(&state), json!([{ "ip": "198.51.100.10" }]));
+        state.lock().unwrap().object["status"]["loadBalancer"]["ingress"] =
+            json!([{ "ip": "198.51.100.10" }, { "ip": "203.0.113.7" }]);
+
+        write_ingress_status(&client, &ours, &[], &mut record).await;
+        assert_eq!(held_points(&state), json!([{ "ip": "203.0.113.7" }]));
+        let settled = state.lock().unwrap().patches;
+        assert_eq!(settled, 2);
+
+        // Withdrawn once: another controller publishing the same address
+        // afterwards is not fought over.
+        state.lock().unwrap().object["status"]["loadBalancer"]["ingress"] =
+            json!([{ "ip": "198.51.100.10" }]);
+        write_ingress_status(&client, &ours, &[], &mut record).await;
+        assert_eq!(state.lock().unwrap().patches, settled);
+    }
+
+    /// An address found already published (by the previous controller process,
+    /// or another replica) is withdrawn like one this process wrote, down to
+    /// an empty list; one nothing attributes to us is left alone.
+    #[tokio::test]
+    async fn an_ingress_address_found_in_place_is_withdrawn_and_an_unknown_one_kept() {
+        let ours = managed_ingress();
+        let points = lb_points(&svc_with_ips(&["198.51.100.10"]));
+        let held = json!([{ "ip": "198.51.100.10" }]);
+        let (client, state) = mock_client(current_ingress(held.clone()), false, false);
+
+        // A LoadBalancer still waiting, seen by a fresh process.
+        let mut record = IngressPublications::default();
+        write_ingress_status(&client, &ours, &[], &mut record).await;
+        assert_eq!(held_points(&state), held);
+
+        write_ingress_status(&client, &ours, &points, &mut record).await;
+        assert_eq!(state.lock().unwrap().patches, 0, "already published");
+        write_ingress_status(&client, &ours, &[], &mut record).await;
+        assert_eq!(held_points(&state), json!([]));
+        assert_eq!(state.lock().unwrap().patches, 1);
+    }
+
+    /// An Ingress that left our class loses our address while the Service
+    /// keeps it, unless its new controller already replaced it.
+    #[tokio::test]
+    async fn an_ingress_that_left_our_class_loses_our_address() {
+        let ours = managed_ingress();
+        let points = lb_points(&svc_with_ips(&["198.51.100.10"]));
+        for (found, left, patches) in [
+            (json!([{ "ip": "198.51.100.10" }]), json!([]), 1),
+            (
+                json!([{ "ip": "203.0.113.7" }]),
+                json!([{ "ip": "203.0.113.7" }]),
+                0,
+            ),
+        ] {
+            let held = json!([{ "ip": "198.51.100.10" }]);
+            let (client, state) = mock_client(current_ingress(held), false, false);
+            let mut record = IngressPublications::default();
+            write_ingress_status(&client, &ours, &points, &mut record).await;
+            state.lock().unwrap().object["status"]["loadBalancer"]["ingress"] = found;
+            for _ in 0..2 {
+                write_ingress_status(&client, &[], &points, &mut record).await;
+                assert_eq!(held_points(&state), left);
+                assert_eq!(state.lock().unwrap().patches, patches);
+            }
+        }
+    }
+
+    /// A withdrawal that fails is retried on the next pass, never overwrites a
+    /// concurrent write, and spares an Ingress recreated under the same name.
+    #[tokio::test]
+    async fn a_failed_ingress_withdrawal_is_retried_on_what_is_there_then() {
+        let ours = managed_ingress();
+        let points = lb_points(&svc_with_ips(&["198.51.100.10"]));
+        let held = json!([{ "ip": "198.51.100.10" }]);
+        let (client, state) = mock_client(current_ingress(held.clone()), false, false);
+        let mut record = IngressPublications::default();
+        write_ingress_status(&client, &ours, &points, &mut record).await;
+        let mut newer =
+            current_ingress(json!([{ "ip": "198.51.100.10" }, { "ip": "203.0.113.7" }]));
+        newer["metadata"]["resourceVersion"] = json!("2");
+        state.lock().unwrap().replace_before_patch = Some(newer.clone());
+        write_ingress_status(&client, &ours, &[], &mut record).await;
+        assert_eq!(state.lock().unwrap().conflicts, 1);
+        assert_eq!(state.lock().unwrap().object, newer);
+        write_ingress_status(&client, &ours, &[], &mut record).await;
+        assert_eq!(held_points(&state), json!([{ "ip": "203.0.113.7" }]));
+
+        let (client, state) = mock_client(current_ingress(held.clone()), false, false);
+        let mut record = IngressPublications::default();
+        write_ingress_status(&client, &ours, &points, &mut record).await;
+        state.lock().unwrap().object["metadata"]["uid"] = json!("ingress-replacement");
+        write_ingress_status(&client, &ours, &[], &mut record).await;
+        assert_eq!(held_points(&state), held);
+        assert_eq!(state.lock().unwrap().patches, 0);
+    }
+
+    /// The address moved and the write of the new one failed, or landed with
+    /// its reply lost: whichever is there is still ours to withdraw.
+    #[tokio::test]
+    async fn an_ingress_address_whose_replacement_failed_is_still_withdrawn() {
+        let ours = managed_ingress();
+        let old = lb_points(&svc_with_ips(&["198.51.100.10"]));
+        let new = lb_points(&svc_with_ips(&["198.51.100.20"]));
+        let held = json!([{ "ip": "198.51.100.10" }]);
+        for landed in [false, true] {
+            let (client, state) = mock_client(current_ingress(held.clone()), false, false);
+            let mut record = IngressPublications::default();
+            write_ingress_status(&client, &ours, &old, &mut record).await;
+            state.lock().unwrap().reject_all = true;
+            write_ingress_status(&client, &ours, &new, &mut record).await;
+            assert_eq!(held_points(&state), held);
+            {
+                let mut state = state.lock().unwrap();
+                state.reject_all = false;
+                if landed {
+                    state.object["status"]["loadBalancer"]["ingress"] =
+                        json!([{ "ip": "198.51.100.20" }]);
+                }
+            }
+            write_ingress_status(&client, &ours, &[], &mut record).await;
+            assert_eq!(held_points(&state), json!([]), "landed: {landed}");
+        }
     }
 
     /// The Gateway API's `InsecureFrontendValidationMode` comes with the

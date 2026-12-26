@@ -4,6 +4,42 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## An address the gateway Service loses is withdrawn from status
+
+A published address used to stay in status for good: after the Service changed
+type (`LoadBalancer` to `NodePort`) or lost its load balancer, every Gateway
+and Ingress kept listing the released IP, which the provider may since have
+given to somebody else, and external-dns kept sending the tenants' hostnames
+there. Status now follows the Service:
+
+- **`Gateway.status.addresses` is the Service's current list, an empty one
+  included**: when the Service's type publishes no address or no publish
+  Service is configured, and also while a `LoadBalancer` waits for an address
+  or the Service does not exist (`Programmed: False` / `AddressNotAssigned`).
+  DNS automation reading Gateways then sees no address until one is assigned,
+  where it used to see the old one, and may delete its records meanwhile:
+  expect that when replacing the load balancer, or when turning
+  `gatewayProvisioning` on, which moves each Gateway to a Service of its own.
+  On the first reconcile after the upgrade, addresses left from before are
+  removed too, and so is one written into a Gateway of this class by hand or
+  by another tool.
+- **An Ingress loses the entries this controller published**
+  (`rbac.allowStatusWrites`) when the Service loses its address or the Ingress
+  moves to another class; entries of other controllers stay. Nothing in an
+  Ingress says who wrote an entry, so the controller only withdraws what it
+  published, or found in place on an Ingress of its class, since it started. An
+  address already stale at the upgrade is not removed, nor is one the Service
+  lost, or left on an Ingress moved to another class, while no controller was
+  running: clear it by hand. The same goes for every Ingress once
+  `rbac.allowStatusWrites` is turned off, since the controller then no longer
+  writes there. Likewise, change the Service type after the upgrade, not
+  together with it.
+
+To find Ingresses still listing an old address:
+`kubectl get ingress -A -o json | jq -r '.items[] | .metadata.namespace + "/" + .metadata.name + " " + (.status.loadBalancer.ingress[]? | .ip // .hostname)'`.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The
@@ -839,7 +875,7 @@ Pods, since the controller's environment changes. After it:
 `rbac.allowGatewayStatusWrites=false` still stops every Gateway API status
 write, addresses included; there is no switch for the address alone. Turning
 it off, or rolling the chart back, leaves the addresses already written in
-place, as the controller never removes them: clear them by hand if nothing
+place, as the controller no longer writes there: clear them by hand if nothing
 should read them any more.
 
 ## Gateway API v1.7.0: HTTPRoute `retry` is read

@@ -165,7 +165,8 @@ metrics:
 rbac:
   # Grant ingresses/status so the controller can publish the gateway's
   # LoadBalancer address into each Ingress's .status (the ADDRESS column, read by
-  # external-dns &co). Off by default for least-privilege; the chart then tells
+  # external-dns &co), and withdraw it when the Service loses it or the Ingress
+  # leaves the class. Off by default for least-privilege; the chart then tells
   # the controller not to write Ingress status. Gateway addresses do not depend
   # on it: they follow allowGatewayStatusWrites below.
   allowStatusWrites: false
@@ -182,9 +183,10 @@ rbac:
   # With it on, each Gateway's status.addresses carries this release's Service
   # address (what external-dns's gateway sources and the conformance suite
   # read): a LoadBalancer's ingress IPs or hostnames, a ClusterIP's cluster IPs,
-  # nothing for a NodePort. While a LoadBalancer has no address yet, its
-  # Gateways read Programmed=False / AddressNotAssigned; routing is not held
-  # back. Gateways under gatewayProvisioning get their own Service's address.
+  # nothing for a NodePort. An address the Service loses is removed. While a
+  # LoadBalancer has no address yet, its Gateways read Programmed=False /
+  # AddressNotAssigned; routing is not held back. Gateways under
+  # gatewayProvisioning get their own Service's address.
   #
   # What "degraded status" means, spelled out: this switch covers EVERY route
   # kind, not just HTTPRoute. With it off, a route that this controller refuses
