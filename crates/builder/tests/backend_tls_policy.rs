@@ -411,6 +411,39 @@ fn ca_references_read_the_reasons_the_specification_gives_them() {
 }
 
 #[test]
+fn only_the_policy_status_reads_the_config_maps() {
+    // A controller that writes no Gateway API status does not watch the
+    // ConfigMaps: what is routed, closed and reported must not depend on them.
+    let mut inputs = inputs(
+        vec![web_route()],
+        vec![policy(
+            "btls",
+            "2026-01-01T00:00:00Z",
+            &[("tls-backend", Some("https"))],
+            valid_ca(),
+        )],
+    );
+    let with = build(&config(), &inputs);
+    inputs.config_maps.clear();
+    let without = build(&config(), &inputs);
+    assert_eq!(backends_of(&without, "demo.tls-backend.443"), 0);
+    assert!(frontend_to(&without, "demo.tls-backend.443"));
+    assert_eq!(without.ir, with.ir);
+    assert_eq!(
+        parent(&without, "web").problems,
+        vec![unsupported("btls", 443, false)]
+    );
+    assert_eq!(
+        parent(&without, "web").problems,
+        parent(&with, "web").problems
+    );
+    assert_ne!(
+        ancestor(&without, "btls").resolved_refs_reason,
+        ancestor(&with, "btls").resolved_refs_reason
+    );
+}
+
+#[test]
 fn a_ca_held_as_binary_data_reads_like_one_held_as_data() {
     // GEP-1897 names the key, not the field: a `ca.crt` under `binaryData`
     // is the policy's CA as much as one under `data`, and its bytes are

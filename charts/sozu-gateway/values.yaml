@@ -177,7 +177,9 @@ rbac:
   # address a Gateway is reached at) — so this defaults to on. Turn it off for
   # least-privilege deployments that accept degraded status; the chart then
   # also tells the controller to skip the writes (they are best-effort either
-  # way).
+  # way). The cluster-wide ConfigMap read goes with it: only BackendTLSPolicy
+  # status needs it (the CA a policy names), and the ports a policy targets are
+  # closed without it.
   #
   # With it on, each Gateway's status.addresses carries this release's Service
   # address (what external-dns's gateway sources and the conformance suite

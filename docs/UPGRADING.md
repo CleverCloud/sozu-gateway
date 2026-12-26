@@ -220,27 +220,32 @@ keep serving through this gateway needs its policy removed (or retargeted):
 there is no way to keep the policy and the traffic, short of Sōzu learning
 backend TLS.
 
-**RBAC.** The chart grants `backendtlspolicies` `get`/`list`/`watch`,
-`backendtlspolicies/status` `update`/`patch` (under
-`rbac.allowGatewayStatusWrites`), and `configmaps` `get`/`list`/`watch`
-cluster-wide: any ConfigMap may hold a policy's CA, so all are watched, but
-only their `ca.crt` key is kept, and only one a policy names wakes a rebuild. A
-ClusterRole of your own needs the same grants. Without the `BackendTLSPolicy`
-grant the controller stops at startup, on a cluster without the rest of the
-Gateway API too (a 403 on its probe is fatal, by design: reading it as "not
-installed" would serve those ports in cleartext). Without the `configmaps`
-grant it runs and still closes the ports, but logs a watch error on every retry
-and never writes a policy status.
+**RBAC.** The chart grants `backendtlspolicies` `get`/`list`/`watch`, and,
+under `rbac.allowGatewayStatusWrites`, `backendtlspolicies/status`
+`update`/`patch` and `configmaps` `get`/`list`/`watch` cluster-wide: any
+ConfigMap may hold a policy's CA, so all are watched, but only their `ca.crt`
+key is kept, and only one a policy names wakes a rebuild. Only policy status
+reads them: with `rbac.allowGatewayStatusWrites=false` the chart does not grant
+them and the controller does not watch them, while the targeted ports are
+closed and the Warning Events sent all the same. A ClusterRole of your own
+needs the same grants, the `configmaps` one unless the controller runs with
+`SOZU_GW_GATEWAY_STATUS_WRITES=false`. Without the `BackendTLSPolicy` grant the
+controller stops at startup, on a cluster without the rest of the Gateway API
+too (a 403 on its probe is fatal, by design: reading it as "not installed"
+would serve those ports in cleartext). Without the `configmaps` grant, and with
+status writes on, it runs and still closes the ports, but logs a watch error on
+every retry and never writes a policy status.
 
 **ConfigMap list cost.** Where the `BackendTLSPolicy` CRD and the rest of the
 Gateway API are served, each controller Pod that serves Gateways (each Gateway
-instance in provisioning mode; not an `--ingress-only` one) lists every
-ConfigMap of the cluster when it starts and whenever its watch has to relist.
-The list runs in pages of 50, and each ConfigMap is trimmed to its `ca.crt` as
-it arrives, so what stays in memory is the CA bundles; the transient cost is a
-page of full objects (up to 1 MiB each) and the apiserver work of the list.
-Neither the first reconcile nor `/readyz` waits for it: routing never reads a
-ConfigMap, and policy status is written once the list is in.
+instance in provisioning mode; not an `--ingress-only` one, nor one with
+Gateway API status writes off) lists every ConfigMap of the cluster when it
+starts and whenever its watch has to relist. The list runs in pages of 50, and
+each ConfigMap is trimmed to its `ca.crt` as it arrives, so what stays in
+memory is the CA bundles; the transient cost is a page of full objects (up to 1
+MiB each) and the apiserver work of the list. Neither the first reconcile nor
+`/readyz` waits for it: routing never reads a ConfigMap, and policy status is
+written once the list is in.
 
 **What is not covered.** A cluster serving `BackendTLSPolicy` only as
 `v1alpha3` (the experimental channel before Gateway API v1.4) still has its

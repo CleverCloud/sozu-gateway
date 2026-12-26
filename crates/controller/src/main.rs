@@ -173,6 +173,8 @@ struct Args {
     /// On by default — conditions are the API's UX — but can be disabled for
     /// least-privilege deployments without the `*/status` RBAC grants (Helm
     /// `rbac.allowGatewayStatusWrites=false`), where every write would 403.
+    /// Off, the cluster's ConfigMaps, which only `BackendTLSPolicy` status
+    /// reads, are not watched either.
     #[arg(
         long,
         env = "SOZU_GW_GATEWAY_STATUS_WRITES",
@@ -557,13 +559,25 @@ fn trim_config_map(config_map: &mut ConfigMap) {
 /// so kube-rs's default of 500 could hold half a gigabyte at once.
 const CONFIG_MAP_PAGE_SIZE: u32 = 50;
 
+/// Whether to watch the cluster's ConfigMaps at all. They only decide which
+/// `ResolvedRefs` reason a `BackendTLSPolicy` reads towards a Gateway, so they
+/// are listed only where that status is written: Gateway API status writes are
+/// on, the policy CRD and the rest of the Gateway API are served, and this
+/// instance has Gateways to report towards. The chart withholds the ConfigMap
+/// grant with the status ones, so a watch started without them would only fail.
+fn watches_config_maps(gw_api: GatewayApiSupport, args: &Args) -> bool {
+    args.gateway_status_writes
+        && gw_api.backend_tls_policies
+        && gw_api.core
+        && !args.gateway_scope.ingress_only
+}
+
 /// Whether policy status can be written from the ConfigMaps cached now: only
 /// once their first list is in, or a CA a policy names would be reported
 /// missing for no better reason than an unfinished list. Read *before* the
 /// store is, so the state handed to the builder is at least that complete.
-/// A store whose watch never started (no BackendTLSPolicy CRD, or no Gateway
-/// this instance could name as an ancestor) has no policy status to write
-/// either.
+/// A store whose watch never started ([`watches_config_maps`]) has no policy
+/// status to write either.
 fn policy_status_ready(config_maps: &Store<ConfigMap>) -> bool {
     use futures::FutureExt;
     matches!(config_maps.wait_until_ready().now_or_never(), Some(Ok(())))
@@ -1677,11 +1691,9 @@ async fn main() -> Result<()> {
     } else {
         drop(btls_w);
     }
-    // The ConfigMaps only decide which ResolvedRefs reason a policy reads
-    // towards a Gateway, so they are listed only by an instance that has
-    // Gateways to report towards, and the first reconcile does not wait for
-    // them (see `policy_status_ready`).
-    if gw_api.backend_tls_policies && gateway_api_enabled && !args.gateway_scope.ingress_only {
+    // Only policy status reads the ConfigMaps, so the first reconcile does not
+    // wait for them (see `policy_status_ready`).
+    if watches_config_maps(gw_api, &args) {
         let policies = backend_tls_policies.clone();
         let cm_tx = tx.clone();
         spawn_watch_trimmed::<ConfigMap, _, _>(
@@ -2390,6 +2402,48 @@ mod tests {
             })
         );
         assert_eq!(cm.binary_data.unwrap()["ca.crt"].0, b"PEM");
+    }
+
+    #[test]
+    fn config_maps_are_watched_only_where_policy_status_is_written() {
+        let args =
+            |extra: &[&str]| Args::parse_from(["sozu-gw-controller"].iter().chain(extra).copied());
+        let full = GatewayApiSupport::full();
+        assert!(watches_config_maps(full, &args(&[])));
+        assert!(watches_config_maps(
+            full,
+            &args(&["--gateway-scope", "demo/gw"])
+        ));
+        // No status write, no reader: the chart then grants no read either.
+        assert!(!watches_config_maps(
+            full,
+            &args(&["--gateway-status-writes", "false"])
+        ));
+        assert!(!watches_config_maps(
+            full,
+            &args(&[
+                "--gateway-scope",
+                "demo/gw",
+                "--gateway-status-writes",
+                "false"
+            ])
+        ));
+        // No Gateway to report towards, or no policy to report on.
+        assert!(!watches_config_maps(full, &args(&["--ingress-only"])));
+        assert!(!watches_config_maps(
+            GatewayApiSupport {
+                core: false,
+                ..full
+            },
+            &args(&[])
+        ));
+        assert!(!watches_config_maps(
+            GatewayApiSupport {
+                backend_tls_policies: false,
+                ..full
+            },
+            &args(&[])
+        ));
     }
 
     #[test]
