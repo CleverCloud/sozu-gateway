@@ -395,7 +395,8 @@ fn spawn_watch<K>(
 
 /// Keep the reflector cache fresh for every event, then notify the reconcile
 /// loop. The EndpointSlice callback selects the wakeup priority and ignores
-/// unrelated workloads; it never filters the objects entering the cache.
+/// unrelated workloads; it never filters the objects entering the cache,
+/// which are whole but for their `managedFields` ([`spawn_watch_trimmed`]).
 fn spawn_watch_notified<K, F>(
     api: Api<K>,
     cfg: watcher::Config,
@@ -407,23 +408,22 @@ fn spawn_watch_notified<K, F>(
     K::DynamicType: Default + Eq + Hash + Clone + std::fmt::Debug + Unpin,
     F: Fn(&watcher::Event<K>) + Send + 'static,
 {
-    // Keep InitDone: a relist publishes its complete cache only at that
-    // event, and an empty relist still has to withdraw the previous objects.
-    drive_watch(
-        watcher(api, cfg).default_backoff().reflect(writer),
-        kind,
-        notify,
-    );
+    spawn_watch_trimmed(api, cfg, writer, kind, |_| {}, notify);
 }
 
 /// [`spawn_watch_notified`] for a kind cached in part: `trim` runs on every
 /// object before it enters the cache, so what it drops is never held.
+///
+/// Every watch goes through here, and none caches `managedFields`: the
+/// apiserver's record of who set which field is often the largest part of an
+/// object, nothing in the controller reads it, and most kinds are cached
+/// cluster-wide.
 fn spawn_watch_trimmed<K, T, F>(
     api: Api<K>,
     cfg: watcher::Config,
     writer: Writer<K>,
     kind: &'static str,
-    trim: T,
+    mut trim: T,
     notify: F,
 ) where
     K: Resource + Clone + DeserializeOwned + std::fmt::Debug + Send + Sync + 'static,
@@ -431,10 +431,15 @@ fn spawn_watch_trimmed<K, T, F>(
     T: FnMut(&mut K) + Send + Unpin + 'static,
     F: Fn(&watcher::Event<K>) + Send + 'static,
 {
+    // Keep InitDone: a relist publishes its complete cache only at that
+    // event, and an empty relist still has to withdraw the previous objects.
     drive_watch(
         watcher(api, cfg)
             .default_backoff()
-            .modify(trim)
+            .modify(move |object: &mut K| {
+                object.meta_mut().managed_fields = None;
+                trim(object);
+            })
             .reflect(writer),
         kind,
         notify,
@@ -547,7 +552,6 @@ fn trim_config_map(config_map: &mut ConfigMap) {
     }
     config_map.metadata.annotations = None;
     config_map.metadata.labels = None;
-    config_map.metadata.managed_fields = None;
     keep_ca(&mut config_map.data);
     keep_ca(&mut config_map.binary_data);
 }
@@ -2390,6 +2394,127 @@ mod tests {
             })
         );
         assert_eq!(cm.binary_data.unwrap()["ca.crt"].0, b"PEM");
+    }
+
+    /// A client whose apiserver lists `listed` alone, then holds each watch
+    /// until `release` lets one send `modified`.
+    fn watched_client(
+        listed: serde_json::Value,
+        modified: serde_json::Value,
+        release: Arc<tokio::sync::Notify>,
+    ) -> Client {
+        use kube::client::Body;
+        let list = serde_json::json!({ "apiVersion": "v1", "kind": "List",
+            "metadata": { "resourceVersion": "1" }, "items": [listed] });
+        let event = serde_json::json!({ "type": "MODIFIED", "object": modified });
+        let service = tower::service_fn(move |request: http::Request<Body>| {
+            let watch = request
+                .uri()
+                .query()
+                .is_some_and(|query| query.contains("watch=true"));
+            let (list, event, release) = (list.clone(), event.clone(), release.clone());
+            async move {
+                let body = if watch {
+                    release.notified().await;
+                    event
+                } else {
+                    list
+                };
+                Ok::<_, std::convert::Infallible>(http::Response::new(Body::from(
+                    format!("{body}\n").into_bytes(),
+                )))
+            }
+        });
+        Client::new(service, "default")
+    }
+
+    /// `object` as the apiserver serves it: with a field manager's record.
+    fn with_managed_fields(mut object: serde_json::Value) -> serde_json::Value {
+        object["metadata"]["managedFields"] = serde_json::json!([{
+            "manager": "kubectl", "operation": "Apply", "apiVersion": "v1",
+            "fieldsType": "FieldsV1", "fieldsV1": { "f:metadata": { "f:labels": {} } }
+        }]);
+        object
+    }
+
+    /// The only object of `store`, once the watch filling it has pinged.
+    async fn cached_after_ping<K>(
+        store: &Store<K>,
+        pings: &mut mpsc::Receiver<()>,
+    ) -> serde_json::Value
+    where
+        K: Lookup + Clone + serde::Serialize + 'static,
+        K::DynamicType: Eq + Hash + Clone,
+    {
+        tokio::time::timeout(Duration::from_secs(10), pings.recv())
+            .await
+            .expect("the watch must ping")
+            .expect("the watch must stay alive");
+        let state = store.state();
+        assert_eq!(state.len(), 1);
+        serde_json::to_value(&*state[0]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_cached_object_loses_its_managed_fields_alone() {
+        let service = |version: &str| {
+            serde_json::json!({
+                "apiVersion": "v1", "kind": "Service",
+                "metadata": { "namespace": "demo", "name": "web", "uid": "u",
+                    "resourceVersion": version, "labels": { "app": "web" },
+                    "annotations": {
+                        "sozu.io/health-check": "tcp",
+                        "kubectl.kubernetes.io/last-applied-configuration": "{}" } },
+                "spec": { "ports": [{ "port": 80 }] }
+            })
+        };
+        let release = Arc::new(tokio::sync::Notify::new());
+        let client = watched_client(
+            with_managed_fields(service("1")),
+            with_managed_fields(service("2")),
+            release.clone(),
+        );
+        let (store, writer) = reflector::store::<Service>();
+        let (tx, mut rx) = mpsc::channel(1);
+        spawn_watch(Api::all(client), watch_config(60), writer, tx, "service");
+        assert_eq!(cached_after_ping(&store, &mut rx).await, service("1"));
+        release.notify_one();
+        assert_eq!(cached_after_ping(&store, &mut rx).await, service("2"));
+    }
+
+    #[tokio::test]
+    async fn a_kind_cached_in_part_loses_its_managed_fields_too() {
+        let config_map = |version: &str| {
+            serde_json::json!({
+                "apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": { "namespace": "demo", "name": "ca", "resourceVersion": version },
+                "data": { "ca.crt": "PEM" }
+            })
+        };
+        let served = |version: &str| {
+            let mut object = with_managed_fields(config_map(version));
+            object["data"]["app.properties"] = "a=b".into();
+            object
+        };
+        let release = Arc::new(tokio::sync::Notify::new());
+        let client = watched_client(served("1"), served("2"), release.clone());
+        let (store, writer) = reflector::store::<ConfigMap>();
+        let (tx, mut rx) = mpsc::channel(1);
+        spawn_watch_trimmed(
+            Api::all(client),
+            watch_config(60),
+            writer,
+            "configmap",
+            trim_config_map,
+            move |event| {
+                if matches!(event, watcher::Event::InitDone | watcher::Event::Apply(_)) {
+                    let _ = tx.try_send(());
+                }
+            },
+        );
+        assert_eq!(cached_after_ping(&store, &mut rx).await, config_map("1"));
+        release.notify_one();
+        assert_eq!(cached_after_ping(&store, &mut rx).await, config_map("2"));
     }
 
     #[test]
