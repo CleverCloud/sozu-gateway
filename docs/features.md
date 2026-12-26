@@ -582,11 +582,15 @@ A full example is in [`examples/api-gateway/l4-routes.yaml`](../examples/api-gat
 - **The bind must be > 1024; the advertised `(port, transport)` must be one
   no other `exposure` entry holds.** Both containers run as uid 1000 with every
   capability dropped, so an entry's `bind` must be unprivileged; its `port`,
-  what clients dial on the Service, may be low (`53` with bind `5353`). A
+  what clients dial on the Service, may be low (`53` with bind `5353`). Binds
+  are unique per transport too: a TCP and a UDP entry may share one, as DNS on
+  `53/TCP` and `53/UDP` does with bind `5353`, being two sockets and two Sōzu
+  listeners. `transport` may be left out, since it follows from `protocol`. A
   Service cannot expose one `(port, protocol)` twice, so with the default
   entries a TCP route cannot take 80 (`http`) or 443 (`https`), while 443/UDP
-  and any other port are free. The chart fails the render on either with that
-  explanation rather than letting the apiserver reject it obscurely.
+  and any other port are free. The chart fails the render on any of these, and
+  on an entry the controller could not read at startup, with that explanation
+  rather than letting the apiserver reject it obscurely or the Pod crash-loop.
 
 The cluster + backends resolve to pod IPs exactly like HTTP, so hot reload and
 pruning work the same way.

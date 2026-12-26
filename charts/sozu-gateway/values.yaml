@@ -202,9 +202,12 @@ rbac:
 #   bind  — where Sōzu listens inside the Pod. Cannot be privileged: both
 #           containers run as uid 1000 with all capabilities dropped, so 80 and
 #           443 are unreachable and map to 8080/8443 below.
-#   protocol  — the Gateway API listener protocol served here.
-#   transport — the Service port's protocol. Separate on purpose: a Service only
-#           knows TCP/UDP/SCTP and the apiserver rejects `protocol: HTTP`.
+#   protocol  — the Gateway API listener protocol served here: HTTP, HTTPS, TCP,
+#           UDP or TLS, in upper case.
+#   transport — optional, the Service port's protocol: a Service only knows
+#           TCP/UDP/SCTP and the apiserver rejects `protocol: HTTP`. It follows
+#           from `protocol` (UDP for UDP, TCP for the others); a value that
+#           disagrees fails the render.
 #   owner — optional, layer-4 only: the namespace allowed to claim this port. A
 #           layer-4 port carries exactly one route and has no hostname to
 #           arbitrate with, so it names its owner rather than letting two
@@ -217,8 +220,12 @@ rbac:
 # HTTP entries advertising 8080 and 8090 also let GatewayClass status claim
 # `HTTPRouteParentRefPort`: its conformance test declares listeners there.
 #
-# `bind` values must be unique — two entries on one socket cannot both be added,
-# and the failure takes the whole reconcile with it.
+# `bind` values must be unique per transport — two entries on one socket cannot
+# both be added, and the failure takes the whole reconcile with it. A UDP entry
+# may share its number with a TCP one (DNS on 53/TCP and 53/UDP can bind 5353
+# twice): those are two sockets. The controller's own ports are taken, over TCP:
+# `controller.healthPort` and, unless metrics are off, `metrics.port`, which
+# must differ from each other.
 #
 # A TCP or UDP entry is what makes a `protocol: TCP` / `protocol: UDP` Gateway
 # listener — and the TCPRoute/UDPRoute attached to it — possible at all. Add one

@@ -40,7 +40,7 @@ spec:
     - name: {{ .name }}
       port: {{ .port }}
       targetPort: {{ .bind }}
-      protocol: {{ .transport | default "TCP" }}
+      protocol: {{ include "sozu-gateway.exposureTransport" . }}
     {{- end }}
 
 {{- end -}}

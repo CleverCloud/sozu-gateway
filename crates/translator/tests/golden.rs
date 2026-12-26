@@ -2169,6 +2169,49 @@ fn reconcile_rejects_conflicting_l4_frontends() {
 }
 
 #[test]
+fn a_tcp_and_a_udp_listener_share_an_address() {
+    // DNS on 53/TCP and 53/UDP may bind one port number: two sockets, and two
+    // listeners to Sōzu. Each must come and go without touching the other.
+    let front = |protocol, cluster_id: &str| ir::L4Frontend {
+        protocol,
+        listener: addr("0.0.0.0:5353"),
+        cluster_id: cluster_id.into(),
+    };
+    let tcp_only = ir::Ir {
+        clusters: vec![cluster("dns-tcp", ir::LbAlgorithm::RoundRobin, false)],
+        backends: vec![backend("dns-tcp", "10.0.0.1:53", None)],
+        l4_frontends: vec![front(ir::L4Protocol::Tcp, "dns-tcp")],
+        ..Default::default()
+    };
+    let mut both = tcp_only.clone();
+    both.clusters
+        .push(cluster("dns-udp", ir::LbAlgorithm::RoundRobin, false));
+    both.backends.push(backend("dns-udp", "10.0.0.1:53", None));
+    both.l4_frontends
+        .push(front(ir::L4Protocol::Udp, "dns-udp"));
+
+    let mut state = ConfigState::new();
+    let mut previous = ir::Ir::default();
+    for (desired, udp) in [(&both, 1), (&tcp_only, 0), (&both, 1)] {
+        for request in tr::reconcile(&previous, desired).expect("one listener per transport") {
+            state
+                .dispatch(&request)
+                .unwrap_or_else(|e| panic!("{e}: {}", dump(std::slice::from_ref(&request))));
+        }
+        assert_eq!(
+            state.tcp_listeners.values().filter(|l| l.active).count(),
+            1,
+            "the TCP listener stays"
+        );
+        assert_eq!(
+            state.udp_listeners.values().filter(|l| l.active).count(),
+            udp
+        );
+        previous = desired.clone();
+    }
+}
+
+#[test]
 fn reconcile_adds_then_removes_l4_route() {
     let model = ir::Ir {
         clusters: vec![cluster("pg", ir::LbAlgorithm::RoundRobin, false)],

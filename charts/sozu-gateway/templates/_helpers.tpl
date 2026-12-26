@@ -121,11 +121,24 @@ app.kubernetes.io/instance: {{ printf "%s_manager" .Release.Name }}
 {{- end -}}
 
 {{/*
+The transport of an exposure entry, for its Service port and container port.
+`protocol` settles it: Sōzu listens on UDP for a UDP entry and on TCP for every
+other. `transport` may be left out, and validateExposure refuses one that says
+otherwise.
+*/}}
+{{- define "sozu-gateway.exposureTransport" -}}
+{{ ternary "UDP" "TCP" (eq .protocol "UDP") }}
+{{- end -}}
+
+{{/*
 Reject an exposure table that cannot work, with a message that says why.
 
 Every failure below otherwise surfaces as something far less legible: a raw
-apiserver validation error on the Service, a Sōzu listener that never binds, or
-a reconcile that fails as a whole. In particular a layer-4 entry on 443 is not
+apiserver validation error on the Service, a controller that exits at startup
+because it cannot read the table, a Sōzu listener that never binds, or a
+reconcile that fails as a whole. Whatever the controller refuses at startup
+(`--exposure`: ExposedPort and colliding_binds in crates/builder/src/lib.rs)
+must be refused here too. In particular a layer-4 entry on 443 is not
 "unsupported", it is impossible — the Service already publishes 443/TCP for
 `https`, and a Service cannot expose one (port, protocol) twice — so it is
 caught here rather than left to `helm install` to reject obscurely.
@@ -135,12 +148,17 @@ caught here rather than left to `helm install` to reject obscurely.
      entry cannot quietly land on one. They are bound by the controller at
      startup, before the first reconcile: Sōzu's ActivateListener then fails
      EADDRINUSE in the first tier, which fails every reconcile including HTTP,
-     and readiness never turns green. */ -}}
+     and readiness never turns green. The two cannot share a port either. */ -}}
 {{- $binds := dict -}}
+{{- $healthKey := printf "%d/TCP" (int (.Values.controller.healthPort | default 8081)) -}}
+{{- $_ := set $binds $healthKey "the controller's health endpoint" -}}
 {{- if .Values.metrics.enabled -}}
-  {{- $_ := set $binds (printf "%s/TCP" (toString .Values.metrics.port)) "the metrics endpoint" -}}
+  {{- $metricsKey := printf "%d/TCP" (int .Values.metrics.port) -}}
+  {{- if hasKey $binds $metricsKey -}}
+    {{- fail (printf "metrics.port and controller.healthPort are both %d — the controller serves them on two sockets, so only one would bind. Change one of them" (int .Values.metrics.port)) -}}
+  {{- end -}}
+  {{- $_ := set $binds $metricsKey "the metrics endpoint" -}}
 {{- end -}}
-{{- $_ := set $binds (printf "%s/TCP" (toString .Values.controller.healthPort)) "the controller's health endpoint" -}}
 {{- /* Reserved names: the metrics Service resolves `targetPort` by name, and a
      name is looked up across every container in Pod order — Sōzu first. An
      exposure entry called `metrics` would silently point the endpoint at a Sōzu
@@ -148,26 +166,56 @@ caught here rather than left to `helm install` to reject obscurely.
 {{- $reserved := list "metrics" "health" -}}
 {{- $ports := dict -}}
 {{- $l7 := dict "HTTP" 0 "HTTPS" 0 -}}
+{{- $protocols := list "HTTP" "HTTPS" "TCP" "UDP" "TLS" -}}
+{{- if not (or (kindIs "slice" .Values.exposure) (kindIs "invalid" .Values.exposure)) -}}
+  {{- fail (printf "exposure must be a list of entries, got a %s" (kindOf .Values.exposure)) -}}
+{{- end -}}
 {{- range $i, $e := .Values.exposure -}}
   {{- if not $e -}}
     {{- fail (printf "exposure[%d] is empty: `--set exposure[N].x` replaces the whole list, so every entry has to be re-stated (use --set-json or a values file)" $i) -}}
   {{- end -}}
+  {{- if not (kindIs "map" $e) -}}
+    {{- fail (printf "exposure[%d] must be a mapping with name, port, bind and protocol; got %s" $i (toJson $e)) -}}
+  {{- end -}}
   {{- if or (not $e.name) (not $e.port) (not $e.bind) (not $e.protocol) -}}
     {{- fail (printf "exposure[%d] needs name, port, bind and protocol; got %s" $i (toJson $e)) -}}
+  {{- end -}}
+  {{- /* The types the controller reads the table with: a quoted port or an
+       unquoted all-digit name renders a valid Service, then stops it. */ -}}
+  {{- range $key := list "name" "owner" "transport" -}}
+    {{- $value := get $e $key -}}
+    {{- if and (hasKey $e $key) (not (or (kindIs "string" $value) (kindIs "invalid" $value))) -}}
+      {{- fail (printf "exposure[%d].%s must be a string, got %v (%s) — quote it" $i $key $value (kindOf $value)) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- range $key := list "port" "bind" -}}
+    {{- $value := get $e $key -}}
+    {{- if not (or (kindIs "int" $value) (kindIs "int64" $value) (kindIs "float64" $value)) -}}
+      {{- fail (printf "exposure entry %q: %s must be a number, got %v (%s)" $e.name $key $value (kindOf $value)) -}}
+    {{- end -}}
+    {{- if or (ne (float64 $value) (float64 (int64 $value))) (lt (int64 $value) 1) (gt (int64 $value) 65535) -}}
+      {{- fail (printf "exposure entry %q: %s must be a whole number from 1 to 65535, got %v" $e.name $key $value) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if not (has $e.protocol $protocols) -}}
+    {{- fail (printf "exposure entry %q: protocol must be one of %s, in upper case, got %v — the controller does not start on any other value" $e.name (join ", " $protocols) $e.protocol) -}}
   {{- end -}}
   {{- if has $e.name $reserved -}}
     {{- fail (printf "exposure entry %d is named %q, which the Pod already uses for a container port — the metrics Service resolves its target by name across every container, Sōzu first, so this would point it at a Sōzu listener. Pick another name" $i $e.name) -}}
   {{- end -}}
-  {{- $transport := $e.transport | default "TCP" -}}
+  {{- $transport := include "sozu-gateway.exposureTransport" $e -}}
+  {{- if and $e.transport (ne (toString $e.transport) $transport) -}}
+    {{- fail (printf "exposure entry %q: protocol %s runs over %s, but transport is %v — the Service would publish a port Sōzu does not listen on. Drop transport, or set it to %s" $e.name $e.protocol $transport $e.transport $transport) -}}
+  {{- end -}}
   {{- if lt (int $e.bind) 1025 -}}
     {{- fail (printf "exposure entry %q binds %d: nothing in the Pod can bind a privileged port — both containers run as uid %v with every capability dropped. Advertise the low port and bind a high one (the defaults map 80 -> 8080 and 443 -> 8443)" $e.name (int $e.bind) $.Values.runAsUser) -}}
   {{- end -}}
-  {{- $bindKey := printf "%s/%s" (toString $e.bind) $transport -}}
+  {{- $bindKey := printf "%d/%s" (int $e.bind) $transport -}}
   {{- if hasKey $binds $bindKey -}}
     {{- fail (printf "exposure entry %q binds %d/%s, already taken by %s — one socket cannot serve two" $e.name (int $e.bind) $transport (get $binds $bindKey)) -}}
   {{- end -}}
   {{- $_ := set $binds $bindKey $e.name -}}
-  {{- $portKey := printf "%s/%s" (toString $e.port) $transport -}}
+  {{- $portKey := printf "%d/%s" (int $e.port) $transport -}}
   {{- if hasKey $ports $portKey -}}
     {{- fail (printf "exposure entries %q and %q both advertise %d/%s — a Service cannot expose one (port, protocol) twice. Layer-4 routing on 443 is impossible for exactly this reason: `https` already holds it" (get $ports $portKey) $e.name (int $e.port) $transport) -}}
   {{- end -}}

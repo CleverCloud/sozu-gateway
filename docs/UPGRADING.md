@@ -4,6 +4,48 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## The chart refuses the `exposure` tables the gateway cannot serve
+
+The chart and the controller now agree on which `exposure` tables are valid,
+so a mistake in one fails `helm template`, `install` and `upgrade` instead of
+leaving a crash-looping Pod or a port nothing answers on. Nothing changes for a
+table that works today, the default one included.
+
+**Accepted now:** a TCP-carried entry and a UDP one on the same `bind`, such as
+DNS on `53/TCP` and `53/UDP` both binding `5353`. They are two sockets, and
+Sōzu holds a listener on each; the chart already rendered such a table, but the
+controller refused to start with it. `transport` may be left out of any entry:
+it follows from `protocol`, UDP for `UDP` and TCP for the others.
+
+**Changed without a message:** a `protocol: UDP` entry without `transport` used
+to publish a TCP port, which no datagram could reach. It publishes a UDP one.
+
+**Refused now**, each with a message naming the entry:
+
+- a `transport` that disagrees with `protocol` (a UDP entry declaring `TCP`, an
+  HTTP one declaring `UDP`): the Service published a port Sōzu does not listen
+  on. Drop `transport` or correct it.
+- a `protocol` other than `HTTP`, `HTTPS`, `TCP`, `UDP` or `TLS` in upper case,
+  a `port` or `bind` that is not a whole number from 1 to 65535 (a quoted one
+  included), a `name`, `owner` or `transport` that is not a string (quote an
+  all-digit one), and a table that is not a list of mappings. The controller
+  exited at startup on all of them.
+- `metrics.port` equal to `controller.healthPort` while metrics are on: only
+  one of the two endpoints could bind.
+
+**Check after adding the second protocol of a number.** Helm 3 updates a live
+Service with a patch in which Kubernetes identifies a port by its number alone,
+so an upgrade that adds `53/UDP` beside `53/TCP` may keep only one of them, and
+container ports are patched by number the same way. Look at
+`kubectl get service -n sozu-system` once the upgrade is done. Beside an HTTP
+entry, give the UDP one a `bind` of its own: the Pod's probes find the HTTP
+port by its name. A fresh install creates every port.
+
+**Downgrading.** An older controller does not start with a TCP-carried and a
+UDP entry on one `bind`: give them different ones first.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The
