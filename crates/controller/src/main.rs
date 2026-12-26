@@ -142,6 +142,11 @@ struct Args {
     /// `rbac.allowStatusWrites`). Unset = publish no address anywhere.
     #[arg(long, env = "SOZU_GW_PUBLISH_SERVICE")]
     publish_service: Option<String>,
+    /// Name of the Pod this controller runs in, the reporting instance of the
+    /// Events it publishes: each replica publishes its own. Unset = the Events
+    /// name the controller only.
+    #[arg(long, env = "SOZU_GW_POD_NAME")]
+    pod_name: Option<String>,
     /// Bind address for the health endpoints (`/healthz`, `/readyz`).
     #[arg(long, env = "SOZU_GW_HEALTH_LISTEN", default_value = "0.0.0.0:8081")]
     health_listen: SocketAddr,
@@ -1838,7 +1843,8 @@ async fn main() -> Result<()> {
     let mut sigint = signal(SignalKind::interrupt()).context("install SIGINT handler")?;
 
     // Event publisher for reported problems, with its diff baseline.
-    let mut problem_events = events::ProblemEvents::new(ops_client.clone());
+    let mut problem_events =
+        events::ProblemEvents::new(ops_client.clone(), args.pod_name.as_deref());
 
     // Initial reconcile (full apply). Readiness latches once this succeeds.
     let started = std::time::Instant::now();

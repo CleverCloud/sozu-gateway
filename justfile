@@ -153,6 +153,8 @@ chart-lint:
     ! helm template {{HELM_RELEASE}} {{CHART}} | grep -q SOZU_GW_SOZU_H2C_PRIOR_KNOWLEDGE
     ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.h2cPriorKnowledge=null | grep -q SOZU_GW_SOZU_H2C_PRIOR_KNOWLEDGE
     helm template {{HELM_RELEASE}} {{CHART}} --set sozu.h2cPriorKnowledge=true | grep -A1 SOZU_GW_SOZU_H2C_PRIOR_KNOWLEDGE | grep -q '"true"'
+    # Events name the replica that published them, by its Pod name.
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/deployment.yaml | grep -A3 SOZU_GW_POD_NAME | grep -qx '                  fieldPath: metadata.name'
     # Both sides of the metrics switch, asserted rather than merely rendered.
     helm template {{HELM_RELEASE}} {{CHART}} | grep -q SOZU_GW_METRICS_LISTEN
     ! helm template {{HELM_RELEASE}} {{CHART}} --set metrics.enabled=false | grep -q SOZU_GW_METRICS_LISTEN

@@ -74,6 +74,23 @@ type Rendered = (String, String);
 /// lost for good. Notes are clipped on a character boundary instead.
 const EVENT_NOTE_MAX: usize = 1024;
 
+/// The most an Event's `reportingInstance` may hold, in bytes: the apiserver
+/// refuses the whole Event past it.
+const REPORTING_INSTANCE_MAX: usize = 128;
+
+/// What an Event names as its reporting instance: the Pod's name, so that the
+/// Events several replicas publish for one problem can be told apart. A longer
+/// name keeps its end, where the replicas of a Deployment differ. Without a
+/// name, the recorder repeats the controller's.
+fn reporting_instance(pod_name: Option<&str>) -> Option<String> {
+    let name = pod_name.filter(|name| !name.is_empty())?;
+    let mut start = name.len().saturating_sub(REPORTING_INSTANCE_MAX);
+    while !name.is_char_boundary(start) {
+        start += 1;
+    }
+    Some(name[start..].to_string())
+}
+
 /// Publisher with the memory of the previous pass (the spam control).
 pub struct ProblemEvents {
     recorder: Recorder,
@@ -81,10 +98,10 @@ pub struct ProblemEvents {
 }
 
 impl ProblemEvents {
-    pub fn new(client: Client) -> Self {
+    pub fn new(client: Client, pod_name: Option<&str>) -> Self {
         let reporter = Reporter {
             controller: "sozu-gateway-controller".into(),
-            instance: None,
+            instance: reporting_instance(pod_name),
         };
         Self {
             recorder: Recorder::new(client, reporter),
@@ -444,6 +461,58 @@ mod tests {
         assert!(note.len() <= 1024, "{} bytes", note.len());
         assert!(note.ends_with('…'), "{note}");
         assert!(note.contains("demo/é"), "{note}");
+    }
+
+    /// Every replica publishes its own Event for a problem: the reporting
+    /// instance is what tells which one did. Without a Pod name the Event is
+    /// still valid, the controller's name standing in.
+    #[tokio::test]
+    async fn an_event_names_the_pod_that_published_it() {
+        use http_body_util::BodyExt;
+        use kube::client::Body;
+        for (pod_name, instance) in [
+            (Some("sozu-gateway-7c9-abcde"), "sozu-gateway-7c9-abcde"),
+            (Some(""), "sozu-gateway-controller"),
+            (None, "sozu-gateway-controller"),
+        ] {
+            let posted = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink = posted.clone();
+            let service = tower::service_fn(move |request: http::Request<Body>| {
+                let sink = sink.clone();
+                async move {
+                    assert_eq!(request.method(), http::Method::POST);
+                    let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                    let event: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    sink.lock().unwrap().push(event);
+                    Ok::<_, std::convert::Infallible>(
+                        http::Response::builder()
+                            .status(201)
+                            .body(Body::from(bytes))
+                            .unwrap(),
+                    )
+                }
+            });
+            let mut events = ProblemEvents::new(Client::new(service, "demo"), pod_name);
+            events
+                .publish_new(&out_with_ingress_problem("demo/web"), &[])
+                .await;
+            let posted = posted.lock().unwrap();
+            assert_eq!(posted.len(), 1);
+            assert_eq!(posted[0]["reportingController"], "sozu-gateway-controller");
+            assert_eq!(posted[0]["reportingInstance"], instance);
+        }
+    }
+
+    /// The apiserver refuses an Event whose reporting instance is over 128
+    /// bytes, so a longer Pod name is cut, on its common head.
+    #[test]
+    fn a_long_pod_name_keeps_the_end_that_tells_replicas_apart() {
+        let name = format!("{}-abcde", "g".repeat(200));
+        let instance = reporting_instance(Some(&name)).unwrap();
+        assert_eq!(instance.len(), 128);
+        assert!(instance.ends_with("g-abcde"), "{instance}");
+        let instance = reporting_instance(Some(&"é€".repeat(60))).unwrap();
+        assert!(instance.len() <= 128, "{} bytes", instance.len());
     }
 
     #[test]

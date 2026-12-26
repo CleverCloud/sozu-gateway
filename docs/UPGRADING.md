@@ -4,6 +4,30 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## Events name the replica that published them
+
+Every replica of the controller publishes its own Warning Event for each
+problem, so with the default two replicas an object shows each problem twice.
+Both Events used to carry the same `reportingInstance`,
+`sozu-gateway-controller`; it is now the name of the Pod that published the
+Event:
+
+```sh
+kubectl get events -n <namespace> \
+  -o custom-columns=OBJECT:.involvedObject.name,REASON:.reason,POD:.reportingInstance
+```
+
+`reportingController` is unchanged. The chart passes the name through the new
+`SOZU_GW_POD_NAME` environment variable (`--pod-name`); a controller started
+without it publishes Events as before. A tool that selects these Events on
+`reportingInstance` must select on `reportingController`
+(`reportingComponent` in the `v1` API) instead.
+
+Two replicas writing one Gateway's status at the same moment also no longer log
+`failed to write Gateway status` with a `409`: the one that loses the race reads
+the status again and merges into it, up to three attempts, as it already did for
+a GatewayClass or a route.
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The
