@@ -1473,7 +1473,7 @@ async fn main() -> Result<()> {
     // independent of routing — a bind failure never affects reconciliation.
     // Self-metrics are recorded unconditionally (cheap atomics); the endpoint
     // below only decides whether anyone can scrape them.
-    let self_metrics = Arc::new(metrics::SelfMetrics::default());
+    let self_metrics = Arc::new(metrics::SelfMetrics::new(agent.workers_not_answering()));
     if let Some(endpoint) = metrics_endpoint(&args) {
         metrics::spawn(endpoint, agent.clone(), self_metrics.clone());
     }

@@ -30,11 +30,11 @@ use sozu_command_lib::channel::Channel;
 use sozu_command_lib::proto::command::{
     request::RequestType, response_content::ContentType, AddCertificate, FrontendFilters,
     ListedFrontends, ReplaceCertificate, RequestTcpFrontend, Response, ResponseContent,
-    ResponseStatus, RunState, Status,
+    ResponseStatus, RunState, Status, WorkerInfo,
 };
 use thiserror::Error;
 use tokio::sync::oneshot;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 // Re-exported so callers (the controller) can drive `query_metrics`, and name
 // the batch they apply, without taking a direct dependency on
@@ -174,6 +174,53 @@ fn worker_segments(message: &str) -> Vec<&str> {
     out
 }
 
+/// Is this failure a fan-out that ran out of time rather than a refusal?
+/// Returns the workers that answered, if so.
+///
+/// The main process gives every worker `worker_timeout` (10 s by default) to
+/// answer, then folds the answers it has into the message described above
+/// under a `Failure` status. A worker that refused leaves its reason there, so
+/// a message holding nothing but `"<id>: OK"`, or nothing at all, can only
+/// mean that some worker never answered. Told as a refusal it would read
+/// "rejected: 1: OK", which names the healthy worker. A worker's refusal beside
+/// another's silence cannot be told from the message, and stays a `Failure`.
+fn answered_before_timeout(failure_message: &str) -> Option<Vec<u32>> {
+    if failure_message.is_empty() {
+        return Some(Vec::new());
+    }
+    failure_message
+        .split(", ")
+        .map(|segment| segment.strip_suffix(": OK")?.parse().ok())
+        .collect()
+}
+
+/// The text of [`SozuError::WorkersNotAnswering`]. Sōzu's answer names only
+/// the workers that did answer; its `Status` says which ones do not (see
+/// [`SozuAgent::probe_workers`]).
+fn describe_unanswered(answered: &[u32]) -> String {
+    if answered.is_empty() {
+        return "no sozu worker answered the request within sozu's worker timeout".to_string();
+    }
+    let answered: Vec<String> = answered.iter().map(u32::to_string).collect();
+    format!(
+        "a sozu worker did not answer the request within sozu's worker timeout \
+         (workers that applied it: {})",
+        answered.join(", ")
+    )
+}
+
+/// Workers as (id, PID).
+type WorkerSet = BTreeSet<(u32, i32)>;
+
+/// The workers that this `Status` answer marks `NOT_ANSWERING`.
+fn not_answering(workers: &[WorkerInfo]) -> WorkerSet {
+    workers
+        .iter()
+        .filter(|worker| worker.run_state == RunState::NotAnswering as i32)
+        .map(|worker| (worker.id, worker.pid))
+        .collect()
+}
+
 /// Is a failed teardown really "already gone" — Sōzu (main process or every
 /// worker) saying it no longer holds the object — rather than a removal that
 /// genuinely did not happen? Only the former may be skipped: skipping the
@@ -198,7 +245,8 @@ fn worker_segments(message: &str) -> Vec<&str> {
 /// An aggregate whose every segment is `OK` is *not* benign: the main process
 /// only folds the responses it received and answers `Failure` when a worker
 /// timed out, so all-`OK` under a `Failure` status means a worker never
-/// answered, not that the object is gone.
+/// answered, not that the object is gone (such an answer is reported as
+/// [`SozuError::WorkersNotAnswering`] and does not reach this check).
 ///
 /// Settling such a teardown keeps reconciliation going; it does not always
 /// prove the main process dropped the object (see [`gone_from_main_process`]).
@@ -527,6 +575,11 @@ pub enum SozuError {
     Channel(String),
     #[error("sozu rejected the request: {0}")]
     Failure(String),
+    /// The main process accepted the request, but a worker did not answer it
+    /// in time (see [`answered_before_timeout`]). The workers in `answered`
+    /// applied it; the silent ones may still.
+    #[error("{}", describe_unanswered(.answered))]
+    WorkersNotAnswering { answered: Vec<u32> },
     #[error("sozu returned an unexpected response (missing the expected content)")]
     UnexpectedResponse,
     #[error("sozu-agent worker thread is gone")]
@@ -632,6 +685,11 @@ pub struct SozuAgent {
     /// retry itself fails — the established connection is gone either way.
     /// The lazy first connect never bumps it.
     reconnects: Arc<AtomicU64>,
+    /// The workers Sōzu's last `Status` answer marked `NOT_ANSWERING`, kept so
+    /// that only a change is logged.
+    not_answering: WorkerSet,
+    /// How many those are, shared with [`SozuAgentHandle`] for the metrics.
+    not_answering_count: Arc<AtomicU64>,
 }
 
 impl SozuAgent {
@@ -644,6 +702,8 @@ impl SozuAgent {
             write_timeout: DEFAULT_WRITE_TIMEOUT,
             channel: None,
             reconnects: Arc::new(AtomicU64::new(0)),
+            not_answering: BTreeSet::new(),
+            not_answering_count: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -750,13 +810,17 @@ impl SozuAgent {
             if status == ResponseStatus::Ok as i32 {
                 return Ok(response);
             }
-            return Err(SozuError::Failure(response.message));
+            return Err(match answered_before_timeout(&response.message) {
+                Some(answered) => SozuError::WorkersNotAnswering { answered },
+                None => SozuError::Failure(response.message),
+            });
         }
     }
 
     /// Send one request and return its terminal `Response`; on a *channel* error
-    /// (broken pipe, etc.) reconnect once and retry. Application-level `Failure`
-    /// is returned without retrying.
+    /// (broken pipe, etc.) reconnect once and retry. An application-level failure
+    /// (a refusal, or a worker that did not answer Sōzu) is returned without
+    /// retrying.
     fn send_with_retry(&mut self, request: &Request) -> Result<Response, SozuError> {
         let read_timeout = self.read_timeout;
         let first = {
@@ -765,7 +829,9 @@ impl SozuAgent {
         };
         match first {
             Ok(response) => Ok(response),
-            Err(failure @ SozuError::Failure(_)) => Err(failure),
+            Err(failure @ (SozuError::Failure(_) | SozuError::WorkersNotAnswering { .. })) => {
+                Err(failure)
+            }
             Err(channel_error) => {
                 warn!(error = %channel_error, "sozu channel error, reconnecting and retrying");
                 self.channel = None;
@@ -780,10 +846,13 @@ impl SozuAgent {
                 // error on the retry — typically a read timeout — leaves the
                 // reply of *this* request in flight, and keeping the connection
                 // would hand that reply to the next request as its own ack.
-                // Only an application-level `Failure` proves the channel is in
+                // Only an application-level failure proves the channel is in
                 // step; every other error means the connection cannot be
                 // trusted again.
-                if !matches!(retry, Ok(_) | Err(SozuError::Failure(_))) {
+                if !matches!(
+                    retry,
+                    Ok(_) | Err(SozuError::Failure(_) | SozuError::WorkersNotAnswering { .. })
+                ) {
                     self.channel = None;
                 }
                 retry
@@ -959,6 +1028,9 @@ impl SozuAgent {
                                 Err(SozuError::Failure(remove_msg)) => {
                                     warn!(error = %remove_msg, "sozu rejected the repair remove; attempting the re-add anyway");
                                 }
+                                Err(error @ SozuError::WorkersNotAnswering { .. }) => {
+                                    warn!(%error, "the repair remove was not answered by every worker; attempting the re-add anyway");
+                                }
                                 Err(channel_error) => return Err(channel_error),
                             }
                             // One repair attempt only: if the re-add fails — even
@@ -1067,7 +1139,7 @@ impl SozuAgent {
             Err(SozuError::Failure(add_refusal)) => Err(SozuError::Failure(format!(
                 "{refusal} (and adding the replacement certificate instead failed: {add_refusal})"
             ))),
-            Err(channel_error) => Err(channel_error),
+            Err(other) => Err(other),
         }
     }
 
@@ -1089,7 +1161,7 @@ impl SozuAgent {
                 ..
             }) => Ok(stored_removal(request, listed)
                 .map_or(Holder::Nothing, |stored| Holder::Stored(Box::new(stored)))),
-            Ok(_) | Err(SozuError::Failure(_)) => {
+            Ok(_) | Err(SozuError::Failure(_) | SozuError::WorkersNotAnswering { .. }) => {
                 warn!("sozu did not list the frontends holding this key");
                 Ok(Holder::Unknown)
             }
@@ -1114,19 +1186,64 @@ impl SozuAgent {
     /// process's life — the killed one possibly as an unreaped zombie for a
     /// while (measured). A soft-stopping worker reads `Running` until it exits.
     pub fn worker_pids(&mut self) -> Result<BTreeSet<i32>, SozuError> {
+        Ok(self
+            .probe_workers()?
+            .iter()
+            .filter(|worker| worker.run_state != RunState::Stopped as i32)
+            .map(|worker| worker.pid)
+            .collect())
+    }
+
+    /// Sōzu's workers as its `Status` answer lists them, noting on the way
+    /// which ones do not answer it (see [`Self::note_not_answering`]).
+    fn probe_workers(&mut self) -> Result<Vec<WorkerInfo>, SozuError> {
         let request: Request = RequestType::Status(Status {}).into();
         let response = self.send_with_retry(&request)?;
         match response.content {
             Some(ResponseContent {
                 content_type: Some(ContentType::Workers(infos)),
-            }) => Ok(infos
-                .vec
-                .iter()
-                .filter(|worker| worker.run_state != RunState::Stopped as i32)
-                .map(|worker| worker.pid)
-                .collect()),
+            }) => {
+                self.note_not_answering(&infos.vec);
+                Ok(infos.vec)
+            }
             _ => Err(SozuError::UnexpectedResponse),
         }
+    }
+
+    /// Log the workers whose state changed since the previous `Status` answer:
+    /// the probe runs every few seconds, and a stuck worker is news once.
+    /// Report only. A worker Sōzu has just forked reads the same until it is
+    /// up, so one short spell after a worker restart is ordinary; Sōzu leaves
+    /// that one out of its fan-outs, hence "may".
+    fn note_not_answering(&mut self, workers: &[WorkerInfo]) {
+        let (silent, resolved) = self.record_not_answering(workers);
+        for (worker, pid) in silent {
+            warn!(
+                worker,
+                pid,
+                "sozu reports a worker that does not answer its orders; until it does, changes \
+                 may fail after sozu's worker timeout and its connections may go unanswered"
+            );
+        }
+        for (worker, pid) in resolved {
+            info!(
+                worker,
+                pid, "sozu no longer reports this worker as not answering"
+            );
+        }
+    }
+
+    /// Record the workers this `Status` answer marks `NOT_ANSWERING`. Returns
+    /// what changed since the previous one: the workers newly marked, and
+    /// those no longer marked.
+    fn record_not_answering(&mut self, workers: &[WorkerInfo]) -> (WorkerSet, WorkerSet) {
+        let now = not_answering(workers);
+        let silent = &now - &self.not_answering;
+        let resolved = &self.not_answering - &now;
+        self.not_answering_count
+            .store(now.len() as u64, Ordering::Relaxed);
+        self.not_answering = now;
+        (silent, resolved)
     }
 
     /// Query the workers and the identity of the socket that answered. A retry
@@ -1208,6 +1325,7 @@ impl Job {
 pub struct SozuAgentHandle {
     tx: mpsc::Sender<Job>,
     reconnects: Arc<AtomicU64>,
+    not_answering_count: Arc<AtomicU64>,
 }
 
 impl SozuAgentHandle {
@@ -1219,11 +1337,14 @@ impl SozuAgentHandle {
         let (tx, rx) = mpsc::channel::<Job>();
         let reconnects = Arc::new(AtomicU64::new(0));
         let epoch = reconnects.clone();
+        let not_answering_count = Arc::new(AtomicU64::new(0));
+        let count = not_answering_count.clone();
         thread::Builder::new()
             .name("sozu-agent".to_string())
             .spawn(move || {
                 let mut agent = SozuAgent::new(path);
                 agent.reconnects = epoch;
+                agent.not_answering_count = count;
                 // Ends when every `SozuAgentHandle` (and thus every Sender) drops.
                 for job in rx {
                     // A job whose reply channel is already closed was abandoned
@@ -1256,7 +1377,19 @@ impl SozuAgentHandle {
                 }
                 debug!("sozu-agent worker thread exiting");
             })?;
-        Ok(Self { tx, reconnects })
+        Ok(Self {
+            tx,
+            reconnects,
+            not_answering_count,
+        })
+    }
+
+    /// How many workers Sōzu's last `Status` answer marked `NOT_ANSWERING`,
+    /// kept up to date by every [`Self::generation`] and
+    /// [`Self::worker_pids`]. Shared, like the reconnect epoch, so reading it
+    /// needs no round-trip of its own.
+    pub fn workers_not_answering(&self) -> Arc<AtomicU64> {
+        self.not_answering_count.clone()
     }
 
     /// Monotone count of reconnect-and-retry attempts on the command socket
@@ -1580,6 +1713,87 @@ mod tests {
             !is_already_gone(&add, "Did not find Cluster with address or id_bytes=1"),
             "only teardown verbs may be tolerated"
         );
+    }
+
+    #[test]
+    fn a_worker_timeout_is_told_from_a_refusal() {
+        for (message, answered) in [
+            ("", Some(vec![])),
+            ("1: OK", Some(vec![1])),
+            ("0: OK, 12: OK", Some(vec![0, 12])),
+            ("0: OK, 1: found no listener at 0.0.0.0:5353", None),
+            ("1: could not add certificate: bad key, 0: OK", None),
+            ("OK", None),
+            ("Wrong field value: address", None),
+        ] {
+            assert_eq!(answered_before_timeout(message), answered, "{message:?}");
+        }
+    }
+
+    /// A worker that does not answer fails the batch like any failure, on the
+    /// connection it came in on, but the error says so instead of quoting the
+    /// healthy worker's `OK` as a rejection. A teardown is no exception: a
+    /// silent worker is no proof that the object is gone.
+    #[test]
+    fn a_batch_stopped_by_a_silent_worker_says_so() {
+        for (name, message, expected) in [
+            (
+                "one",
+                "1: OK",
+                "a sozu worker did not answer the request within sozu's worker timeout \
+                 (workers that applied it: 1) (after sozu acknowledged 1 of the batch's requests)",
+            ),
+            (
+                "all",
+                "",
+                "no sozu worker answered the request within sozu's worker timeout \
+                 (after sozu acknowledged 1 of the batch's requests)",
+            ),
+        ] {
+            let path = temp_socket_path(&format!("silent-worker-{name}"));
+            let server =
+                spawn_scripted_fake_sozu(&path, vec![ok_response(), failure_response(message)]);
+            let batch: Vec<Request> = ["first", "second", "never-sent"]
+                .map(|id| RequestType::RemoveCluster(id.to_string()).into())
+                .to_vec();
+            let mut agent = SozuAgent::new(path.to_str().expect("utf-8 path"));
+            let err = agent.apply_counted(&batch).unwrap_err();
+            assert_eq!(err.to_string(), expected);
+            assert_eq!((err.applied, err.replayable), (1, 1));
+            assert!(agent.channel.is_some(), "the channel is in step");
+            assert_eq!(agent.reconnects.load(Ordering::Relaxed), 0);
+            drop(agent);
+            assert_eq!(server.join().expect("fake sozu thread"), batch[..2]);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// A repair whose removal a worker did not answer still sends the add
+    /// again: the workers that did answer have just dropped the route.
+    #[test]
+    fn a_repair_remove_a_worker_did_not_answer_is_followed_by_the_add() {
+        let path = temp_socket_path("silent-worker-repair");
+        let server = spawn_scripted_fake_sozu(
+            &path,
+            vec![
+                failure_response(EXISTS_MESSAGE),
+                failure_response("could not list"),
+                failure_response("1: OK"),
+                failure_response("1: OK"),
+            ],
+        );
+        let add: Request = RequestType::AddHttpFrontend(RequestHttpFrontend::default()).into();
+        let mut agent = SozuAgent::new(path.to_str().expect("utf-8 path"));
+        let err = agent.apply(std::slice::from_ref(&add)).unwrap_err();
+        assert!(
+            matches!(&err, SozuError::WorkersNotAnswering { answered } if *answered == [1]),
+            "got {err:?}"
+        );
+        drop(agent);
+        let received = server.join().expect("fake sozu thread");
+        assert_eq!(received.len(), 4, "{received:?}");
+        assert_eq!(received[3], add);
+        let _ = std::fs::remove_file(&path);
     }
 
     /// A teardown Sōzu refused for a reason other than "no longer held" must
@@ -2676,6 +2890,122 @@ mod tests {
         assert!(matches!(err, SozuError::UnexpectedResponse), "got {err:?}");
         drop(agent);
 
+        server.join().expect("fake sozu thread");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn worker_infos(workers: &[(u32, i32, RunState)]) -> Vec<WorkerInfo> {
+        workers
+            .iter()
+            .map(|&(id, pid, run_state)| WorkerInfo {
+                id,
+                pid,
+                run_state: run_state as i32,
+            })
+            .collect()
+    }
+
+    fn status_response(workers: &[(u32, i32, RunState)]) -> Response {
+        Response {
+            status: ResponseStatus::Ok as i32,
+            message: String::new(),
+            content: Some(ResponseContent {
+                content_type: Some(ContentType::Workers(WorkerInfos {
+                    vec: worker_infos(workers),
+                })),
+            }),
+        }
+    }
+
+    /// The count follows each `Status` answer, both ways: a worker that
+    /// answers again, or that Sōzu stopped, leaves it.
+    #[test]
+    fn the_probe_counts_the_workers_that_do_not_answer() {
+        use RunState::{NotAnswering, Running, Stopped};
+        let path = temp_socket_path("not-answering");
+        let server = spawn_scripted_fake_sozu(
+            &path,
+            vec![
+                status_response(&[(0, 101, Running), (1, 102, Running)]),
+                status_response(&[(0, 101, NotAnswering), (1, 102, NotAnswering)]),
+                status_response(&[(0, 101, Running), (1, 102, NotAnswering)]),
+                // An answer without the workers says nothing about them.
+                ok_response(),
+                status_response(&[(0, 101, Running), (1, 102, Stopped), (2, 103, Running)]),
+            ],
+        );
+        let mut agent = SozuAgent::new(path.to_str().expect("utf-8 path"));
+        let count = agent.not_answering_count.clone();
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            let _ = agent.generation();
+            seen.push((
+                count.load(Ordering::Relaxed),
+                agent.not_answering.iter().map(|&(id, _)| id).collect(),
+            ));
+        }
+        assert_eq!(
+            seen,
+            vec![
+                (0, vec![]),
+                (2, vec![0, 1]),
+                (1, vec![1]),
+                (1, vec![1]),
+                (0, vec![]),
+            ]
+        );
+        drop(agent);
+        server.join().expect("fake sozu thread");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A probe reports a worker when it stops answering and when it no longer
+    /// reads so, and nothing in between: that is what keeps the log to one line
+    /// for each. A new process under the same id is another worker.
+    #[test]
+    fn only_a_change_of_state_is_reported() {
+        use RunState::{NotAnswering, Running};
+        let mut agent = SozuAgent::new("/nonexistent/sozu.sock");
+        for (worker_1, silent, resolved) in [
+            ((1, 102, Running), vec![], vec![]),
+            ((1, 102, NotAnswering), vec![(1, 102)], vec![]),
+            ((1, 102, NotAnswering), vec![], vec![]),
+            ((1, 102, NotAnswering), vec![], vec![]),
+            ((1, 103, NotAnswering), vec![(1, 103)], vec![(1, 102)]),
+            ((1, 103, Running), vec![], vec![(1, 103)]),
+            ((1, 103, Running), vec![], vec![]),
+        ] {
+            let workers = worker_infos(&[(0, 101, Running), worker_1]);
+            assert_eq!(
+                agent.record_not_answering(&workers),
+                (WorkerSet::from_iter(silent), WorkerSet::from_iter(resolved)),
+                "{worker_1:?}"
+            );
+        }
+    }
+
+    /// The handle's clones share the agent thread's count.
+    #[tokio::test]
+    async fn the_handle_exposes_the_count() {
+        let path = temp_socket_path("not-answering-handle");
+        let server = spawn_scripted_fake_sozu(
+            &path,
+            vec![status_response(&[
+                (0, 101, RunState::Running),
+                (1, 102, RunState::NotAnswering),
+            ])],
+        );
+        let handle = SozuAgentHandle::spawn(path.to_str().expect("utf-8 path")).expect("spawn");
+        let count = handle.workers_not_answering();
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        let generation = handle.clone().generation().await.expect("generation");
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            generation.worker_pids,
+            BTreeSet::from([101, 102]),
+            "a silent worker is still part of the generation"
+        );
+        drop(handle);
         server.join().expect("fake sozu thread");
         let _ = std::fs::remove_file(&path);
     }
