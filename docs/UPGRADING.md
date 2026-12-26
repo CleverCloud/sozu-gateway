@@ -2634,6 +2634,23 @@ socket error during an apply is then retried on the next tick that reaches Sōzu
 rather than waiting for an unrelated Kubernetes event (which, with the resync
 disabled, might never come).
 
+The file also records, as `programmed`, whether a whole reconcile succeeded
+against that Sōzu. A controller container that restarts alone reads it and turns
+`/readyz` green at once, instead of keeping a Pod that still serves every route
+out of the Service until its caches have synced. Until they have, that Pod
+serves what the previous controller applied, a backend withdrawn meanwhile
+included, as every Pod does while its controller is down. One process waits at
+most two minutes, then exits; **if the caches never sync** (a list the apiserver
+refuses, for example) each restart resumes the same file, so the Pod is back in
+the Service between restarts with routes and backends that no longer follow the
+cluster, where it used to stay out. Watch the controller container's restarts:
+`/readyz` does not show it. The liveness tick runs during that wait too, so a
+Sōzu that restarts then still drops `/readyz`; with the tick disabled, only once
+the wait ends. Kubernetes still marks the Pod NotReady while the container is
+down and until the next readiness probe. A file without the field, or one left
+by a first apply that failed part-way, waits for the first reconcile as before,
+and an older controller ignores the field.
+
 ---
 
 ## Automatic Gateway instances

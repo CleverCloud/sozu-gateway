@@ -173,8 +173,11 @@ then a no-op that still counts as a successful reconcile.
   why a quiet cluster never shows this and an upgrade always does.
 - The shadow is **persisted** to the shared volume (`--shadow-file`, default `/run/sozu/shadow.json`)
   the moment a socket apply succeeds — before the status/Event apiserver calls that follow, which
-  must never hold the baseline back — and reloaded at startup, so restarting *only* the controller
-  resumes from the real baseline and still prunes orphans. The file carries the **restart
+  must never hold the baseline back — and reloaded at startup, before the caches sync, so restarting
+  *only* the controller resumes from the real baseline and still prunes orphans, and `/readyz` latches
+  at once when the file's `programmed` flag says a whole reconcile succeeded against that Sōzu (an IR
+  alone does not: a partly applied first batch and a reset persist one too); the liveness tick's
+  generation check already runs while the caches fill. The file carries the **restart
   generation** of the Sōzu it was applied to (command-socket identity + live worker PIDs) and is
   resumed **only if the Sōzu found at startup answers with the same socket identity**: a Sōzu that
   restarted while the controller was down recreated its socket, so the file is ignored and the full
@@ -205,7 +208,7 @@ then a no-op that still counts as a successful reconcile.
   worker serves — a "ghost" a re-forked worker resurrects. Removing its cluster drops a ghost
   (cascade), and `sozu upgrade --worker` re-forks every worker from the main state without
   changing socket identity, after which the retry converges (measured on 2.3.2; PROTOCOL.md §6).
-- **The shadow file is `{generation, ir}` and the `ir` half is a bare `Ir` with no version field**, so every new `Ir` field needs `#[serde(default)]`
+- **The shadow file is `{generation, programmed, ir}` and the `ir` half is a bare `Ir` with no version field**, so every new `Ir` field needs `#[serde(default)]`
   — enforced by a frozen fixture (`controller/tests/fixtures/shadow-v0.2.json`), not by convention.
   The reverse direction cannot be defaulted: an older build has no variant for an enum value a
   newer one wrote, serde fails the *whole* parse, and diffing from the resulting empty `Ir` emits
