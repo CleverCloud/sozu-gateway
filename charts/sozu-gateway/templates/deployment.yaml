@@ -27,6 +27,9 @@ spec:
       annotations:
         # Roll the pod when the Sōzu config changes.
         checksum/config: {{ include "sozu-gateway.configmap" . | sha256sum }}
+        {{- with omit (.Values.podAnnotations | default dict) "checksum/config" }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
     spec:
       {{- if eq (include "sozu-gateway.drainEnabled" .) "true" }}
       # Long enough for the data plane's preStop drain below to finish; when it

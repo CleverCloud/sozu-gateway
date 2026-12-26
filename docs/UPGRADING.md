@@ -4,6 +4,40 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## Service load balancer fields and `podAnnotations` are chart values
+
+The chart now renders `service.loadBalancerSourceRanges`,
+`service.loadBalancerClass`, `service.ipFamilyPolicy`, `service.ipFamilies` and
+`podAnnotations`. All are empty by default, and the manifests are then the same
+as before.
+
+**If your values already hold one of them, it used to be ignored without a
+word and takes effect on this upgrade.** Look with
+`helm get values <release>` before upgrading:
+
+- `loadBalancerSourceRanges` starts turning away clients outside the ranges,
+  where the load balancer implements it. Until now the gateway was open to
+  everyone. With `service.type: NodePort` it still is: Kubernetes takes the
+  field on a `LoadBalancer` Service only, so the chart leaves it out. Filter the
+  node ports with a firewall.
+- `loadBalancerClass` makes the upgrade fail, because Kubernetes refuses to set,
+  change or remove it on an existing `LoadBalancer` Service. Remove the value,
+  or delete the Service and upgrade: Helm creates it again, possibly with
+  another address, and the gateway is unreachable from outside meanwhile. The
+  same holds for the Services of
+  [automatic Gateway instances](#automatic-gateway-instances): the provisioner
+  is refused and retries, holding back that instance's other updates, until
+  the Service is deleted, then creates it again.
+- `ipFamilyPolicy` / `ipFamilies` can give the Service an IPv6 address, which
+  refuses connections unless the load balancer translates to IPv4: Sōzu's
+  listeners bind IPv4 only. Kubernetes also refuses to change the first family
+  of an existing Service, so `ipFamilies: ["IPv6"]` on an IPv4 Service makes the
+  upgrade fail (or holds back an automatic Gateway instance, as above). Remove
+  the value.
+- `podAnnotations` rolls the gateway Pods once.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The
@@ -2679,10 +2713,12 @@ Sōzu through the local command socket. This change automates infrastructure; a
 shared routing controller and remote configuration transport are separate work.
 
 Instances inherit images, resources, exposure, scheduling, drain, TLS hardening,
-timeouts and metrics settings from the release. `gatewayProvisioning.replicaCount`
-and `gatewayProvisioning.service` override the generated instances only. An
-explicit Service field replaces that field, including maps: `annotations: {}`
-clears inherited annotations. Listener ports still use the chart's `exposure`
+timeouts, metrics settings and Pod annotations from the release.
+`gatewayProvisioning.replicaCount` and `gatewayProvisioning.service` override
+the generated instances only. An explicit Service field replaces that field,
+including maps: `annotations: {}`
+clears inherited annotations, and `loadBalancerSourceRanges: []` lifts an
+inherited source restriction. Listener ports still use the chart's `exposure`
 table; automatic provisioning does not add support for arbitrary HTTP binds.
 
 Names and ownership distinguish the installation UID and Gateway UID. Recreating

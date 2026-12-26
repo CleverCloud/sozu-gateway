@@ -90,6 +90,10 @@ The controller is configured entirely through the Helm chart
 | `ingressClass.name` | `sozu` | Name of the created `IngressClass`. The chart creates no `GatewayClass`: create one whose `controllerName` is `ingressClass.controllerValue` (`sozu.io/gateway-controller`) |
 | `ingressClass.default` | `false` | Make it the cluster's default `IngressClass` |
 | `service.type` | `LoadBalancer` | How the proxy is exposed |
+| `service.loadBalancerSourceRanges` | `[]` | Client CIDRs the load balancer lets in (empty = everyone), where the provider implements it. Used with type `LoadBalancer` only: it restricts nothing on a `NodePort` Service |
+| `service.loadBalancerClass` | `""` | Load balancer implementation to use. Kubernetes refuses to change it on an existing `LoadBalancer` Service |
+| `service.ipFamilyPolicy`, `service.ipFamilies` | unset | The Service's IP families. Kubernetes refuses to change the first one on an existing Service. Sōzu's listeners bind IPv4 only, so an IPv6 address on the Service refuses connections unless the load balancer translates |
+| `podAnnotations` | `{}` | Extra annotations on the gateway Pods |
 | `sozu.drain.delaySeconds` | `5` | Seconds the proxy keeps accepting after the Pod is marked for deletion, before it drains (Sōzu would otherwise stop accepting on the kubelet's SIGTERM, before the endpoint removal propagates). Raise it to your load balancer's depool time under `externalTrafficPolicy: Local` |
 | `exposure` | `80→8080` HTTP, `443→8443` HTTPS | Every port the gateway serves: advertised port, in-pod bind, listener protocol. Add a `TCP`/`UDP` entry to make a layer-4 `Gateway` listener possible. HTTP on 8080 and 8090 as well lets GatewayClass status claim `HTTPRouteParentRefPort`, whose conformance test declares listeners there |
 | `rbac.allowStatusWrites` | `false` | Publish the gateway's LoadBalancer address into each Ingress's `.status.loadBalancer` (grants `ingresses/status`). Gateway addresses do not need it |
