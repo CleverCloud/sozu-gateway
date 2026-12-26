@@ -240,7 +240,11 @@ its cascade then only meets what is already removed; see the reconcile-loop bull
 Frontend *removes* are tiered **before** frontend *adds*: Sōzu keys a route by
 `address;hostname;path[;method]` (*not* `cluster_id`), so re-pointing a host+path at a different
 cluster is a `Remove`+`Add` on the same route key, and adding first would be rejected as a
-duplicate (`StateError::Exists`) — there is still no atomic frontend replace in 2.3.6. Since 2.3.0
+duplicate (`StateError::Exists`) — there is still no atomic frontend replace in 2.3.7. **A removal
+whose key the batch adds again leaves that tier for the place directly before its add** (the same
+for a layer-4 frontend on one address, `FrontendKey` in the translator): the agent sends one
+request at a time, so removing all N re-pointed routes first would leave each absent for N
+round-trips (0.9–1.4 s at 1,500 routes, measured), where the pair leaves it absent for one. Since 2.3.0
 `RemoveCluster` cascades to the cluster's frontends and backends (c2cad338) and
 `ConfigState::diff` relies on it, emitting no removal for what the cascade takes; tiered after the
 adds, a moved route would then be added while its old frontend still held the key. `reconcile`

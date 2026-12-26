@@ -1540,6 +1540,137 @@ fn reconcile_retarget_route_removes_before_adds() {
     insta::assert_json_snapshot!(reqs);
 }
 
+/// Sōzu has no atomic frontend replace, so a route whose cluster or filters
+/// change is absent between its removal and its add. The agent waits for each
+/// request's answer before it sends the next, so that is one request for each
+/// route, however many change in the batch, on every kind of frontend: the
+/// removal runs directly before the add on its key. A route that only goes is
+/// still removed ahead of them all, and the adds run in the order they would
+/// have without any removal, which is the order Sōzu ends up holding.
+#[test]
+fn a_re_pointed_route_is_absent_for_one_request_whatever_the_batch() {
+    const HOSTS: usize = 50;
+    let l4 = |protocol, port: u16, cluster_id: &str| ir::L4Frontend {
+        protocol,
+        listener: addr(&format!("0.0.0.0:{port}")),
+        cluster_id: cluster_id.into(),
+    };
+    // `api` serves every `/api`; `stay` keeps both clusters in the state, so
+    // the batch is the re-pointing alone.
+    let model = |api: &str, gone: bool| {
+        let mut frontends = Vec::new();
+        for tls in [false, true] {
+            for host in 0..HOSTS {
+                let host = format!("h{host}.example.com");
+                let path = ir::PathMatch::Prefix("/api".into());
+                frontends.push(frontend(&host, path.clone(), api, tls));
+                let mut canary = frontend(&host, path, api, tls);
+                canary.header_matches = vec![exact_header("x-canary", "always")];
+                frontends.push(canary);
+            }
+        }
+        if gone {
+            frontends.push(frontend(
+                "zz.example.com",
+                ir::PathMatch::Prefix("/".into()),
+                "a",
+                false,
+            ));
+        }
+        ir::Ir {
+            clusters: vec![
+                cluster("a", ir::LbAlgorithm::RoundRobin, false),
+                cluster("b", ir::LbAlgorithm::RoundRobin, false),
+            ],
+            frontends,
+            l4_frontends: vec![
+                l4(ir::L4Protocol::Tcp, 5432, api),
+                l4(ir::L4Protocol::Tcp, 5433, api),
+                l4(ir::L4Protocol::Udp, 5353, api),
+                l4(ir::L4Protocol::Udp, 5354, api),
+            ],
+            ..Default::default()
+        }
+    };
+    let (before, after) = (model("a", true), model("b", false));
+    let reqs = tr::reconcile(&before, &after).expect("reconcile");
+
+    // (key, whether it is an add) of each frontend request, in batch order.
+    let steps: Vec<(String, bool)> = reqs
+        .iter()
+        .filter_map(|r| {
+            Some(match r.request_type.as_ref()? {
+                RequestType::RemoveHttpFrontend(f)
+                | RequestType::RemoveHttpFrontendWithHeaderPredicates(f) => {
+                    (format!("http {f}"), false)
+                }
+                RequestType::RemoveHttpsFrontend(f)
+                | RequestType::RemoveHttpsFrontendWithHeaderPredicates(f) => {
+                    (format!("https {f}"), false)
+                }
+                RequestType::RemoveTcpFrontend(f) => (format!("tcp {}", f.address), false),
+                RequestType::RemoveUdpFrontend(f) => (format!("udp {}", f.address), false),
+                RequestType::AddHttpFrontend(f)
+                | RequestType::AddHttpFrontendWithHeaderPredicates(f) => {
+                    (format!("http {f}"), true)
+                }
+                RequestType::AddHttpsFrontend(f)
+                | RequestType::AddHttpsFrontendWithHeaderPredicates(f) => {
+                    (format!("https {f}"), true)
+                }
+                RequestType::AddTcpFrontend(f) => (format!("tcp {}", f.address), true),
+                RequestType::AddUdpFrontend(f) => (format!("udp {}", f.address), true),
+                _ => return None,
+            })
+        })
+        .collect();
+    let (gone, pairs) = steps.split_first().expect("frontend requests");
+    assert!(
+        !gone.1 && gone.0.contains(";zz.example.com;"),
+        "the route that only goes is removed first: {gone:?}"
+    );
+    assert_eq!(pairs.len(), 2 * (4 * HOSTS + 4));
+    for pair in pairs.chunks(2) {
+        assert!(
+            pair[0].0 == pair[1].0 && !pair[0].1 && pair[1].1,
+            "a removal directly before the add on its key: {pair:?}"
+        );
+    }
+    // Nothing else sits between the two either.
+    let first = reqs
+        .iter()
+        .position(|r| matches!(r.request_type, Some(RequestType::RemoveHttpFrontend(_))))
+        .expect("a removal");
+    assert_eq!(reqs.len() - first, steps.len(), "{}", dump(&reqs));
+
+    let adds = |reqs: &[Request]| -> Vec<Request> {
+        reqs.iter()
+            .filter(|r| {
+                added_frontend(r).is_some()
+                    || matches!(
+                        r.request_type,
+                        Some(RequestType::AddTcpFrontend(_) | RequestType::AddUdpFrontend(_))
+                    )
+            })
+            .cloned()
+            .collect()
+    };
+    assert_eq!(adds(&reqs), adds(&tr::ir_to_requests(&after)));
+
+    // Sōzu's own state accepts the whole batch, and holds the desired routes.
+    let mut state = ConfigState::new();
+    for r in tr::ir_to_requests(&before).iter().chain(&reqs) {
+        state
+            .dispatch(r)
+            .unwrap_or_else(|e| panic!("{e}: {}", dump(std::slice::from_ref(r))));
+    }
+    let mut fresh = ConfigState::new();
+    for r in tr::ir_to_requests(&after) {
+        fresh.dispatch(&r).expect("dispatch");
+    }
+    assert!(state.diff(&fresh).is_empty(), "{:?}", state.diff(&fresh));
+}
+
 #[test]
 fn reconcile_retarget_https_route_removes_before_adds() {
     // Same retarget but on a TLS frontend: RemoveHttpsFrontend must precede

@@ -18,7 +18,9 @@
 //! that cluster removals come last, after the listener teardown). Frontend *removes*
 //! are ordered before frontend *adds*: Sōzu keys a route by host+path (not by
 //! cluster_id), so re-pointing a route at another cluster is a Remove+Add on the
-//! same key, and adding first would be rejected as a duplicate. Since Sōzu 2.3.0
+//! same key, and adding first would be rejected as a duplicate. Such a pair stays
+//! together, the remove directly before its add, so a route is absent for one
+//! request whatever the size of the batch (`FrontendKey`). Since Sōzu 2.3.0
 //! a cluster removal also drops the cluster's frontends and backends, and the
 //! diff leaves those out; they are spelled out again so they tier the same way
 //! (see `expand_cluster_removals`). A new/replacement certificate lands before
@@ -631,6 +633,11 @@ fn l4_listener_activations(l4: &[ir::L4Frontend]) -> Vec<Request> {
 // Dependency-safe canonical ordering
 // ----------------------------------------------------------------------------
 
+/// The tier of the frontend removals whose key the batch does not add again.
+const FRONTEND_REMOVES: u8 = 5;
+/// The tier of the frontend adds, each after the removal that frees its key.
+const FRONTEND_ADDS: u8 = 6;
+
 fn tier(req: &Request) -> u8 {
     match &req.request_type {
         // Listeners must exist before they can be activated, and both before any
@@ -651,8 +658,10 @@ fn tier(req: &Request) -> u8 {
         // + Add(new) on the *same* key. Add-before-Remove would make the live
         // `add_http_frontend` hit an Occupied entry → `StateError::Exists`, and
         // the trailing Remove would then delete the route outright. Removing
-        // first leaves the entry Vacant for the re-add (a tiny, unavoidable gap
-        // since Sōzu, 2.3.6 included, has no atomic frontend replace).
+        // first leaves the entry Vacant for the re-add. Sōzu, 2.3.7 included,
+        // has no atomic frontend replace, so the route is absent in between:
+        // `canonicalize_ranked` moves such a removal out of this tier, to
+        // directly before the add on its key, and only the others stay here.
         //
         // Sōzu 2.3 carries a frontend with header predicates or a
         // `silent_close` redirect on dedicated verbs (`RequestType::add_http_frontend`
@@ -663,7 +672,7 @@ fn tier(req: &Request) -> u8 {
         | Some(RequestType::RemoveHttpFrontendWithHeaderPredicates(_))
         | Some(RequestType::RemoveHttpsFrontendWithHeaderPredicates(_))
         | Some(RequestType::RemoveTcpFrontend(_))
-        | Some(RequestType::RemoveUdpFrontend(_)) => 5,
+        | Some(RequestType::RemoveUdpFrontend(_)) => FRONTEND_REMOVES,
         Some(RequestType::AddHttpFrontend(_))
         | Some(RequestType::AddHttpsFrontend(_))
         | Some(RequestType::AddHttpFrontendWithHeaderPredicates(_))
@@ -671,7 +680,7 @@ fn tier(req: &Request) -> u8 {
         | Some(RequestType::AddHttpFrontendWithSilentClose(_))
         | Some(RequestType::AddHttpsFrontendWithSilentClose(_))
         | Some(RequestType::AddTcpFrontend(_))
-        | Some(RequestType::AddUdpFrontend(_)) => 6,
+        | Some(RequestType::AddUdpFrontend(_)) => FRONTEND_ADDS,
         Some(RequestType::RemoveBackend(_)) => 7,
         Some(RequestType::RemoveCertificate(_)) => 9,
         // Listener teardown: deactivate before remove — the order Sōzu itself
@@ -695,6 +704,71 @@ fn tier(req: &Request) -> u8 {
     }
 }
 
+/// The key Sōzu holds a frontend under, whatever its cluster: what the removal
+/// and the add of a re-pointed (or re-filtered) frontend share.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum FrontendKey {
+    /// The payload's `Display`, on the HTTP or the HTTPS map.
+    Http(ir::SozuRouteKey),
+    /// The listen address. Sōzu also files a TCP frontend by SNI and ALPN,
+    /// which none of ours carries: one address routes to one cluster.
+    L4(ir::L4Protocol, SocketAddr),
+}
+
+/// The key of the frontend a request adds or removes, `None` for any other
+/// request.
+fn frontend_key(req: &Request) -> Option<FrontendKey> {
+    let http = |https, payload: &RequestHttpFrontend| {
+        FrontendKey::Http(ir::SozuRouteKey {
+            https,
+            key: payload.to_string(),
+        })
+    };
+    let l4 = |protocol, address: SocketAddr| FrontendKey::L4(protocol, address);
+    Some(match req.request_type.as_ref()? {
+        RequestType::AddHttpFrontend(f)
+        | RequestType::AddHttpFrontendWithHeaderPredicates(f)
+        | RequestType::AddHttpFrontendWithSilentClose(f)
+        | RequestType::RemoveHttpFrontend(f)
+        | RequestType::RemoveHttpFrontendWithHeaderPredicates(f) => http(false, f),
+        RequestType::AddHttpsFrontend(f)
+        | RequestType::AddHttpsFrontendWithHeaderPredicates(f)
+        | RequestType::AddHttpsFrontendWithSilentClose(f)
+        | RequestType::RemoveHttpsFrontend(f)
+        | RequestType::RemoveHttpsFrontendWithHeaderPredicates(f) => http(true, f),
+        RequestType::AddTcpFrontend(f) | RequestType::RemoveTcpFrontend(f) => {
+            l4(ir::L4Protocol::Tcp, f.address.into())
+        }
+        RequestType::AddUdpFrontend(f) | RequestType::RemoveUdpFrontend(f) => {
+            l4(ir::L4Protocol::Udp, f.address.into())
+        }
+        _ => return None,
+    })
+}
+
+/// Where a request goes in a batch, compared field by field.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Place {
+    tier: u8,
+    rank: CertRank,
+    /// The JSON encoding of the request this one goes with: its own, or for
+    /// one that prepares a frontend's add, that add's. What runs together
+    /// shares it, and the groups of a tier keep the JSON order.
+    group: String,
+    step: Step,
+    /// The request's own JSON encoding, which orders a step.
+    json: String,
+}
+
+/// The place of a request inside its [`Place::group`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Step {
+    /// The removal of the frontend whose key the group's add takes.
+    Release,
+    /// The request the group is named after.
+    Main,
+}
+
 /// Reorder into dependency-safe tiers with a deterministic secondary key.
 fn canonicalize(requests: Vec<Request>) -> Vec<Request> {
     canonicalize_ranked(requests.into_iter().map(|r| (CertRank::Gains, r)).collect())
@@ -702,12 +776,44 @@ fn canonicalize(requests: Vec<Request>) -> Vec<Request> {
 
 /// [`canonicalize`], with a certificate request's [`CertRank`] ordering it
 /// within its tier ahead of the JSON encoding.
-fn canonicalize_ranked(mut requests: Vec<(CertRank, Request)>) -> Vec<Request> {
-    requests.sort_by_cached_key(|(rank, req)| {
-        let key = serde_json::to_string(req).unwrap_or_default();
-        (tier(req), *rank, key)
-    });
-    requests.into_iter().map(|(_, req)| req).collect()
+///
+/// A frontend removal whose key the batch adds again leaves its tier for the
+/// place directly before that add. The agent sends one request at a time and
+/// waits for every worker, so with all the removals first each of N re-pointed
+/// routes would be absent for N round-trips, its requests answered by whatever
+/// else matches them; paired, each is absent for one. The adds keep the order
+/// they have among themselves, and so does what Sōzu holds after the batch.
+fn canonicalize_ranked(requests: Vec<(CertRank, Request)>) -> Vec<Request> {
+    let encode = |req: &Request| serde_json::to_string(req).unwrap_or_default();
+    let adds: BTreeMap<FrontendKey, String> = requests
+        .iter()
+        .filter(|(_, req)| tier(req) == FRONTEND_ADDS)
+        .filter_map(|(_, req)| Some((frontend_key(req)?, encode(req))))
+        .collect();
+    let mut placed: Vec<(Place, Request)> = requests
+        .into_iter()
+        .map(|(rank, req)| {
+            let json = encode(&req);
+            let tier = tier(&req);
+            let add = (tier == FRONTEND_REMOVES)
+                .then(|| adds.get(&frontend_key(&req)?))
+                .flatten();
+            let (tier, group, step) = match add {
+                Some(add) => (FRONTEND_ADDS, add.clone(), Step::Release),
+                None => (tier, json.clone(), Step::Main),
+            };
+            let place = Place {
+                tier,
+                rank,
+                group,
+                step,
+                json,
+            };
+            (place, req)
+        })
+        .collect();
+    placed.sort_by(|(a, _), (b, _)| a.cmp(b));
+    placed.into_iter().map(|(_, req)| req).collect()
 }
 
 /// Where a certificate request sits among the `AddCertificate` and
