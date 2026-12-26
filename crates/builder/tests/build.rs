@@ -1055,6 +1055,68 @@ fn tls_ingress_redirects_http_to_https_by_default() {
     );
 }
 
+/// The automatic redirect names the port clients dial for HTTPS, the
+/// advertised one of the entry the Ingress is served on (the first HTTPS
+/// entry), never the bind; at 443 it names none, so the frontend stays the one
+/// an earlier build programmed.
+#[test]
+fn tls_ingress_redirect_names_the_advertised_https_port_off_443() {
+    let entry = |name: &str, port, bind, protocol| ExposedPort {
+        name: name.to_string(),
+        port,
+        bind,
+        protocol,
+        transport: Some("TCP".to_string()),
+        owner: None,
+    };
+    let inputs = Inputs {
+        ingresses: arcs(vec![ingress_tls()]),
+        services: arcs(vec![web_service()]),
+        endpointslices: arcs(vec![web_slice()]),
+        secrets: arcs(vec![tls_secret("demo", "app-tls", CERT_A, KEY_A)]),
+        ..Default::default()
+    };
+
+    // The HTTPS entries as (advertised, bind), then the redirect's port.
+    type Case = (&'static [(u16, u16)], Option<u16>);
+    let cases: [Case; 4] = [
+        (&[(8443, 18443)], Some(8443)),
+        (&[(443, 8443)], None),
+        (&[(8443, 18443), (443, 10443)], Some(8443)),
+        (&[(443, 10443), (8443, 18443)], None),
+    ];
+    for (https_entries, expected) in cases {
+        let mut exposure = vec![entry("http", 8080, 18080, ExposedProtocol::Http)];
+        exposure.extend(https_entries.iter().map(|&(port, bind)| {
+            entry(&format!("https-{port}"), port, bind, ExposedProtocol::Https)
+        }));
+        let cfg = BuildConfig {
+            exposure,
+            ..Default::default()
+        };
+        let out = build(&cfg, &inputs);
+
+        // Sorted (tls, host, cluster): [0] = HTTP frontend, [1] = HTTPS frontend.
+        let [http, https] = &out.ir.frontends[..] else {
+            panic!("{https_entries:?}: {:?}", out.ir.frontends);
+        };
+        assert_eq!(
+            http.filters.redirect,
+            Some(ir::Redirect {
+                scheme: Some(ir::Scheme::Https),
+                status: ir::RedirectStatus::MovedPermanently,
+                hostname: None,
+                path: None,
+                port: expected,
+            }),
+            "{https_entries:?}"
+        );
+        // The port named is that of the entry the HTTPS frontend is on.
+        assert_eq!(https.listener.port(), https_entries[0].1);
+        assert_eq!(https.filters.redirect, None, "{https_entries:?}");
+    }
+}
+
 #[test]
 fn ssl_redirect_can_be_opted_out() {
     let mut ing = ingress_tls();

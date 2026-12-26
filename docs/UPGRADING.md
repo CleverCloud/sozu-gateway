@@ -4,6 +4,32 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## The Ingress HTTPS redirect names the advertised port
+
+The automatic HTTP→HTTPS redirect of a TLS-enabled Ingress host now sends
+clients to the port the first HTTPS `exposure` entry advertises (`port`, the
+one clients dial). With `port: 8443` there, the `Location` reads
+`https://<host>:8443/…`; it used to name no port, which sent clients to 443,
+where the gateway serves no Ingress. With HTTPS advertised on 443, the default,
+nothing changes and no frontend is re-sent.
+
+**Check one setup before upgrading**: a load balancer or port forward of your
+own that takes clients on 443 and passes them to the Service on another port.
+The redirect without a port was right there, and now names the Service's port,
+which those clients may not reach. `exposure[].port` is the port clients dial:
+advertise HTTPS on 443 (`bind` stays unprivileged) and point the load balancer
+at the Service's 443, moving with it any Gateway HTTPS listener declared at
+the former port. Otherwise, set `sozu.io/ssl-redirect: "false"` on the
+Ingresses and redirect in front of the gateway.
+
+Where the port is not 443, a new controller resuming beside a running Sōzu
+removes and adds again each of these redirects in one batch, the removal
+first. Sōzu then holds them after every rule it added before, which can change
+the one it serves where two rules of a hostname match one request
+([#80](https://github.com/CleverCloud/sozu-gateway/issues/80)), as after any
+edit of the Ingress. A chart upgrade that rolls the Pods starts Sōzu afresh.
+A downgrade needs no Sōzu restart.
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The

@@ -214,6 +214,8 @@ rbac:
 # Multiple HTTP/HTTPS entries are supported. Each is declared in Sōzu at boot;
 # changing the table rolls the Pods. Gateway API selects (protocol, port), while
 # Ingress uses the first entry of each protocol. Keep those first entries stable.
+# The automatic HTTP -> HTTPS redirect of a TLS-enabled Ingress host sends
+# clients to the `port` of the first HTTPS entry, so it must be the one they dial.
 # HTTP entries advertising 8080 and 8090 also let GatewayClass status claim
 # `HTTPRouteParentRefPort`: its conformance test declares listeners there.
 #

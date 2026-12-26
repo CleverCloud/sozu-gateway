@@ -495,7 +495,8 @@ pub struct Redirect {
     /// the port from the request's authority, so the `Location` names the
     /// scheme's well-known port. The builder therefore sets the listener's
     /// port on a redirect naming neither scheme nor port, on a listener off
-    /// its scheme's well-known port.
+    /// its scheme's well-known port, and the advertised HTTPS port on an
+    /// Ingress's automatic redirect when that port is not 443.
     #[serde(default)]
     pub port: Option<u16>,
 }
