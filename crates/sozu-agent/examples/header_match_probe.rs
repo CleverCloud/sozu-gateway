@@ -81,7 +81,7 @@ fn from_json<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> Result<T> 
 }
 
 /// The test listeners: (section name, advertised port, offset). Offset 4 is
-/// the HTTPS exposure the builder requires, which nothing here uses.
+/// an HTTPS entry, as the chart requires one, which nothing here uses.
 const LISTENERS: [(&str, u16, u16); 9] = [
     ("hm", 81, 0),
     ("m", 82, 1),

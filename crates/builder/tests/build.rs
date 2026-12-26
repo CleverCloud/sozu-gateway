@@ -1980,3 +1980,184 @@ fn an_l4_port_names_its_owner_and_http_stays_shared() {
     assert!(cfg.exposed(ExposedProtocol::Tcp, 9999).is_none());
     assert_eq!(cfg.advertised_ports(ExposedProtocol::Tcp), vec![5432]);
 }
+
+/// The default table without its `missing` entry: the chart refuses to render
+/// one, but a controller run without the chart may be given it.
+fn cfg_without(missing: ExposedProtocol) -> BuildConfig {
+    let mut cfg = BuildConfig::default();
+    cfg.exposure.retain(|e| e.protocol != missing);
+    cfg
+}
+
+fn tls_ingress_inputs() -> Inputs {
+    Inputs {
+        ingresses: arcs(vec![ingress_tls()]),
+        services: arcs(vec![web_service()]),
+        endpointslices: arcs(vec![web_slice()]),
+        secrets: arcs(vec![tls_secret("demo", "app-tls", CERT_A, KEY_A)]),
+        ..Default::default()
+    }
+}
+
+/// The same Ingress without its `tls`, so it needs HTTP alone.
+fn plain_ingress_inputs() -> Inputs {
+    let mut ingress = ingress_tls();
+    ingress.spec.as_mut().expect("spec").tls = None;
+    Inputs {
+        ingresses: arcs(vec![ingress]),
+        ..tls_ingress_inputs()
+    }
+}
+
+#[test]
+fn a_tls_ingress_without_an_https_exposure_is_reported_and_serves_plain_http() {
+    let out = build(&cfg_without(ExposedProtocol::Https), &tls_ingress_inputs());
+    assert_eq!(
+        out.results[0].problems,
+        vec![Problem::ProtocolNotExposed { protocol: "HTTPS" }]
+    );
+    assert!(out.ir.certificates.is_empty());
+    assert_eq!(out.ir.backends.len(), 2);
+    let [frontend] = out.ir.frontends.as_slice() else {
+        panic!("one plain-HTTP frontend: {:?}", out.ir.frontends);
+    };
+    assert!(!frontend.tls);
+    assert_eq!(frontend.listener.port(), 80);
+    // As for a certificate that does not load: the automatic redirect would
+    // lead nowhere.
+    assert_eq!(frontend.filters.redirect, None);
+}
+
+#[test]
+fn a_tls_ingress_without_an_http_exposure_is_reported_and_serves_https() {
+    // With or without the automatic redirect, port 80 answers nothing.
+    for ssl_redirect in ["true", "false"] {
+        let mut ingress = ingress_tls();
+        ingress.metadata.annotations = Some(BTreeMap::from([(
+            "sozu.io/ssl-redirect".to_string(),
+            ssl_redirect.to_string(),
+        )]));
+        let inputs = Inputs {
+            ingresses: arcs(vec![ingress]),
+            ..tls_ingress_inputs()
+        };
+        let out = build(&cfg_without(ExposedProtocol::Http), &inputs);
+        assert_eq!(
+            out.results[0].problems,
+            vec![Problem::ProtocolNotExposed { protocol: "HTTP" }]
+        );
+        assert_eq!(out.ir.certificates.len(), 1);
+        assert_eq!(out.ir.backends.len(), 2);
+        let [frontend] = out.ir.frontends.as_slice() else {
+            panic!("one HTTPS frontend: {:?}", out.ir.frontends);
+        };
+        assert!(frontend.tls);
+        assert_eq!(frontend.listener.port(), 443);
+        assert_eq!(frontend.filters.redirect, None);
+    }
+}
+
+#[test]
+fn an_ingress_without_tls_needs_the_http_exposure_only() {
+    let inputs = plain_ingress_inputs();
+    let served = build(&cfg_without(ExposedProtocol::Https), &inputs);
+    assert!(served.results[0].problems.is_empty());
+    assert_eq!(served.ir, build(&BuildConfig::default(), &inputs).ir);
+    assert_eq!(served.ir.frontends.len(), 1);
+
+    let out = build(&cfg_without(ExposedProtocol::Http), &inputs);
+    assert_eq!(
+        out.results[0].problems,
+        vec![Problem::ProtocolNotExposed { protocol: "HTTP" }]
+    );
+    // No cluster is left behind unreferenced either.
+    assert_eq!(out.ir, ir::Ir::default());
+}
+
+#[test]
+fn a_host_without_a_certificate_leaves_its_tls_sibling_served_without_http() {
+    let mut ingress = ingress_tls();
+    let rules = ingress.spec.as_mut().and_then(|s| s.rules.as_mut());
+    let rules = rules.expect("rules");
+    let mut plain = rules[0].clone();
+    plain.host = Some("plain.example.com".to_string());
+    rules.insert(0, plain);
+    let inputs = Inputs {
+        ingresses: arcs(vec![ingress]),
+        ..tls_ingress_inputs()
+    };
+    let out = build(&cfg_without(ExposedProtocol::Http), &inputs);
+    assert_eq!(
+        out.results[0].problems,
+        vec![Problem::ProtocolNotExposed { protocol: "HTTP" }]
+    );
+    let [frontend] = out.ir.frontends.as_slice() else {
+        panic!("one HTTPS frontend: {:?}", out.ir.frontends);
+    };
+    assert_eq!(
+        (frontend.hostname.as_str(), frontend.tls),
+        ("app.example.com", true)
+    );
+}
+
+#[test]
+fn an_ingress_no_exposed_port_can_serve_programs_nothing() {
+    // Without a certificate the host needs HTTP; without either protocol even
+    // a loadable one serves nothing. No cluster is left behind unreferenced.
+    let mut without_secret = tls_ingress_inputs();
+    without_secret.secrets.clear();
+    let neither = BuildConfig {
+        exposure: vec![],
+        ..Default::default()
+    };
+    for (cfg, inputs, problems) in [
+        (
+            cfg_without(ExposedProtocol::Http),
+            without_secret,
+            vec![
+                Problem::SecretNotFound {
+                    secret: "app-tls".to_string(),
+                },
+                Problem::ProtocolNotExposed { protocol: "HTTP" },
+            ],
+        ),
+        (
+            neither,
+            tls_ingress_inputs(),
+            vec![
+                Problem::ProtocolNotExposed { protocol: "HTTPS" },
+                Problem::ProtocolNotExposed { protocol: "HTTP" },
+            ],
+        ),
+    ] {
+        let out = build(&cfg, &inputs);
+        assert_eq!(out.results[0].problems, problems);
+        assert_eq!(out.ir, ir::Ir::default());
+    }
+}
+
+#[test]
+fn a_missing_protocol_is_reported_once_per_ingress() {
+    let mut inputs = tls_ingress_inputs();
+    let mut ingress = ingress_tls();
+    let spec = ingress.spec.as_mut().expect("spec");
+    let tls = spec.tls.as_mut().expect("tls");
+    tls.push(tls[0].clone());
+    let rules = spec.rules.as_mut().expect("rules");
+    let mut other = rules[0].clone();
+    other.host = Some("other.example.com".to_string());
+    rules.push(other);
+    inputs.ingresses = arcs(vec![ingress]);
+
+    let neither = BuildConfig {
+        exposure: vec![],
+        ..Default::default()
+    };
+    assert_eq!(
+        build(&neither, &inputs).results[0].problems,
+        vec![
+            Problem::ProtocolNotExposed { protocol: "HTTPS" },
+            Problem::ProtocolNotExposed { protocol: "HTTP" },
+        ]
+    );
+}

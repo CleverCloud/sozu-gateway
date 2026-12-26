@@ -390,6 +390,11 @@ The chart accepts multiple HTTP and HTTPS entries in `exposure`. Each Gateway
 listener selects its advertised `(protocol, port)` and gets the corresponding
 bind; HTTPS certificate stores remain separate per bind. The first entry of each
 protocol serves Ingress routes. Keep these entries first when adding ports.
+The chart requires at least one of each. A controller run without it may expose
+a single protocol: an Ingress that needs the other gets a `ProtocolNotExposed`
+Warning Event, a Gateway listener declaring it is refused (`PortUnavailable`),
+and what the exposed protocol can carry is still served. Without HTTPS, a host
+with a certificate stays plain HTTP and is not redirected.
 
 Sōzu creates these listeners at boot. Updating the table rolls the gateway Pods
 and interrupts connections that do not finish draining before termination.

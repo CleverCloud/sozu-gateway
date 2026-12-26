@@ -690,6 +690,14 @@ pub enum Problem {
         protocol: String,
         exposed: Vec<u16>,
     },
+    /// An Ingress needs a protocol no entry of the exposure table carries, so
+    /// there is no Sōzu listener to put its frontends (for HTTPS, its
+    /// certificates either) on. An Ingress declares no port, hence no
+    /// `declared` as in [`Problem::PortNotExposed`]. The chart renders no such
+    /// table, but a controller run without it may be given one.
+    ProtocolNotExposed {
+        protocol: &'static str,
+    },
     /// A Gateway declares a layer-4 listener on a port the exposure table
     /// reserves for another namespace. A layer-4 socket carries exactly one
     /// route and has no hostname to arbitrate with, so the table names who may
@@ -1096,6 +1104,7 @@ impl Problem {
             Problem::UnsupportedGrpcAppProtocol { .. } => "UnsupportedAppProtocol",
             Problem::GrpcNeedsCleartextHttp2 { .. } => "GrpcNeedsCleartextHttp2",
             Problem::PortNotExposed { .. } => "PortNotExposed",
+            Problem::ProtocolNotExposed { .. } => "ProtocolNotExposed",
             Problem::ListenerPortNotOwned { .. } => "ListenerPortNotOwned",
             Problem::L4RouteConflict { .. } => "L4RouteConflict",
             Problem::WeightedBackendsUnsupported => "WeightedBackendsUnsupported",
@@ -1514,6 +1523,11 @@ impl std::fmt::Display for Unbounded<'_> {
                 f,
                 "listener {listener} declares port {declared}, which this gateway does not expose \
                  for {protocol}; exposed: {exposed:?}"
+            ),
+            Problem::ProtocolNotExposed { protocol } => write!(
+                f,
+                "this gateway exposes no {protocol} port; nothing of the Ingress is served over \
+                 {protocol}"
             ),
             Problem::ListenerPortNotOwned {
                 listener,
@@ -4995,6 +5009,11 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
     let mut certificates: Vec<ClaimedCert> = Vec::new();
     let mut results: Vec<IngressResult> = Vec::new();
     let mut referenced: BTreeSet<String> = BTreeSet::new();
+    // Where Sōzu listens for Ingress traffic. Only the chart insists on both:
+    // a controller run without it may expose a single protocol, and then what
+    // needs the missing listener is reported and skipped.
+    let http_listener = cfg.bind_for(ExposedProtocol::Http);
+    let https_listener = cfg.bind_for(ExposedProtocol::Https);
 
     for ingress in &inputs.ingresses {
         if !is_ours(ingress, cfg) {
@@ -5054,16 +5073,20 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
                 });
                 continue;
             }
+            // Nowhere to load the certificate: its hosts stay plain HTTP, as
+            // with one that does not load.
+            let Some(listener) = https_listener else {
+                let problem = Problem::ProtocolNotExposed { protocol: "HTTPS" };
+                if !problems.contains(&problem) {
+                    problems.push(problem);
+                }
+                continue;
+            };
             match index.secrets.get(&(namespace.clone(), secret_name.clone())) {
                 None => problems.push(Problem::SecretNotFound {
                     secret: secret_name.clone(),
                 }),
-                Some(secret) => match extract_cert(
-                    secret,
-                    cfg.bind_for(ExposedProtocol::Https)
-                        .expect("HTTPS is always exposed"),
-                    hosts.clone(),
-                ) {
+                Some(secret) => match extract_cert(secret, listener, hosts.clone()) {
                     Ok(cert) => {
                         // A host whose name goes to an older claimant's
                         // certificate stays HTTPS: the name is served, by
@@ -5102,6 +5125,17 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
                     problems.push(problem);
                 }
                 continue;
+            }
+            let host_has_tls = tls_covers(&tls_ready_hosts, &host);
+            if http_listener.is_none() {
+                let problem = Problem::ProtocolNotExposed { protocol: "HTTP" };
+                if !problems.contains(&problem) {
+                    problems.push(problem);
+                }
+                // Without HTTPS either, no frontend would name the clusters.
+                if !host_has_tls {
+                    continue;
+                }
             }
             for path in &http.paths {
                 // Settled before the backend is touched: a path Sōzu would
@@ -5166,7 +5200,6 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
                             });
                         }
 
-                        let host_has_tls = tls_covers(&tls_ready_hosts, &host);
                         // An `ImplementationSpecific` regex keeps reading the
                         // target with its query; see `path_only`.
                         let path_only = path_only(&pm, false);
@@ -5190,25 +5223,25 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
                         } else {
                             ir::FrontendFilters::default()
                         };
-                        frontends.push(SourcedFrontend {
-                            frontend: ir::Frontend {
-                                hostname: host.clone(),
-                                path: pm.clone(),
-                                method: None,
-                                cluster_id: Some(cluster_id.clone()),
-                                tls: false,
-                                listener: cfg
-                                    .bind_for(ExposedProtocol::Http)
-                                    .expect("HTTP is always exposed"),
-                                filters: http_filters,
-                                header_matches: vec![],
-                                path_only,
-                            },
-                            source: source.clone(),
-                            grpc: None,
-                            unavailable: None,
-                        });
-                        if host_has_tls {
+                        if let Some(listener) = http_listener {
+                            frontends.push(SourcedFrontend {
+                                frontend: ir::Frontend {
+                                    hostname: host.clone(),
+                                    path: pm.clone(),
+                                    method: None,
+                                    cluster_id: Some(cluster_id.clone()),
+                                    tls: false,
+                                    listener,
+                                    filters: http_filters,
+                                    header_matches: vec![],
+                                    path_only,
+                                },
+                                source: source.clone(),
+                                grpc: None,
+                                unavailable: None,
+                            });
+                        }
+                        if let Some(listener) = https_listener.filter(|_| host_has_tls) {
                             frontends.push(SourcedFrontend {
                                 frontend: ir::Frontend {
                                     hostname: host.clone(),
@@ -5216,9 +5249,7 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
                                     method: None,
                                     cluster_id: Some(cluster_id),
                                     tls: true,
-                                    listener: cfg
-                                        .bind_for(ExposedProtocol::Https)
-                                        .expect("HTTPS is always exposed"),
+                                    listener,
                                     filters: ir::FrontendFilters::default(),
                                     header_matches: vec![],
                                     path_only,
