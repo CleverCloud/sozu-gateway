@@ -18,6 +18,13 @@
 //! re-trigger a reconcile. **Best-effort:** every failure is logged, never
 //! propagated, so status reporting can never break routing.
 //!
+//! **Concurrent between objects, within a bound:** the reconcile loop waits for
+//! these writes before it takes the next change, so the objects of one phase
+//! (the GatewayClasses, then the Gateways, then the routes of every kind, …)
+//! are read and written several at a time ([`for_each_object`]). The requests
+//! about one object stay in sequence, and a phase starts only once the one
+//! before it is over.
+//!
 //! **Read-merge-write:** what this controller does not own is written back
 //! exactly as it was read, in its place: a condition of a type the Gateway API
 //! does not define at that level — on a GatewayClass, a Gateway, a listener,
@@ -40,9 +47,12 @@
 //! ([`RouteParents`]) is declared here and implemented once per kind.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::future::Future;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use crate::scope::GatewayScope;
+use futures::StreamExt;
 use k8s_openapi::api::core::v1::Service;
 use k8s_openapi::api::networking::v1::{Ingress, IngressLoadBalancerIngress};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
@@ -191,9 +201,28 @@ fn dropped_rules_message(dropped: &[DroppedRule]) -> String {
     share_out(&entries, &more_suffix(extra), MAX_BYTES)
 }
 
+/// Run `write` on every object of one phase, at most `concurrency` of them at
+/// once, and return when all are done. An object's requests follow one another,
+/// so `concurrency` is also the most requests in flight; at 1 the objects are
+/// taken strictly one after the other, in order. `write` handles its own
+/// failure, so one object's never stops another's.
+///
+/// Each object of a phase must be there once: two writes of one object at a
+/// time would only make each other conflict.
+async fn for_each_object<'a, T: 'a, F: Future<Output = ()>>(
+    objects: impl IntoIterator<Item = &'a T>,
+    concurrency: NonZeroUsize,
+    write: impl FnMut(&'a T) -> F,
+) {
+    futures::stream::iter(objects)
+        .for_each_concurrent(concurrency.get(), write)
+        .await;
+}
+
 /// `features` is the GatewayClass feature list, from [`supported_features`].
 /// `listener_sets_served`: the cluster serves the ListenerSet kind, so each
-/// Gateway's `status.attachedListenerSets` is reported.
+/// Gateway's `status.attachedListenerSets` is reported. `concurrency`: see
+/// [`for_each_object`], as for every writer below.
 #[allow(clippy::too_many_arguments)]
 pub async fn write_status(
     client: &Client,
@@ -205,23 +234,26 @@ pub async fn write_status(
     scope: &GatewayScope,
     features: &[GatewayClassStatusSupportedFeatures],
     listener_sets_served: bool,
+    concurrency: NonZeroUsize,
 ) {
-    for gc in gateway_classes
+    let accepted_classes = gateway_classes
         .iter()
-        .filter(|gc| gc.accepted && scope.is_default())
-    {
+        .filter(|gc| gc.accepted && scope.is_default());
+    for_each_object(accepted_classes, concurrency, |gc| async move {
         if let Err(e) = write_gatewayclass(client, gc, features).await {
             warn!(name = %gc.name, error = %e, "failed to write GatewayClass status");
         }
-    }
+    })
+    .await;
     // No ListenerSet is ever attached (the builder's `listenerset` module).
     let attached_listener_sets = listener_sets_served.then_some(0);
-    for gw in gateways {
+    for_each_object(gateways, concurrency, |gw| async move {
         if let Err(e) = write_gateway(client, gw, published, attached_listener_sets).await {
             warn!(namespace = %gw.namespace, name = %gw.name, error = %e, "failed to write Gateway status");
         }
-    }
-    for update in routes {
+    })
+    .await;
+    for_each_object(routes, concurrency, |update| async move {
         let route = &update.route;
         // One arm per route kind: the writer is generic, but `Api<K>` needs a
         // concrete type, so the kind carried by the build result picks it.
@@ -242,7 +274,8 @@ pub async fn write_status(
         if let Err(e) = written {
             warn!(kind = route.kind.as_str(), namespace = %route.namespace, name = %route.name, error = %e, "failed to write route status");
         }
-    }
+    })
+    .await;
 }
 
 /// Write the refusal of every ListenerSet naming one of our Gateways, and hand
@@ -252,17 +285,20 @@ pub async fn write_listener_set_status(
     client: &Client,
     controller_name: &str,
     answers: &ListenerSetAnswers,
+    concurrency: NonZeroUsize,
 ) {
-    for ls in &answers.refusals {
+    for_each_object(&answers.refusals, concurrency, |ls| async move {
         if let Err(e) = write_listener_set(client, ls, controller_name).await {
             warn!(namespace = %ls.namespace, name = %ls.name, error = %e, "failed to write ListenerSet status");
         }
-    }
-    for release in &answers.releases {
+    })
+    .await;
+    for_each_object(&answers.releases, concurrency, |release| async move {
         if let Err(e) = release_listener_set(client, release, controller_name).await {
             warn!(namespace = %release.namespace, name = %release.name, error = %e, "failed to release ListenerSet status");
         }
-    }
+    })
+    .await;
 }
 
 fn now() -> Time {
@@ -2339,12 +2375,14 @@ pub async fn write_policy_status(
     controller_name: &str,
     updates: &[PolicyStatusUpdate],
     scope: &GatewayScope,
+    concurrency: NonZeroUsize,
 ) {
-    for update in updates {
+    for_each_object(updates, concurrency, |update| async move {
         if let Err(e) = write_policy(client, controller_name, update, scope).await {
             warn!(namespace = %update.policy.namespace, name = %update.policy.name, error = %e, "failed to write BackendTLSPolicy status");
         }
-    }
+    })
+    .await;
 }
 
 async fn write_policy(
@@ -2458,15 +2496,17 @@ pub async fn write_ingress_status(
     client: &Client,
     ingresses: &[IngressResult],
     points: &[IngressLoadBalancerIngress],
+    concurrency: NonZeroUsize,
 ) {
     if points.is_empty() {
         return;
     }
-    for r in ingresses {
+    for_each_object(ingresses, concurrency, |r| async move {
         if let Err(e) = write_one_ingress(client, &r.namespace, &r.name, points).await {
             warn!(namespace = %r.namespace, name = %r.name, error = %e, "failed to write Ingress status");
         }
-    }
+    })
+    .await;
 }
 
 async fn write_one_ingress(
@@ -2498,6 +2538,9 @@ mod tests {
     use super::*;
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
     use sozu_gw_builder::RouteParentResult;
+
+    /// One object at a time.
+    const SEQUENTIAL: NonZeroUsize = NonZeroUsize::MIN;
 
     /// A condition as `metav1.Condition`, to read its fields in assertions.
     fn typed(condition: &RawCondition) -> Condition {
@@ -3957,6 +4000,7 @@ mod tests {
                     scope,
                     &features,
                     false,
+                    SEQUENTIAL,
                 )
                 .await
             }
@@ -5631,6 +5675,7 @@ mod tests {
             &scoped,
             &supported_features(&default_exposure(), false),
             false,
+            SEQUENTIAL,
         )
         .await;
         assert_eq!(state.lock().unwrap().gets, 0);
@@ -5644,6 +5689,7 @@ mod tests {
             &GatewayScope::default(),
             &supported_features(&default_exposure(), false),
             false,
+            SEQUENTIAL,
         )
         .await;
         assert_eq!(state.lock().unwrap().gets, 1);
@@ -7615,6 +7661,7 @@ mod tests {
             POLICY_CONTROLLER,
             std::slice::from_ref(&update),
             &scope,
+            SEQUENTIAL,
         )
         .await;
         write_policy_status(
@@ -7622,6 +7669,7 @@ mod tests {
             POLICY_CONTROLLER,
             std::slice::from_ref(&update),
             &scope,
+            SEQUENTIAL,
         )
         .await;
         let state = state.lock().unwrap();
@@ -7770,5 +7818,464 @@ mod tests {
                 expected
             );
         }
+    }
+
+    // ---- writing several objects at a time --------------------------------
+
+    /// What every request to [`slow_apiserver`] takes, on tokio's paused clock,
+    /// so the durations asserted below are exact and cost no real time.
+    const REQUEST_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+
+    /// An apiserver holding several objects, each answering after
+    /// [`REQUEST_DELAY`].
+    #[derive(Default)]
+    struct SlowApi {
+        /// By path, without `/status`.
+        objects: HashMap<String, Value>,
+        /// Refused requests, `(method, path)` to `(code, how many times)`.
+        refusals: HashMap<(http::Method, String), (u16, usize)>,
+        /// `(method, path)` of every request, in the order they arrived.
+        requests: Vec<(http::Method, String)>,
+        in_flight: usize,
+        most_in_flight: usize,
+        /// The most requests in flight about one object.
+        by_object: HashMap<String, usize>,
+        overlapped: bool,
+        /// The kinds (their plural) seen in flight together.
+        together: BTreeSet<(String, String)>,
+    }
+
+    impl SlowApi {
+        /// The methods requested about `path`, in order.
+        fn methods(&self, path: &str) -> Vec<&str> {
+            self.requests
+                .iter()
+                .filter(|(_, at)| at == path)
+                .map(|(method, _)| method.as_str())
+                .collect()
+        }
+
+        fn arrive(&mut self, method: &http::Method, path: &str) {
+            self.requests.push((method.clone(), path.to_string()));
+            for (other, _) in self.by_object.iter().filter(|(_, count)| **count > 0) {
+                let (a, b) = (plural(other).to_string(), plural(path).to_string());
+                if a != b {
+                    self.together.insert((a, b));
+                }
+            }
+            let about = self.by_object.entry(path.to_string()).or_default();
+            *about += 1;
+            self.overlapped |= *about > 1;
+            self.in_flight += 1;
+            self.most_in_flight = self.most_in_flight.max(self.in_flight);
+        }
+
+        fn answer(&mut self, method: &http::Method, path: &str, body: &[u8]) -> (u16, Value) {
+            self.in_flight -= 1;
+            *self.by_object.get_mut(path).unwrap() -= 1;
+            if let Some((code, left)) = self.refusals.get_mut(&(method.clone(), path.to_string())) {
+                if *left > 0 {
+                    *left -= 1;
+                    let status = json!({ "apiVersion": "v1", "kind": "Status",
+                        "status": "Failure", "reason": "Refused", "message": "refused",
+                        "code": *code });
+                    return (*code, status);
+                }
+            }
+            let object = self.objects.get_mut(path).expect("a known object");
+            if method == http::Method::PATCH {
+                let patch: Value = serde_json::from_slice(body).unwrap();
+                if !object["status"].is_object() {
+                    object["status"] = json!({});
+                }
+                for (key, value) in patch["status"].as_object().unwrap() {
+                    object["status"][key] = value.clone();
+                }
+            }
+            (200, object.clone())
+        }
+    }
+
+    /// The plural of an object path (`…/<plural>/<name>`).
+    fn plural(path: &str) -> &str {
+        path.rsplit('/').nth(1).unwrap()
+    }
+
+    fn slow_apiserver(
+        objects: impl IntoIterator<Item = (String, Value)>,
+    ) -> (Client, Arc<std::sync::Mutex<SlowApi>>) {
+        use http_body_util::BodyExt;
+        use kube::client::Body;
+        let state = Arc::new(std::sync::Mutex::new(SlowApi {
+            objects: objects.into_iter().collect(),
+            ..Default::default()
+        }));
+        let shared = state.clone();
+        let service = tower::service_fn(move |request: http::Request<Body>| {
+            let shared = shared.clone();
+            async move {
+                let method = request.method().clone();
+                let path = request.uri().path().trim_end_matches("/status").to_string();
+                let body = request.into_body().collect().await.unwrap().to_bytes();
+                shared.lock().unwrap().arrive(&method, &path);
+                tokio::time::sleep(REQUEST_DELAY).await;
+                let (code, body) = shared.lock().unwrap().answer(&method, &path, &body);
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(code)
+                        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                        .unwrap(),
+                )
+            }
+        });
+        (Client::new(service, "demo"), state)
+    }
+
+    /// The path of an object in namespace `demo`.
+    fn demo_path(group_version: &str, plural: &str, name: &str) -> String {
+        format!("/apis/{group_version}/namespaces/demo/{plural}/{name}")
+    }
+
+    fn route_path(name: &str) -> String {
+        demo_path("gateway.networking.k8s.io/v1", "httproutes", name)
+    }
+
+    /// `current`, named `name`.
+    fn named(mut current: Value, name: &str) -> Value {
+        current["metadata"]["name"] = json!(name);
+        current["metadata"]["namespace"] = json!("demo");
+        current
+    }
+
+    /// `count` HTTPRoutes without a status, and the update each one needs.
+    fn many_routes(count: usize) -> (Vec<(String, Value)>, Vec<RouteStatusUpdate>) {
+        (0..count)
+            .map(|i| {
+                let name = format!("route-{i:03}");
+                let mut result = route(vec![parent(None, true)]);
+                result.name = name.clone();
+                (
+                    (route_path(&name), named(current_route(), &name)),
+                    RouteStatusUpdate {
+                        route: result,
+                        generation: Some(1),
+                    },
+                )
+            })
+            .unzip()
+    }
+
+    fn at_once(concurrency: usize) -> NonZeroUsize {
+        NonZeroUsize::new(concurrency).unwrap()
+    }
+
+    /// One pass over routes alone; how long it took, in requests.
+    async fn write_routes(
+        client: &Client,
+        routes: &[RouteStatusUpdate],
+        concurrency: usize,
+    ) -> u32 {
+        let started = tokio::time::Instant::now();
+        write_status(
+            client,
+            CONTROLLER,
+            &[],
+            &[],
+            routes,
+            &Publication::NotPublished,
+            &GatewayScope::default(),
+            &[],
+            false,
+            at_once(concurrency),
+        )
+        .await;
+        requests_long(started)
+    }
+
+    /// The time since `started`, in [`REQUEST_DELAY`]s, rounded: tokio's timer
+    /// ticks in milliseconds, so each request may last one more.
+    fn requests_long(started: tokio::time::Instant) -> u32 {
+        (started.elapsed().as_secs_f64() / REQUEST_DELAY.as_secs_f64()).round() as u32
+    }
+
+    /// The reconcile loop waits for these writes, so many objects must cost
+    /// about their number divided by the bound, with the bound respected and
+    /// each object still read, then patched.
+    #[tokio::test(start_paused = true)]
+    async fn distinct_routes_are_written_at_once_within_the_bound() {
+        let (objects, updates) = many_routes(64);
+        let (client, state) = slow_apiserver(objects);
+        assert_eq!(write_routes(&client, &updates, 16).await, 64 * 2 / 16);
+        {
+            let mut state = state.lock().unwrap();
+            assert_eq!(state.most_in_flight, 16);
+            assert!(!state.overlapped, "one request at a time per object");
+            assert_eq!(state.requests.len(), 128);
+            for update in &updates {
+                let path = route_path(&update.route.name);
+                assert_eq!(state.methods(&path), ["GET", "PATCH"]);
+                let parents = &state.objects[&path]["status"]["parents"];
+                assert_eq!(parents[0]["controllerName"], CONTROLLER);
+            }
+            state.requests.clear();
+        }
+        // The second pass finds nothing to change: one read per route.
+        assert_eq!(write_routes(&client, &updates, 16).await, 64 / 16);
+        let state = state.lock().unwrap();
+        assert_eq!(state.requests.len(), 64);
+        assert!(state.requests.iter().all(|(method, _)| method == "GET"));
+    }
+
+    /// `1` is the old behaviour: one request in flight, and an object done
+    /// before the next is read, in order.
+    #[tokio::test(start_paused = true)]
+    async fn a_bound_of_one_writes_strictly_in_sequence() {
+        let (objects, updates) = many_routes(8);
+        let (client, state) = slow_apiserver(objects);
+        assert_eq!(write_routes(&client, &updates, 1).await, 8 * 2);
+        let state = state.lock().unwrap();
+        assert_eq!(state.most_in_flight, 1);
+        let expected: Vec<(http::Method, String)> = updates
+            .iter()
+            .flat_map(|u| {
+                let path = route_path(&u.route.name);
+                [
+                    (http::Method::GET, path.clone()),
+                    (http::Method::PATCH, path),
+                ]
+            })
+            .collect();
+        assert_eq!(state.requests, expected);
+    }
+
+    /// A refused read or write costs its own object's status and nothing else,
+    /// and is not tried again; a conflict is merged again from a fresh read, at
+    /// most three attempts in all, as when written alone.
+    #[tokio::test(start_paused = true)]
+    async fn one_objects_failure_leaves_the_others_written() {
+        let (objects, updates) = many_routes(12);
+        let (client, state) = slow_apiserver(objects);
+        let (unreadable, unwritable, contested, hopeless) = (
+            route_path("route-000"),
+            route_path("route-001"),
+            route_path("route-002"),
+            route_path("route-003"),
+        );
+        state.lock().unwrap().refusals = HashMap::from([
+            ((http::Method::GET, unreadable.clone()), (403, usize::MAX)),
+            ((http::Method::PATCH, unwritable.clone()), (500, usize::MAX)),
+            ((http::Method::PATCH, contested.clone()), (409, 1)),
+            ((http::Method::PATCH, hopeless.clone()), (409, usize::MAX)),
+        ]);
+        write_routes(&client, &updates, 4).await;
+        let state = state.lock().unwrap();
+        assert_eq!(state.methods(&unreadable), ["GET"]);
+        assert_eq!(state.methods(&unwritable), ["GET", "PATCH"]);
+        assert_eq!(
+            state.methods(&contested),
+            ["GET", "PATCH", "GET", "PATCH"],
+            "merged again from a fresh read"
+        );
+        assert_eq!(state.methods(&hopeless).len(), 6, "three attempts");
+        assert_eq!(state.most_in_flight, 4);
+        assert!(!state.overlapped);
+        for (path, object) in &state.objects {
+            let failed = [&unreadable, &unwritable, &hopeless].contains(&path);
+            assert_eq!(
+                object["status"]["parents"].as_array().unwrap().is_empty(),
+                failed,
+                "{path}"
+            );
+        }
+    }
+
+    /// Only the objects of one phase overlap: the Gateways wait for the
+    /// GatewayClasses and the routes for the Gateways, whatever the bound; the
+    /// route kinds are one phase.
+    #[tokio::test(start_paused = true)]
+    async fn the_kinds_are_still_written_in_order() {
+        const GROUP: &str = "/apis/gateway.networking.k8s.io/v1";
+        let (mut objects, mut updates) = many_routes(3);
+        let mut grpc = route(vec![parent(None, true)]);
+        grpc.kind = RouteKind::GrpcRoute;
+        updates.push(RouteStatusUpdate {
+            route: grpc,
+            generation: Some(1),
+        });
+        let mut current = current_route();
+        current["kind"] = json!("GRPCRoute");
+        objects.push((
+            demo_path("gateway.networking.k8s.io/v1", "grpcroutes", "web"),
+            current,
+        ));
+        let mut classes = Vec::new();
+        let mut gateways = Vec::new();
+        for name in ["a", "b"] {
+            classes.push(GatewayClassResult {
+                name: name.into(),
+                accepted: true,
+            });
+            objects.push((
+                format!("{GROUP}/gatewayclasses/{name}"),
+                named(current_gatewayclass(), name),
+            ));
+            let mut gateway = gateway_result();
+            gateway.name = name.into();
+            gateways.push(gateway);
+            objects.push((
+                demo_path("gateway.networking.k8s.io/v1", "gateways", name),
+                named(current_gateway(), name),
+            ));
+        }
+        let (client, state) = slow_apiserver(objects);
+        let started = tokio::time::Instant::now();
+        write_status(
+            &client,
+            CONTROLLER,
+            &classes,
+            &gateways,
+            &updates,
+            &Publication::NotPublished,
+            &GatewayScope::default(),
+            &[],
+            false,
+            at_once(16),
+        )
+        .await;
+        assert_eq!(
+            requests_long(started),
+            3 * 2,
+            "three phases, read and patch"
+        );
+        let state = state.lock().unwrap();
+        let mut phases: Vec<&str> = state
+            .requests
+            .iter()
+            .map(|(_, path)| match plural(path) {
+                "grpcroutes" => "httproutes",
+                other => other,
+            })
+            .collect();
+        phases.dedup();
+        assert_eq!(phases, ["gatewayclasses", "gateways", "httproutes"]);
+        for (a, b) in &state.together {
+            assert!(
+                a.ends_with("routes") && b.ends_with("routes"),
+                "{a} and {b} overlapped"
+            );
+        }
+        assert!(!state.together.is_empty(), "the route kinds share a phase");
+    }
+
+    /// The other writers, eight objects each, four at a time.
+    #[tokio::test(start_paused = true)]
+    async fn every_writer_shares_the_bound() {
+        let names: Vec<String> = (0..8).map(|i| format!("object-{i}")).collect();
+        let check = |writer: &str, started, state: &std::sync::Mutex<SlowApi>| {
+            assert_eq!(requests_long(started), 8 * 2 / 4, "{writer}");
+            let state = state.lock().unwrap();
+            assert_eq!(state.most_in_flight, 4, "{writer}");
+            for path in state.objects.keys() {
+                assert_eq!(state.methods(path), ["GET", "PATCH"], "{writer} {path}");
+            }
+        };
+
+        let listener_sets = |current: &dyn Fn(&str) -> Value| {
+            slow_apiserver(names.iter().map(|name| {
+                (
+                    demo_path("gateway.networking.k8s.io/v1", "listenersets", name),
+                    named(current(name), name),
+                )
+            }))
+        };
+        let (client, state) = listener_sets(&|_| current_listener_set());
+        let answers = ListenerSetAnswers {
+            refusals: names
+                .iter()
+                .map(|name| {
+                    let mut ls = listener_set_result(ListenerSetRefusal::NotAllowed);
+                    ls.namespace = "demo".into();
+                    ls.name = name.clone();
+                    ls
+                })
+                .collect(),
+            releases: vec![],
+        };
+        let started = tokio::time::Instant::now();
+        write_listener_set_status(&client, CONTROLLER, &answers, at_once(4)).await;
+        check("refusals", started, &state);
+
+        let refused: Vec<Arc<ListenerSet>> = names
+            .iter()
+            .map(|name| refused_listener_set("demo", name, json!({ "name": "gw" })))
+            .collect();
+        let (client, state) = listener_sets(&|name| {
+            let ls = refused
+                .iter()
+                .find(|ls| ls.metadata.name.as_deref() == Some(name))
+                .unwrap();
+            let mut object = serde_json::to_value(ls.as_ref()).unwrap();
+            object["apiVersion"] = json!("gateway.networking.k8s.io/v1");
+            object["kind"] = json!("ListenerSet");
+            object["metadata"]["resourceVersion"] = json!("1");
+            object
+        });
+        let answers = ListenerSetAnswers {
+            refusals: vec![],
+            releases: listener_set_releases(&[], &refused, CONTROLLER),
+        };
+        let started = tokio::time::Instant::now();
+        write_listener_set_status(&client, CONTROLLER, &answers, at_once(4)).await;
+        check("releases", started, &state);
+
+        let (client, state) = slow_apiserver(names.iter().map(|name| {
+            (
+                demo_path("gateway.networking.k8s.io/v1", "backendtlspolicies", name),
+                named(current_policy(), name),
+            )
+        }));
+        let updates: Vec<PolicyStatusUpdate> = names
+            .iter()
+            .map(|name| {
+                let mut policy = policy_result(&["gw"]);
+                policy.namespace = "demo".into();
+                policy.name = name.clone();
+                PolicyStatusUpdate {
+                    policy,
+                    generation: Some(1),
+                }
+            })
+            .collect();
+        let started = tokio::time::Instant::now();
+        write_policy_status(
+            &client,
+            CONTROLLER,
+            &updates,
+            &GatewayScope::default(),
+            at_once(4),
+        )
+        .await;
+        check("policies", started, &state);
+
+        let (client, state) = slow_apiserver(names.iter().map(|name| {
+            (
+                demo_path("networking.k8s.io/v1", "ingresses", name),
+                json!({ "apiVersion": "networking.k8s.io/v1", "kind": "Ingress",
+                    "metadata": { "namespace": "demo", "name": name } }),
+            )
+        }));
+        let ingresses: Vec<IngressResult> = names
+            .iter()
+            .map(|name| IngressResult {
+                namespace: "demo".into(),
+                name: name.clone(),
+                uid: None,
+                problems: vec![],
+            })
+            .collect();
+        let points = lb_points(&svc_with_ips(&["198.51.100.10"]));
+        let started = tokio::time::Instant::now();
+        write_ingress_status(&client, &ingresses, &points, at_once(4)).await;
+        check("ingresses", started, &state);
     }
 }
