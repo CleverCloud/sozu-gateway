@@ -44,9 +44,18 @@ pub struct SelfMetrics {
     shadow_resets_total: AtomicU64,
     last_success_unix_seconds: AtomicI64,
     last_reconcile_duration_ms: AtomicU64,
+    /// Written by the socket thread (`SozuAgentHandle::workers_not_answering`).
+    sozu_workers_not_answering: Arc<AtomicU64>,
 }
 
 impl SelfMetrics {
+    pub fn new(sozu_workers_not_answering: Arc<AtomicU64>) -> Self {
+        Self {
+            sozu_workers_not_answering,
+            ..Self::default()
+        }
+    }
+
     /// Record one reconcile pass (duration + outcome). A successful pass also
     /// advances the last-success timestamp — the single most useful signal:
     /// "how stale is the programmed state allowed to be" is an alert rule away.
@@ -91,12 +100,16 @@ impl SelfMetrics {
              sozu_gw_controller_last_successful_reconcile_timestamp_seconds {}\n\
              # HELP sozu_gw_controller_last_reconcile_duration_seconds Duration of the most recent reconcile pass.\n\
              # TYPE sozu_gw_controller_last_reconcile_duration_seconds gauge\n\
-             sozu_gw_controller_last_reconcile_duration_seconds {}\n",
+             sozu_gw_controller_last_reconcile_duration_seconds {}\n\
+             # HELP sozu_gw_controller_sozu_workers_not_answering Sōzu workers that did not answer the last status probe Sōzu replied to.\n\
+             # TYPE sozu_gw_controller_sozu_workers_not_answering gauge\n\
+             sozu_gw_controller_sozu_workers_not_answering {}\n",
             self.reconciles_total.load(Ordering::Relaxed),
             self.reconcile_failures_total.load(Ordering::Relaxed),
             self.shadow_resets_total.load(Ordering::Relaxed),
             self.last_success_unix_seconds.load(Ordering::Relaxed),
             duration_seconds,
+            self.sozu_workers_not_answering.load(Ordering::Relaxed),
         )
     }
 }
@@ -462,5 +475,18 @@ mod tests {
         assert!(r.contains("sozu_gw_controller_last_reconcile_duration_seconds 0.5\n"));
         // The last-success timestamp moved off zero on the successful pass.
         assert!(!r.contains("last_successful_reconcile_timestamp_seconds 0\n"));
+    }
+
+    #[test]
+    fn self_metrics_render_follows_the_workers_that_do_not_answer() {
+        let count = Arc::new(AtomicU64::new(0));
+        let m = SelfMetrics::new(count.clone());
+        assert!(m
+            .render()
+            .contains("sozu_gw_controller_sozu_workers_not_answering 0\n"));
+        count.store(1, Ordering::Relaxed);
+        assert!(m
+            .render()
+            .contains("sozu_gw_controller_sozu_workers_not_answering 1\n"));
     }
 }

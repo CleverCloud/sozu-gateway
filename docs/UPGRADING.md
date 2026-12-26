@@ -4,6 +4,34 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## A Sōzu worker that does not answer is reported
+
+When one Sōzu worker is alive but stuck, Sōzu waits 10 s for it on every change
+and then fails the change, so every reconcile that has something to apply stops
+at its first request. The log used to say `sozu rejected the request: 1: OK`,
+which names the healthy worker. Nothing to do on upgrade, but the controller's
+log now tells what is wrong:
+
+- **The error says what happened**: `a sozu worker did not answer the request
+  within sozu's worker timeout (workers that applied it: 1)`, or `no sozu worker
+  answered the request …`. A log-based alert matching `sozu rejected the
+  request` no longer sees these failures; refusals keep that wording.
+- **One warning names the stuck worker**, by id and PID, when Sōzu's status
+  first marks it as not answering, and an info line says when it no longer does.
+  A worker Sōzu has just restarted can read as not answering until it is up.
+
+**Alert on that warning, or on the scrape target being down.** The new gauge
+`sozu_gw_controller_sozu_workers_not_answering` counts such workers as of the
+last status probe Sōzu replied to, but it is served with the rest of `/metrics`,
+whose query waits for the same stuck worker and times out: every scrape answers
+`503`, without the gauge, until the worker recovers or is gone. An alert on the
+gauge alone would not fire for a stuck worker.
+
+This is a report only: the Pod stays Ready, nothing is restarted, and changes
+are retried as before. If the worker does not recover, delete the Pod.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The

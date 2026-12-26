@@ -130,8 +130,9 @@ controller:
 
 # Prometheus /metrics on the controller. Each scrape serves the controller's own
 # health signals (sozu_gw_controller_*: last successful reconcile, failures,
-# shadow resets) and pulls Sōzu's data-plane metrics over the command socket
-# (Sōzu has no native /metrics endpoint).
+# shadow resets, Sōzu workers that do not answer) and pulls Sōzu's data-plane
+# metrics over the command socket (Sōzu has no native /metrics endpoint). While a
+# worker is stuck that pull times out and every scrape answers 503.
 #
 # On by default: without it there is no record of what the data plane was doing,
 # and nobody turns metrics on *after* the outage that needed them. A scrape is
