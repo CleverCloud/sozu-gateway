@@ -214,7 +214,8 @@ fn should_reset(
 /// process the agent established (`sozu_gw_agent::ApplyError::replayable`),
 /// with [`sozu_gw_translator::replay_if_exact`] and `desired`, the IR the
 /// batch was diffed towards, and persist it when that changed anything.
-/// Returns whether it did. The generation is left alone: this is the same
+/// Returns how many requests of the batch the changed shadow records, `None`
+/// when it did not change. The generation is left alone: this is the same
 /// Sōzu, and a restart is the generation check's to find.
 ///
 /// The unchanged shadow would treat what Sōzu acknowledged as never sent. A
@@ -233,8 +234,12 @@ fn should_reset(
 /// layer-4 listener held without its frontend, a cluster upserted without
 /// the UDP affinity its remaining UDP frontend implies), and a baseline that
 /// misdescribes Sōzu diffs some desired state to nothing where it must not.
-/// The shadow then stays as it was, the baseline the controller diffed from
-/// before it replayed anything.
+/// When the batch stopped while preparing a new layer-4 listener, the requests
+/// before that are replayed instead
+/// ([`sozu_gw_translator::before_unfinished_listener`]): a port that cannot be
+/// bound must not keep the rest of the batch off the record on every retry.
+/// Otherwise the shadow stays as it was, the baseline the controller diffed
+/// from before it replayed anything.
 ///
 /// A count past the end of the batch cannot come from the agent; it is read
 /// as nothing acknowledged rather than trusted.
@@ -244,30 +249,41 @@ pub fn replay_acknowledged(
     desired: &Ir,
     batch: &[Request],
     acknowledged: usize,
-) -> bool {
+) -> Option<usize> {
     let Some(applied) = batch.get(..acknowledged) else {
         warn!(
             acknowledged,
             requests = batch.len(),
             "sozu acknowledged more requests than the batch held; keeping the shadow"
         );
-        return false;
+        return None;
     };
-    let Some(replayed) = sozu_gw_translator::replay_if_exact(&shadow.ir, desired, applied) else {
+    let replay = |head: &[Request]| {
+        let replayed = sozu_gw_translator::replay_if_exact(&shadow.ir, desired, head)?;
+        Some((replayed, head.len()))
+    };
+    let replayed = replay(applied).or_else(|| {
+        let head = sozu_gw_translator::before_unfinished_listener(applied);
+        if head.is_empty() || head.len() == applied.len() {
+            return None;
+        }
+        replay(head)
+    });
+    let Some((replayed, recorded)) = replayed else {
         warn!(
             acknowledged,
             requests = batch.len(),
             "the requests sozu acknowledged leave a state the IR cannot describe; keeping the \
              shadow as it was before the batch"
         );
-        return false;
+        return None;
     };
     if replayed == shadow.ir {
-        return false;
+        return None;
     }
     shadow.ir = replayed;
     persist(shadow_file, shadow);
-    true
+    Some(recorded)
 }
 
 /// Persist the shadow. Best-effort: a write failure must never fail a reconcile.
@@ -811,15 +827,13 @@ mod tests {
         };
 
         let mut shadow = fresh();
-        assert!(!replay_acknowledged(
-            &path,
-            &mut shadow,
-            &desired,
-            &batch,
-            0
-        ));
-        assert!(
-            !replay_acknowledged(&path, &mut shadow, &desired, &batch, batch.len() + 1),
+        assert_eq!(
+            replay_acknowledged(&path, &mut shadow, &desired, &batch, 0),
+            None
+        );
+        assert_eq!(
+            replay_acknowledged(&path, &mut shadow, &desired, &batch, batch.len() + 1),
+            None,
             "a count past the batch is not trusted"
         );
         assert_eq!(shadow, fresh());
@@ -828,7 +842,10 @@ mod tests {
             "an unchanged shadow is not rewritten"
         );
 
-        assert!(replay_acknowledged(&path, &mut shadow, &desired, &batch, 1));
+        assert_eq!(
+            replay_acknowledged(&path, &mut shadow, &desired, &batch, 1),
+            Some(1)
+        );
         let mut both = applied.clone();
         both.backends.push(backend(2));
         assert_eq!(shadow.ir, both, "the new backend's add was acknowledged");
@@ -838,7 +855,10 @@ mod tests {
         assert_eq!(persisted, shadow);
 
         let mut shadow = fresh();
-        assert!(replay_acknowledged(&path, &mut shadow, &desired, &batch, 2));
+        assert_eq!(
+            replay_acknowledged(&path, &mut shadow, &desired, &batch, 2),
+            Some(2)
+        );
         assert_eq!(shadow.ir, desired);
         let _ = std::fs::remove_file(&path);
     }
@@ -886,12 +906,18 @@ mod tests {
         };
 
         let mut shadow = fresh();
-        assert!(replay_acknowledged(&path, &mut shadow, &desired, &batch, 1));
+        assert_eq!(
+            replay_acknowledged(&path, &mut shadow, &desired, &batch, 1),
+            Some(1)
+        );
         assert_eq!(shadow.ir, applied_ir(), "under neither key");
         assert_eq!(reload(), shadow);
 
         let mut shadow = fresh();
-        assert!(replay_acknowledged(&path, &mut shadow, &desired, &batch, 2));
+        assert_eq!(
+            replay_acknowledged(&path, &mut shadow, &desired, &batch, 2),
+            Some(2)
+        );
         assert_eq!(shadow.ir, desired);
         let raw = std::fs::read_to_string(&path).expect("shadow file present");
         assert!(raw.contains("\"path_only\":true"), "{raw}");
@@ -900,6 +926,61 @@ mod tests {
         assert!(sozu_gw_translator::reconcile(&reloaded.ir, &desired)
             .expect("translate")
             .is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A new layer-4 listener whose activation keeps being refused (a port
+    /// already bound, say) stops every batch right before it. What the batch
+    /// did ahead of the listener is recorded all the same: the retry sends
+    /// the listener again and nothing else, where an unchanged shadow would
+    /// re-send every route Sōzu already holds.
+    #[test]
+    fn a_refused_layer4_listener_keeps_the_rest_of_the_batch_recorded() {
+        let path = temp_shadow_path("partial-apply-listener");
+        let _ = std::fs::remove_file(&path);
+        let applied = applied_ir();
+        let mut routed = applied.clone();
+        routed.frontends.push(sozu_gw_ir::Frontend {
+            hostname: "new.example.com".into(),
+            path: sozu_gw_ir::PathMatch::Prefix("/".into()),
+            method: None,
+            cluster_id: Some("demo.web.80".into()),
+            tls: false,
+            listener: "0.0.0.0:8080".parse().expect("listener"),
+            filters: Default::default(),
+            header_matches: vec![],
+            path_only: false,
+        });
+        let mut desired = routed.clone();
+        desired.l4_frontends.push(sozu_gw_ir::L4Frontend {
+            protocol: sozu_gw_ir::L4Protocol::Tcp,
+            listener: std::net::SocketAddr::from(([0, 0, 0, 0], 5432)),
+            cluster_id: "demo.web.80".into(),
+        });
+        let batch = sozu_gw_translator::reconcile(&applied, &desired).expect("translate");
+        assert_eq!(batch.len(), 4, "route, listener, activation, frontend");
+        let mut shadow = Shadow {
+            generation: Some(generation_fixture([7, 8])),
+            ir: applied,
+        };
+
+        // The route and the listener's add landed, the activation did not.
+        assert_eq!(
+            replay_acknowledged(&path, &mut shadow, &desired, &batch, 2),
+            Some(1)
+        );
+        assert_eq!(shadow.ir, routed);
+        let raw = std::fs::read_to_string(&path).expect("shadow file present");
+        assert_eq!(serde_json::from_str::<Shadow>(&raw).unwrap(), shadow);
+
+        let retry = sozu_gw_translator::reconcile(&shadow.ir, &desired).expect("translate");
+        assert_eq!(retry, batch[1..]);
+        // Refused again: nothing new to record, and the shadow stays.
+        assert_eq!(
+            replay_acknowledged(&path, &mut shadow, &desired, &retry, 1),
+            None
+        );
+        assert_eq!(shadow.ir, routed);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -935,13 +1016,10 @@ mod tests {
         };
 
         let mut shadow = fresh.clone();
-        assert!(!replay_acknowledged(
-            &path,
-            &mut shadow,
-            &desired,
-            &batch,
-            1
-        ));
+        assert_eq!(
+            replay_acknowledged(&path, &mut shadow, &desired, &batch, 1),
+            None
+        );
         assert_eq!(shadow, fresh);
         assert!(!std::path::Path::new(&path).exists());
 
@@ -957,13 +1035,10 @@ mod tests {
             "{retry:?}"
         );
 
-        assert!(replay_acknowledged(
-            &path,
-            &mut shadow,
-            &desired,
-            &batch,
-            batch.len()
-        ));
+        assert_eq!(
+            replay_acknowledged(&path, &mut shadow, &desired, &batch, batch.len()),
+            Some(batch.len())
+        );
         assert_eq!(shadow.ir, desired);
         let _ = std::fs::remove_file(&path);
     }

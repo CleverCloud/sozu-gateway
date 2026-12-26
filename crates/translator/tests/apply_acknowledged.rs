@@ -570,6 +570,40 @@ fn layer4_move() -> Case {
     }
 }
 
+/// A TCP and a UDP listener created, each for a new Service, by the batch that
+/// also deletes a route, re-points another and removes a cluster. `third` wants
+/// the deleted route back and neither listener.
+fn new_listeners() -> Case {
+    let mut previous = applied();
+    previous
+        .frontends
+        .push(route("k.example.com", root(), Some("x"), false));
+    let mut desired = without_cluster(&previous, "y");
+    for f in &mut desired.frontends {
+        if f.hostname == "k.example.com" {
+            f.filters.header_mods.push(ir::HeaderMod {
+                on: ir::HeaderTarget::Response,
+                key: "x-served-by".to_string(),
+                value: Some("sozu".to_string()),
+            });
+        }
+    }
+    desired.clusters.extend([cluster("z"), cluster("u")]);
+    desired
+        .backends
+        .extend([backend("z", "10.0.2.1:5432"), backend("u", "10.0.3.1:53")]);
+    desired.l4_frontends = vec![
+        l4(ir::L4Protocol::Tcp, 5432, "z"),
+        l4(ir::L4Protocol::Udp, 5353, "u"),
+    ];
+    Case {
+        name: "new listeners",
+        third: previous.clone(),
+        previous,
+        desired,
+    }
+}
+
 /// A changed route (removal and add on one key), a removed cluster, a new
 /// cluster with a route, a moved backend and a rotated certificate. `third`
 /// drops the new cluster and the certificate again.
@@ -1126,8 +1160,9 @@ fn a_layer4_frontend_is_dropped_with_its_listener_only() {
         .position(|r| matches!(r.request_type, Some(RequestType::DeactivateListener(_))))
         .expect("the listeners are taken down");
 
-    // Everything before the listener teardown acknowledged (the clusters go
-    // after it), then a refusal.
+    // Everything before the TCP listener's teardown acknowledged, then a
+    // refusal. The UDP route goes after it, its backends included, and the
+    // clusters last.
     let mut failed = batch[..listener_teardown].to_vec();
     failed.push(refused());
     let mut sozu = state_of(Sozu::Linked, &previous);
@@ -1136,10 +1171,8 @@ fn a_layer4_frontend_is_dropped_with_its_listener_only() {
     let replayed = tr::apply_acknowledged(&previous, &desired, &failed[..acknowledged]);
     assert_eq!(replayed.l4_frontends, previous.l4_frontends);
     assert_eq!(replayed.clusters, previous.clusters);
-    assert!(replayed
-        .backends
-        .iter()
-        .all(|b| b.cluster_id != "z" && b.cluster_id != "u"));
+    assert!(replayed.backends.iter().all(|b| b.cluster_id != "z"));
+    assert!(replayed.backends.iter().any(|b| b.cluster_id == "u"));
 
     // The retry takes the listeners down, from the replay as from the
     // previous shadow the controller keeps: the frontend removals are
@@ -1155,31 +1188,28 @@ fn a_layer4_frontend_is_dropped_with_its_listener_only() {
         assert_eq!(holds(&after), holds(&state_of(Sozu::Linked, &desired)));
     }
 
-    // Once a listener's removal is acknowledged, its frontend goes too.
-    let (first_removed, removed) = batch
-        .iter()
-        .enumerate()
-        .find_map(|(index, r)| match &r.request_type {
-            Some(RequestType::RemoveListener(l)) => Some((index, SocketAddr::from(l.address))),
-            _ => None,
-        })
-        .expect("the listeners are removed");
-    let replayed = tr::apply_acknowledged(&previous, &desired, &batch[..=first_removed]);
-    let still_held: Vec<ir::L4Frontend> = previous
-        .l4_frontends
-        .iter()
-        .filter(|f| f.listener != removed)
-        .cloned()
-        .collect();
-    assert_eq!(still_held.len(), 1);
+    // Once a listener's removal is acknowledged, its frontend goes too, and
+    // the replay is exact again: the UDP route is still whole.
+    let at = |wanted: fn(&RequestType) -> bool| {
+        batch
+            .iter()
+            .position(|r| r.request_type.as_ref().is_some_and(wanted))
+            .expect("in the batch")
+    };
+    let first_removed = at(|r| matches!(r, RequestType::RemoveListener(_)));
+    let replayed = tr::replay_if_exact(&previous, &desired, &batch[..=first_removed])
+        .expect("only the TCP listener went");
+    assert_eq!(replayed.l4_frontends, previous.l4_frontends[1..]);
+
+    // The UDP frontend too stays until its own listener's removal.
+    let released = at(|r| matches!(r, RequestType::RemoveUdpFrontend(_)));
+    assert!(released > first_removed, "{batch:?}");
+    let replayed = tr::apply_acknowledged(&previous, &desired, &batch[..=released]);
+    assert_eq!(replayed.l4_frontends, previous.l4_frontends[1..]);
     assert_eq!(
-        replayed.l4_frontends, still_held,
-        "only one listener's removal was acknowledged"
-    );
-    assert_eq!(
-        tr::replay_if_exact(&previous, &desired, &batch[..=first_removed]),
+        tr::replay_if_exact(&previous, &desired, &batch[..=released]),
         None,
-        "the other listener is still held without its frontend"
+        "the UDP listener is still held without its frontend"
     );
     assert_eq!(
         tr::replay_if_exact(&previous, &desired, &batch),
@@ -1189,11 +1219,13 @@ fn a_layer4_frontend_is_dropped_with_its_listener_only() {
 
 /// The two layer-4 listener states the IR cannot spell: a listener whose
 /// add was acknowledged without its frontend's, and one still held after its
-/// frontend's removal. The replay is not adopted; the controller keeps the
-/// previous shadow, which converges towards the desired state and towards
-/// any other that keeps the layer-4 route as the batch left it. A target
-/// that wants back what the head undid gets nothing for it, as before the
-/// replay existed: the listener stays bound, or the frontend stays missing.
+/// frontend's removal. The replay is not adopted. The previous shadow, which
+/// the controller then keeps when it has no shorter head to replay (see
+/// `a_batch_that_creates_a_layer4_listener_keeps_its_replay`), converges
+/// towards the desired state and towards any other that keeps the layer-4
+/// route as the batch left it. A target that wants back what the head undid
+/// gets nothing for it, as before the replay existed: the listener stays
+/// bound, or the frontend stays missing.
 #[test]
 fn a_layer4_listener_the_ir_cannot_spell_keeps_the_previous_shadow() {
     let previous = applied();
@@ -1213,12 +1245,21 @@ fn a_layer4_listener_the_ir_cannot_spell_keeps_the_previous_shadow() {
         let batch = tr::reconcile(&previous, &with_z).expect("translate");
         let stop = batch
             .iter()
-            .position(|r| matches!(r.request_type, Some(RequestType::AddCluster(_))))
-            .expect("the cluster is added after the listener");
-        assert!(matches!(
-            batch[0].request_type,
-            Some(RequestType::AddTcpListener(_))
-        ));
+            .position(|r| matches!(r.request_type, Some(RequestType::AddTcpFrontend(_))))
+            .expect("the frontend is added");
+        assert!(
+            matches!(
+                batch[stop - 2..stop]
+                    .iter()
+                    .map(|r| r.request_type.as_ref())
+                    .collect::<Vec<_>>()[..],
+                [
+                    Some(RequestType::AddTcpListener(_)),
+                    Some(RequestType::ActivateListener(_))
+                ]
+            ),
+            "the listener is added directly before its frontend: {batch:?}"
+        );
         let mut held = state_of(sozu, &previous);
         let mut failed = batch[..stop].to_vec();
         failed.push(refused());
@@ -1233,7 +1274,9 @@ fn a_layer4_listener_the_ir_cannot_spell_keeps_the_previous_shadow() {
         let (acknowledged, misses) = retry(sozu, &held, &previous, &previous);
         assert!(acknowledged);
         assert!(
-            misses.iter().all(|line| line.contains(" 0.0.0.0:5432 ")) && !misses.is_empty(),
+            misses
+                .iter()
+                .any(|line| line.starts_with("tcp listener 0.0.0.0:5432 ")),
             "{sozu:?}: the listener stays bound: {misses:#?}"
         );
 
@@ -1641,6 +1684,7 @@ fn wherever_a_batch_stops_the_adopted_baseline_converges() {
         cluster_removal(),
         certificate_rotation(),
         layer4_move(),
+        new_listeners(),
         mixed(),
         udp_affinity(),
         header_matches(),
@@ -1725,6 +1769,166 @@ fn wherever_a_batch_stops_the_adopted_baseline_converges() {
             }
         }
         assert_eq!(rejected > 0, layer4, "{}", case.name);
+    }
+}
+
+/// Creating a layer-4 listener keeps the replay of the rest of its batch:
+/// the only heads the replay is refused for are those that end between a
+/// listener's first request (its cluster's, for a UDP one) and its frontend.
+/// There the head before that listener is replayed instead. From it the
+/// route the batch deleted comes back when it is wanted again, and only what
+/// was prepared for the listener is left out of place.
+#[test]
+fn a_batch_that_creates_a_layer4_listener_keeps_its_replay() {
+    let case = new_listeners();
+    let batch = tr::reconcile(&case.previous, &case.desired).expect("translate");
+    let at = |wanted: fn(&RequestType) -> bool| {
+        batch
+            .iter()
+            .position(|r| r.request_type.as_ref().is_some_and(wanted))
+            .expect("in the batch")
+    };
+    let tcp = at(|r| matches!(r, RequestType::AddTcpListener(_)));
+    let tcp_frontend = at(|r| matches!(r, RequestType::AddTcpFrontend(_)));
+    let udp = at(|r| matches!(r, RequestType::AddCluster(c) if c.udp.is_some()));
+    let udp_frontend = at(|r| matches!(r, RequestType::AddUdpFrontend(_)));
+    assert_eq!((tcp_frontend - tcp, udp_frontend - udp), (2, 4));
+    let deleted =
+        at(|r| matches!(r, RequestType::RemoveHttpFrontend(f) if f.hostname == "y.example.com"));
+    assert!(deleted < tcp, "{batch:?}");
+
+    for sozu in [Sozu::Linked, Sozu::V23] {
+        for stop in 0..=batch.len() {
+            let context = format!("{sozu:?}, stopped at {stop}");
+            let head = &batch[..stop];
+            // The first request of the listener left unfinished, if any.
+            let unfinished = [(tcp, tcp_frontend), (udp, udp_frontend)]
+                .into_iter()
+                .find(|(first, frontend)| (first + 1..=*frontend).contains(&stop));
+            let adopted = tr::replay_if_exact(&case.previous, &case.desired, head);
+            assert_eq!(adopted.is_none(), unfinished.is_some(), "{context}");
+            let Some((first, _)) = unfinished else {
+                continue;
+            };
+
+            let before = tr::before_unfinished_listener(head);
+            assert_eq!(before, &batch[..first], "{context}");
+            let baseline = tr::replay_if_exact(&case.previous, &case.desired, before)
+                .unwrap_or_else(|| panic!("{context}: the shorter head is exact"));
+            let mut held = state_of(sozu, &case.previous);
+            assert_eq!(feed(sozu, &mut held, head), stop, "{context}");
+            let mut finished = state_of(sozu, &case.previous);
+            feed(sozu, &mut finished, before);
+            let prepared: BTreeSet<String> = holds(&held)
+                .symmetric_difference(&holds(&finished))
+                .cloned()
+                .collect();
+
+            let (acknowledged, misses) = retry(sozu, &held, &baseline, &case.desired);
+            assert!(acknowledged && misses.is_empty(), "{context}: {misses:#?}");
+            for target in [&case.previous, &case.third] {
+                let (acknowledged, misses) = retry(sozu, &held, &baseline, target);
+                assert!(acknowledged, "{context}");
+                assert!(misses.is_subset(&prepared), "{context}: {misses:#?}");
+            }
+
+            // The unchanged shadow still lists the deleted route: wanted
+            // again, nothing is sent for it.
+            let (_, misses) = retry(sozu, &held, &case.previous, &case.third);
+            assert!(
+                misses.iter().any(|line| line.contains("y.example.com")),
+                "{context}: {misses:#?}"
+            );
+        }
+    }
+}
+
+/// A new listener whose port cannot be bound, in a batch that also takes a
+/// UDP frontend off a cluster: deleted, moved to another port, given to
+/// another cluster, or dropped from a cluster an HTTP route keeps. The batch
+/// stops with nothing left half-way but the listener, so the rest of what it
+/// did is recorded: a retry sends none of it again, and the route it deleted
+/// comes back when it is wanted.
+#[test]
+fn a_refused_listener_keeps_the_record_of_a_batch_that_takes_udp_frontends_away() {
+    let udp = |port, id| l4(ir::L4Protocol::Udp, port, id);
+    let taken = || l4(ir::L4Protocol::Tcp, 5432, "x");
+    let mut previous = applied();
+    previous.clusters.push(cluster("u"));
+    previous.backends.push(backend("u", "10.0.3.1:53"));
+    previous.l4_frontends = vec![udp(5353, "u")];
+    previous
+        .frontends
+        .push(route("gone.example.com", root(), Some("x"), false));
+    let edited = |ir: &ir::Ir| {
+        let mut out = ir.clone();
+        out.frontends.retain(|f| f.hostname != "gone.example.com");
+        out.frontends
+            .push(route("new.example.com", root(), Some("x"), false));
+        out
+    };
+
+    let mut deleted = edited(&without_cluster(&previous, "u"));
+    deleted.l4_frontends = vec![taken()];
+    let mut moved = edited(&previous);
+    moved.l4_frontends = vec![udp(5354, "u")];
+    let mut given = edited(&without_cluster(&previous, "u"));
+    given.clusters.push(cluster("w"));
+    given.backends.push(backend("w", "10.0.4.1:53"));
+    given.l4_frontends = vec![taken(), udp(5353, "w")];
+    let mut dropped = edited(&previous);
+    dropped
+        .frontends
+        .push(route("u.example.com", root(), Some("u"), false));
+    dropped.l4_frontends = vec![taken()];
+
+    for (name, desired, udp_route_stays) in [
+        ("deleted", deleted, true),
+        ("moved", moved, true),
+        ("given to another cluster", given, true),
+        ("dropped from a cluster that stays", dropped, false),
+    ] {
+        let batch = tr::reconcile(&previous, &desired).expect("translate");
+        let refused_at = |batch: &[Request]| {
+            batch
+                .iter()
+                .position(|r| matches!(r.request_type, Some(RequestType::ActivateListener(_))))
+                .expect("a listener is created")
+        };
+        let stop = refused_at(&batch);
+        for sozu in [Sozu::Linked, Sozu::V23] {
+            let context = format!("{sozu:?}, UDP frontend {name}");
+            let mut held = state_of(sozu, &previous);
+            assert_eq!(feed(sozu, &mut held, &batch[..stop]), stop, "{context}");
+            assert_eq!(
+                holds(&held).contains("udp 0.0.0.0:5353 -> u"),
+                udp_route_stays,
+                "{context}"
+            );
+
+            let head = tr::before_unfinished_listener(&batch[..stop]);
+            assert_eq!(head.len(), stop - 1, "{context}: all but the listener");
+            let baseline = tr::replay_if_exact(&previous, &desired, head)
+                .unwrap_or_else(|| panic!("{context}: the shorter head is exact: {batch:?}"));
+            assert!(
+                baseline.backends.iter().any(|b| b.cluster_id == "u"),
+                "{context}: its backends stay as long as the cluster"
+            );
+
+            // Refused again, the retry had nothing else to send first.
+            let again = tr::reconcile(&baseline, &desired).expect("translate");
+            assert_eq!(refused_at(&again), 1, "{context}: {again:?}");
+            // The port freed, it converges.
+            let (acknowledged, misses) = retry(sozu, &held, &baseline, &desired);
+            assert!(acknowledged && misses.is_empty(), "{context}: {misses:#?}");
+            // The first state wanted again, only the listener stays behind.
+            let (acknowledged, misses) = retry(sozu, &held, &baseline, &previous);
+            assert!(acknowledged, "{context}");
+            assert!(
+                misses.iter().all(|line| line.contains(" listener ")) && misses.len() == 1,
+                "{context}: {misses:#?}"
+            );
+        }
     }
 }
 

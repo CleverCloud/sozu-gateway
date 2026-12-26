@@ -1,49 +1,8 @@
 ---
 source: crates/translator/tests/golden.rs
-assertion_line: 1117
 expression: add
 ---
 [
-  {
-    "request_type": {
-      "ADD_TCP_LISTENER": {
-        "address": {
-          "ip": {
-            "inner": {
-              "V4": 0
-            }
-          },
-          "port": 5432
-        },
-        "public_address": null,
-        "expect_proxy": false,
-        "front_timeout": 60,
-        "back_timeout": 30,
-        "connect_timeout": 3,
-        "active": true,
-        "sni_preread_timeout": null,
-        "sni_preread_max_bytes": null,
-        "interface": null
-      }
-    }
-  },
-  {
-    "request_type": {
-      "ACTIVATE_LISTENER": {
-        "address": {
-          "ip": {
-            "inner": {
-              "V4": 0
-            }
-          },
-          "port": 5432
-        },
-        "proxy": 2,
-        "from_scm": false,
-        "interface": null
-      }
-    }
-  },
   {
     "request_type": {
       "ADD_CLUSTER": {
@@ -90,6 +49,46 @@ expression: add
         "load_balancing_parameters": null,
         "backup": null,
         "unix_path": null
+      }
+    }
+  },
+  {
+    "request_type": {
+      "ADD_TCP_LISTENER": {
+        "address": {
+          "ip": {
+            "inner": {
+              "V4": 0
+            }
+          },
+          "port": 5432
+        },
+        "public_address": null,
+        "expect_proxy": false,
+        "front_timeout": 60,
+        "back_timeout": 30,
+        "connect_timeout": 3,
+        "active": true,
+        "sni_preread_timeout": null,
+        "sni_preread_max_bytes": null,
+        "interface": null
+      }
+    }
+  },
+  {
+    "request_type": {
+      "ACTIVATE_LISTENER": {
+        "address": {
+          "ip": {
+            "inner": {
+              "V4": 0
+            }
+          },
+          "port": 5432
+        },
+        "proxy": 2,
+        "from_scm": false,
+        "interface": null
       }
     }
   },

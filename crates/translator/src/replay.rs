@@ -63,6 +63,37 @@ pub fn replay_if_exact(
     (described == simulated).then_some(replayed)
 }
 
+/// `acknowledged` without the requests at its end that prepare a layer-4
+/// listener whose frontend did not follow: the listener's add and activation,
+/// and the UDP cluster and backends added for it.
+///
+/// A batch runs those directly before the frontend, after everything it can
+/// but what takes UDP frontends and clusters away, and the likeliest of them
+/// to be refused is the activation, on a port that cannot be bound: the head
+/// then ends in a state [`replay_if_exact`] cannot spell, on every retry,
+/// although all it did before can be. The baseline from this shorter head
+/// describes that, and misses only the listener being prepared, which
+/// `previous` misses too. A retry that still wants it sends its requests
+/// again, which upsert or are settled as already applied; one that does not
+/// leaves it in Sōzu, as from `previous`.
+pub fn before_unfinished_listener(acknowledged: &[Request]) -> &[Request] {
+    let prepares = |request: &Request| match &request.request_type {
+        Some(
+            RequestType::AddTcpListener(_)
+            | RequestType::AddUdpListener(_)
+            | RequestType::ActivateListener(_)
+            | RequestType::AddBackend(_),
+        ) => true,
+        Some(RequestType::AddCluster(c)) => c.udp.is_some(),
+        _ => false,
+    };
+    let end = acknowledged
+        .iter()
+        .rposition(|request| !prepares(request))
+        .map_or(0, |last| last + 1);
+    &acknowledged[..end]
+}
+
 /// `previous` with `acknowledged` replayed onto it, in order: the baseline to
 /// diff from after the batch `reconcile(previous, desired)` returned failed
 /// part-way, once Sōzu had acknowledged `acknowledged` (its head).

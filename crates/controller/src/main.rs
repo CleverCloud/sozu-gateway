@@ -1257,7 +1257,7 @@ async fn reconcile(
             // state that wants a removed object again, or drops an added one,
             // diffs to nothing for it. It does when the IR can describe the
             // result; otherwise it stays put (see `replay_acknowledged`).
-            if shadow::replay_acknowledged(
+            if let Some(recorded) = shadow::replay_acknowledged(
                 &args.shadow_file,
                 shadow,
                 &out.ir,
@@ -1266,9 +1266,11 @@ async fn reconcile(
             ) {
                 warn!(
                     acknowledged = failure.applied,
-                    recorded = failure.replayable,
+                    replayable = failure.replayable,
+                    recorded,
                     requests = requests.len(),
-                    "sozu applied part of the batch; the shadow now records what it acknowledged"
+                    "sozu applied part of the batch; the shadow now records that many of the \
+                     requests it acknowledged"
                 );
             }
             return Err(anyhow::Error::new(failure).context("apply requests to sozu"));

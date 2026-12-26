@@ -2020,7 +2020,7 @@ fn a_udp_cluster_carries_no_per_ip_cap() {
         .collect();
     assert_eq!(
         caps,
-        [("dns".into(), None, true), ("pg".into(), Some(10), false)]
+        [("pg".into(), Some(10), false), ("dns".into(), None, true)]
     );
 }
 
@@ -2136,7 +2136,7 @@ fn a_udp_cluster_never_carries_a_health_check() {
         .into_iter()
         .map(|(id, check)| (id, check.is_some()))
         .collect();
-    assert_eq!(checks, [("dns".into(), false), ("pg".into(), true)]);
+    assert_eq!(checks, [("pg".into(), true), ("dns".into(), false)]);
 
     // A TCP cluster that also takes a UDP frontend — one Service port over
     // both — loses its check in place.
@@ -2237,6 +2237,170 @@ fn ir_to_requests_with_weighted_l4() {
             .unwrap_or_else(|e| panic!("{e}: {}", dump(std::slice::from_ref(request))));
     }
     insta::assert_json_snapshot!(requests);
+}
+
+/// A layer-4 listener without its frontend has no IR spelling, nor has a
+/// cluster with UDP affinity and no UDP frontend, so a batch that stops while
+/// it holds one leaves nothing the shadow can record. Each new listener is
+/// therefore added and activated directly before its frontend, with the
+/// cluster and backends only it uses when it is UDP, once everything else but
+/// the cluster removals has run.
+#[test]
+fn a_new_layer4_listener_goes_with_its_frontend_late_in_the_batch() {
+    let l4 = |protocol, port: u16, cluster_id: &str| ir::L4Frontend {
+        protocol,
+        listener: addr(&format!("0.0.0.0:{port}")),
+        cluster_id: cluster_id.into(),
+    };
+    let plain = |id: &str| cluster(id, ir::LbAlgorithm::RoundRobin, false);
+    let route = |host: &str, id: &str| frontend(host, ir::PathMatch::Prefix("/".into()), id, false);
+    let before = ir::Ir {
+        clusters: vec![plain("old"), plain("web")],
+        backends: vec![
+            backend("old", "10.0.0.1:80", None),
+            backend("web", "10.0.0.2:80", None),
+        ],
+        frontends: vec![
+            route("gone.example.com", "old"),
+            route("w.example.com", "web"),
+        ],
+        l4_frontends: vec![l4(ir::L4Protocol::Tcp, 7000, "old")],
+        ..Default::default()
+    };
+    // `dns` serves two new UDP ports, `both` a new UDP port and a new route.
+    let after = ir::Ir {
+        clusters: vec![plain("web"), plain("pg"), plain("dns"), plain("both")],
+        backends: vec![
+            backend("web", "10.0.0.3:80", None),
+            backend("pg", "10.0.0.4:5432", None),
+            backend("dns", "10.0.0.5:53", None),
+            backend("both", "10.0.0.6:443", None),
+        ],
+        frontends: vec![
+            route("w.example.com", "web"),
+            route("b.example.com", "both"),
+        ],
+        l4_frontends: vec![
+            l4(ir::L4Protocol::Tcp, 5432, "pg"),
+            l4(ir::L4Protocol::Udp, 5353, "dns"),
+            l4(ir::L4Protocol::Udp, 5354, "dns"),
+            l4(ir::L4Protocol::Udp, 5443, "both"),
+        ],
+        ..Default::default()
+    };
+    let steps = |reqs: &[Request]| -> Vec<String> {
+        reqs.iter()
+            .map(|r| match r.request_type.as_ref().expect("a request") {
+                RequestType::AddCluster(c) => format!("add cluster {}", c.cluster_id),
+                RequestType::RemoveCluster(id) => format!("remove cluster {id}"),
+                RequestType::AddBackend(b) => format!("add backend {}", b.cluster_id),
+                RequestType::RemoveBackend(b) => format!("remove backend {}", b.cluster_id),
+                RequestType::AddHttpFrontend(f) => format!("add http {}", f.hostname),
+                RequestType::RemoveHttpFrontend(f) => format!("remove http {}", f.hostname),
+                RequestType::AddTcpListener(l) => format!("add listener {}", l.address),
+                RequestType::AddUdpListener(l) => format!("add listener {}", l.address),
+                RequestType::ActivateListener(l) => format!("activate {}", l.address),
+                RequestType::DeactivateListener(l) => format!("deactivate {}", l.address),
+                RequestType::RemoveListener(l) => format!("remove listener {}", l.address),
+                RequestType::AddTcpFrontend(f) => format!("add tcp {}", f.address),
+                RequestType::RemoveTcpFrontend(f) => format!("remove tcp {}", f.address),
+                RequestType::AddUdpFrontend(f) => format!("add udp {}", f.address),
+                RequestType::RemoveUdpFrontend(f) => format!("remove udp {}", f.address),
+                _ => panic!("unexpected: {}", dump(std::slice::from_ref(r))),
+            })
+            .collect()
+    };
+    let listeners = [
+        "add listener 0.0.0.0:5432",
+        "activate 0.0.0.0:5432",
+        "add tcp 0.0.0.0:5432",
+        "add listener 0.0.0.0:5443",
+        "activate 0.0.0.0:5443",
+        "add udp 0.0.0.0:5443",
+        "add cluster dns",
+        "add backend dns",
+        "add listener 0.0.0.0:5353",
+        "activate 0.0.0.0:5353",
+        "add udp 0.0.0.0:5353",
+        "add listener 0.0.0.0:5354",
+        "activate 0.0.0.0:5354",
+        "add udp 0.0.0.0:5354",
+    ];
+    let mut expected = vec![
+        "add cluster both",
+        "add cluster pg",
+        "add backend both",
+        "add backend pg",
+        "add backend web",
+        "remove http gone.example.com",
+        "remove tcp 0.0.0.0:7000",
+        "add http b.example.com",
+        "remove backend old",
+        "remove backend web",
+        "deactivate 0.0.0.0:7000",
+        "remove listener 0.0.0.0:7000",
+    ];
+    expected.extend(listeners);
+    expected.push("remove cluster old");
+    let reqs = tr::reconcile(&before, &after).expect("reconcile");
+    assert_eq!(steps(&reqs), expected);
+    assert!(
+        steps(&tr::ir_to_requests(&after)).ends_with(&listeners.map(String::from)),
+        "a fresh apply too"
+    );
+
+    // The way back: a cluster left without its UDP frontend has no IR spelling
+    // either until it is removed, so the UDP routes stay whole until the new
+    // listener is up. One port of `dns` moves to `ns`, a cluster of its own.
+    let mut back = before.clone();
+    back.clusters.push(plain("ns"));
+    back.backends.push(backend("ns", "10.0.0.8:53", None));
+    back.l4_frontends.push(l4(ir::L4Protocol::Udp, 5353, "ns"));
+    assert_eq!(
+        steps(&tr::reconcile(&after, &back).expect("reconcile")),
+        [
+            "add cluster old",
+            "add backend old",
+            "add backend web",
+            "remove http b.example.com",
+            "remove tcp 0.0.0.0:5432",
+            "add http gone.example.com",
+            "remove backend pg",
+            "remove backend web",
+            "deactivate 0.0.0.0:5432",
+            "remove listener 0.0.0.0:5432",
+            "add listener 0.0.0.0:7000",
+            "activate 0.0.0.0:7000",
+            "add tcp 0.0.0.0:7000",
+            "add cluster ns",
+            "add backend ns",
+            "remove udp 0.0.0.0:5353",
+            "add udp 0.0.0.0:5353",
+            "remove udp 0.0.0.0:5443",
+            "deactivate 0.0.0.0:5443",
+            "remove listener 0.0.0.0:5443",
+            "remove udp 0.0.0.0:5354",
+            "deactivate 0.0.0.0:5354",
+            "remove listener 0.0.0.0:5354",
+            "remove backend both",
+            "remove backend dns",
+            "remove cluster both",
+            "remove cluster dns",
+            "remove cluster pg",
+        ]
+    );
+
+    // A cluster that replaces a backend keeps its adds ahead of the removal.
+    let mut moved = after.clone();
+    moved.l4_frontends.retain(|f| f.cluster_id != "dns");
+    let mut back = after.clone();
+    back.backends[2] = backend("dns", "10.0.0.7:53", None);
+    let steps = steps(&tr::reconcile(&moved, &back).expect("reconcile"));
+    assert_eq!(
+        steps[..3],
+        ["add cluster dns", "add backend dns", "remove backend dns"],
+        "{steps:?}"
+    );
 }
 
 #[test]
