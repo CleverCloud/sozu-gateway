@@ -86,10 +86,9 @@ use sozu_gw_ir as ir;
 
 use crate::selector::NamespaceSelector;
 use crate::{
-    add_service_route, add_service_route_as, admit_path, extract_cert, l4_protocol_name, meta_nn,
-    BuildConfig, CertificateSource, ClaimedCert, ExposedProtocol, FrontendSource,
-    HttpBackendProtocol, Index, Inputs, PortRef, Problem, RetryGap, SourcedFrontend,
-    SozuRequestHeaders,
+    add_service_route, add_service_route_as, admit_path, l4_protocol_name, meta_nn, BuildConfig,
+    CertificateSource, ClaimedCert, ExposedProtocol, FrontendSource, HttpBackendProtocol, Index,
+    Inputs, PortRef, Problem, RetryGap, SourcedFrontend, SozuRequestHeaders,
 };
 
 pub(crate) mod grpc;
@@ -1621,7 +1620,7 @@ fn load_listener_certs(
             ref_not_permitted = true;
             continue;
         }
-        match index.secrets.get(&(secret_ns, cref.name.clone())) {
+        match index.certificate(&secret_ns, &cref.name, bind, names.clone()) {
             None => problems.push(Problem::SecretNotFound {
                 secret: cref.name.clone(),
             }),
@@ -1632,24 +1631,22 @@ fn load_listener_certs(
             // loaded (`arbitrate_certificate_names`), and the listener stays
             // programmed: its routes are served under that object's
             // certificate.
-            Some(secret) => match extract_cert(secret, bind, names.clone()) {
-                Ok(cert) => {
-                    certificates.push(ClaimedCert {
-                        cert,
-                        secret: cref.name.clone(),
-                        source: CertificateSource::Gateway {
-                            namespace: gateway_ns.to_string(),
-                            name: gateway_name.to_string(),
-                            listener: listener.name.clone(),
-                        },
-                    });
-                    loaded = true;
-                }
-                Err(reason) => problems.push(Problem::InvalidCertificate {
+            Some(Ok(cert)) => {
+                certificates.push(ClaimedCert {
+                    cert,
                     secret: cref.name.clone(),
-                    reason,
-                }),
-            },
+                    source: CertificateSource::Gateway {
+                        namespace: gateway_ns.to_string(),
+                        name: gateway_name.to_string(),
+                        listener: listener.name.clone(),
+                    },
+                });
+                loaded = true;
+            }
+            Some(Err(reason)) => problems.push(Problem::InvalidCertificate {
+                secret: cref.name.clone(),
+                reason,
+            }),
         }
     }
     let reason = if loaded {
@@ -4166,7 +4163,7 @@ fn effective_hostnames(route: Option<&[String]>, listener: Option<&str>) -> Vec<
 /// `*.` one label above it, before falling back to its built-in default
 /// certificate. A certificate is registered under its name override (an
 /// Ingress `tls.hosts`, a Gateway listener's `hostname`) and under its CN/SAN
-/// only where there is none ([`crate::extract_cert`]), so a SAN the override
+/// only where there is none ([`crate::ExtractedCert`]), so a SAN the override
 /// leaves out is no name here. Arbitration
 /// ([`crate::arbitrate_certificate_names`]) moves a name between the
 /// claimants at a bind, never off it, so the set is final once every
@@ -4175,11 +4172,16 @@ fn effective_hostnames(route: Option<&[String]>, listener: Option<&str>) -> Vec<
 /// how many names it holds and how many names their routes look up in it.
 fn registered_sni_names(certificates: &[ClaimedCert]) -> BTreeMap<SocketAddr, BTreeSet<String>> {
     let mut names: BTreeMap<SocketAddr, BTreeSet<String>> = BTreeMap::new();
+    let mut read = BTreeSet::new();
     for c in certificates {
+        // The certificate's own names, already read for another reference.
+        if !read.insert(c.cert.names_id()) {
+            continue;
+        }
         names
-            .entry(c.cert.cert.listener)
+            .entry(c.cert.listener)
             .or_default()
-            .extend(c.cert.cert.names.iter().map(|n| n.to_ascii_lowercase()));
+            .extend(c.cert.names.iter().map(|n| n.to_ascii_lowercase()));
     }
     names
 }

@@ -7,6 +7,7 @@
 //! reporting. No `kube` client, no socket — so it is fully unit-testable.
 #![forbid(unsafe_code)]
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -2253,10 +2254,43 @@ fn validate_inferred_certificate_names(names: &[String]) -> Result<Vec<String>, 
     Ok(normalised)
 }
 
+/// What a TLS Secret holds, the same for every reference to it.
+struct ExtractedCert {
+    /// The names of a reference that gives none of its own: the leaf's CN/SAN,
+    /// or why they cannot be used, which only such a reference is told.
+    inferred_names: Result<Arc<[String]>, String>,
+    /// The chain and key, or why Sōzu would refuse them.
+    material: Result<Arc<CertMaterial>, String>,
+}
+
+impl ExtractedCert {
+    /// The certificate one reference asks for, at its `listener` and under its
+    /// own `names`; only those are the reference's, the material is shared. An
+    /// empty name override uses Sōzu's CN/SAN inference before certificates
+    /// are merged, so an explicit override on another listener cannot discard
+    /// the inferred names of a listener without a hostname. Those are the
+    /// Secret's, thousands of them if its owner likes, so they are shared too.
+    fn referenced(
+        &self,
+        listener: SocketAddr,
+        names: Vec<String>,
+    ) -> Result<FingerprintedCert, String> {
+        let names = if names.is_empty() {
+            self.inferred_names.clone()?
+        } else {
+            names.into()
+        };
+        Ok(FingerprintedCert {
+            material: self.material.clone()?,
+            listener,
+            names,
+        })
+    }
+}
+
 /// Extract **and validate** leaf + chain + key PEM from a TLS Secret
-/// (`tls.crt` / `tls.key`). An empty name override uses Sōzu's CN/SAN inference
-/// before certificates are merged, so an explicit override on another listener
-/// cannot discard the inferred names of a listener without a hostname.
+/// (`tls.crt` / `tls.key`). Reached through [`Index::certificate`], which does
+/// it once per Secret and build.
 ///
 /// `split_certificate_chain` is purely textual (it scans for the BEGIN/END
 /// markers) and never decodes the base64 body, so everything is parsed here,
@@ -2268,11 +2302,9 @@ fn validate_inferred_certificate_names(names: &[String]) -> Result<Vec<String>, 
 /// paired with the leaf exactly as Sōzu 2.3.6 pairs it before committing the
 /// certificate (2.2.x did not check the pair at all: a key that belonged to
 /// another certificate loaded fine and failed every handshake).
-pub(crate) fn extract_cert(
-    secret: &Secret,
-    listener: SocketAddr,
-    mut names: Vec<String>,
-) -> Result<FingerprintedCert, String> {
+fn extract_cert(secret: &Secret) -> Result<ExtractedCert, String> {
+    #[cfg(test)]
+    EXTRACTED_SECRETS.with(|n| n.set(n.get() + 1));
     let data = secret
         .data
         .as_ref()
@@ -2302,12 +2334,22 @@ pub(crate) fn extract_cert(
         .map_err(|e| format!("invalid certificate in tls.crt: {e}"))?;
     let x509 = sozu_command_lib::certificate::parse_x509(&leaf_pem.contents)
         .map_err(|e| format!("invalid certificate in tls.crt: {e}"))?;
-    if names.is_empty() {
-        let inferred = sozu_command_lib::certificate::get_cn_and_san_attributes(&x509);
-        names = validate_inferred_certificate_names(&inferred)?;
-    }
-    let fingerprint =
-        sozu_command_lib::certificate::calculate_fingerprint_from_der(&leaf_pem.contents);
+    let inferred = sozu_command_lib::certificate::get_cn_and_san_attributes(&x509);
+    Ok(ExtractedCert {
+        inferred_names: validate_inferred_certificate_names(&inferred).map(Arc::from),
+        material: validate_material(leaf, &leaf_pem.contents, chain, key).map(Arc::new),
+    })
+}
+
+/// The part of [`extract_cert`] past the leaf's own parse: the intermediates,
+/// the key, and its pairing with the leaf (`leaf_der`, decoded from `leaf`).
+fn validate_material(
+    leaf: String,
+    leaf_der: &[u8],
+    chain: Vec<String>,
+    key: String,
+) -> Result<CertMaterial, String> {
+    let fingerprint = sozu_command_lib::certificate::calculate_fingerprint_from_der(leaf_der);
     // The intermediates ride in the same AddCertificate, so a corrupt one
     // would equally be rejected by Sōzu at apply time.
     for (i, c) in chain.iter().enumerate() {
@@ -2340,9 +2382,7 @@ pub(crate) fn extract_cert(
     // key; ring always can) is let through. Same call on the same rustls,
     // webpki and ring (pinned, see `tests/sozu_lock_pins.rs`).
     let certified = rustls::sign::CertifiedKey::new(
-        vec![rustls::pki_types::CertificateDer::from(
-            leaf_pem.contents.clone(),
-        )],
+        vec![rustls::pki_types::CertificateDer::from(leaf_der.to_vec())],
         signing_key,
     );
     match certified.keys_match() {
@@ -2353,16 +2393,18 @@ pub(crate) fn extract_cert(
         Err(e) => return Err(format!("tls.crt cannot be paired with tls.key: {e}")),
     }
 
-    Ok(FingerprintedCert {
+    Ok(CertMaterial {
         fingerprint,
-        cert: ir::Certificate {
-            listener,
-            certificate: leaf,
-            chain,
-            key,
-            names,
-        },
+        certificate: leaf,
+        chain,
+        key,
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`extract_cert`] ran on this thread.
+    static EXTRACTED_SECRETS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 // ----------------------------------------------------------------------------
@@ -2374,7 +2416,7 @@ pub(crate) struct Index<'a> {
     /// admits nothing from it — the same fail-closed answer as an unevaluable
     /// selector, and only reachable in the window before the cache syncs.
     pub(crate) namespace_labels: BTreeMap<String, BTreeMap<String, String>>,
-    pub(crate) secrets: BTreeMap<(String, String), &'a Secret>,
+    secrets: BTreeMap<(String, String), IndexedSecret<'a>>,
     /// (namespace, service-name) -> slices
     pub(crate) slices: BTreeMap<(String, String), Vec<&'a EndpointSlice>>,
     /// The controller-wide health-check default, read wherever a Service's
@@ -2382,7 +2424,41 @@ pub(crate) struct Index<'a> {
     pub(crate) health_check: &'a HealthCheckDefault,
 }
 
+/// A TLS Secret and what [`extract_cert`] read in it, once something named it.
+///
+/// Tenants set how many references name one Secret (each a few dozen bytes of
+/// an Ingress `tls[]` or a listener's `certificateRefs`) and how large it is
+/// (up to 1 MiB), so reading it for each made one build, which every other
+/// tenant's change waits on, cost their product in time and memory.
+struct IndexedSecret<'a> {
+    secret: &'a Secret,
+    extracted: OnceCell<Result<ExtractedCert, String>>,
+}
+
 impl<'a> Index<'a> {
+    /// The certificate in Secret `namespace/name` for one reference to it, at
+    /// that reference's `listener` and `names` ([`ExtractedCert::referenced`]);
+    /// `None` when there is no such Secret. A Secret that cannot be used tells
+    /// every reference the same reason.
+    pub(crate) fn certificate(
+        &self,
+        namespace: &str,
+        name: &str,
+        listener: SocketAddr,
+        names: Vec<String>,
+    ) -> Option<Result<FingerprintedCert, String>> {
+        let indexed = self
+            .secrets
+            .get(&(namespace.to_string(), name.to_string()))?;
+        let extracted = indexed
+            .extracted
+            .get_or_init(|| extract_cert(indexed.secret));
+        Some(match extracted {
+            Ok(cert) => cert.referenced(listener, names),
+            Err(reason) => Err(reason.clone()),
+        })
+    }
+
     pub(crate) fn build(inputs: &'a Inputs, health_check: &'a HealthCheckDefault) -> Self {
         let mut services = BTreeMap::new();
         for svc in &inputs.services {
@@ -2395,7 +2471,10 @@ impl<'a> Index<'a> {
         for secret in &inputs.secrets {
             secrets.insert(
                 meta_nn(&secret.metadata.namespace, &secret.metadata.name),
-                secret.as_ref(),
+                IndexedSecret {
+                    secret: secret.as_ref(),
+                    extracted: OnceCell::new(),
+                },
             );
         }
         let mut namespace_labels = BTreeMap::new();
@@ -4731,13 +4810,33 @@ fn prefix_covers(prefix: &str, target: &str) -> bool {
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?']))
 }
 
-/// An IR certificate paired with its leaf fingerprint (SHA-256 of the DER, as
-/// computed by [`extract_cert`]) — Sōzu's identity for a loaded certificate.
-/// Carried until [`merge_certificates`] so the merge keys on the DER identity,
-/// not on PEM bytes.
+/// The validated PEM of one TLS Secret, with its leaf fingerprint (SHA-256 of
+/// the DER, as computed by [`extract_cert`]) — Sōzu's identity for a loaded
+/// certificate. Up to 1 MiB of text, so the references to the Secret share it.
+pub(crate) struct CertMaterial {
+    fingerprint: Vec<u8>,
+    certificate: String,
+    chain: Vec<String>,
+    key: String,
+}
+
+/// A certificate as one reference loads it: a Secret's material, at that
+/// reference's listener and under its names. Carried until
+/// [`merge_certificates`] so the merge keys on the DER identity, not on PEM
+/// bytes.
 pub(crate) struct FingerprintedCert {
-    pub(crate) fingerprint: Vec<u8>,
-    pub(crate) cert: ir::Certificate,
+    material: Arc<CertMaterial>,
+    pub(crate) listener: SocketAddr,
+    pub(crate) names: Arc<[String]>,
+}
+
+impl FingerprintedCert {
+    /// Equal for the references to one Secret that take the certificate's own
+    /// names at one listener, and for no others: they share one list, which a
+    /// pass over names reads once, however many references there are.
+    pub(crate) fn names_id(&self) -> (SocketAddr, *const String) {
+        (self.listener, self.names.as_ptr())
+    }
 }
 
 /// The object that asked for a certificate: the claimant of its SNI names.
@@ -4813,8 +4912,8 @@ pub(crate) struct ClaimedCert {
 /// claim is reported on its object, one report per certificate that object
 /// asked for.
 ///
-/// Only names are settled here. Every entry comes back, an entry stripped of
-/// all its names included, because the material a leaf is served with is
+/// Only names are settled here. No entry is dropped, not even one stripped of
+/// all its names, because the material a leaf is served with is
 /// chosen by [`merge_certificates`] among *every* entry carrying that leaf:
 /// an object that lost all its names may still hold the fullest chain for a
 /// leaf an owner serves, and dropping its entry here would serve the owner's
@@ -4824,6 +4923,10 @@ pub(crate) struct ClaimedCert {
 ///
 /// Every step is a map lookup per name, never a scan: a tenant lists as many
 /// hosts as its objects hold, and this runs inline in the global reconcile.
+/// The references sharing one list of inferred names
+/// ([`FingerprintedCert::names_id`]) share the leaf too, so they keep and lose
+/// the same names: they are settled as one claim, their oldest object's, and
+/// come back as one entry; only the reports are made for each.
 ///
 /// Stripping a name from a certificate that stays loaded is a
 /// same-fingerprint `ReplaceCertificate`, which Sōzu applies only since 2.3.2
@@ -4838,18 +4941,36 @@ fn arbitrate_certificate_names(
     claims: &BTreeMap<OwnerIdent, OwnerClaim>,
 ) -> (Vec<FingerprintedCert>, Vec<(CertificateSource, Problem)>) {
     type NameKey = (SocketAddr, String);
-    let key = |c: &ClaimedCert, name: &str| (c.cert.cert.listener, name.to_ascii_lowercase());
+    let key = |c: &ClaimedCert, name: &str| (c.cert.listener, name.to_ascii_lowercase());
     let owners: Vec<OwnerIdent> = certs.iter().map(|c| c.source.owner_ident()).collect();
     let ranks: Vec<OwnerClaim> = owners.iter().map(|o| claim_for(o, claims)).collect();
     // The ident breaks a tie between two kinds sharing a claim, so the winner
     // never follows input order.
     let rank = |i: usize| (&ranks[i], &owners[i]);
 
+    // The references behind each list of names, and the oldest one's index:
+    // where the winner of a name is among them, it is that one's object.
+    let mut shared: Vec<(usize, Vec<usize>)> = Vec::new();
+    let mut shared_at = BTreeMap::new();
+    for (i, c) in certs.iter().enumerate() {
+        let at = *shared_at.entry(c.cert.names_id()).or_insert(shared.len());
+        match shared.get_mut(at) {
+            Some((oldest, references)) => {
+                if rank(i) < rank(*oldest) {
+                    *oldest = i;
+                }
+                references.push(i);
+            }
+            None => shared.push((i, vec![i])),
+        }
+    }
+
     // The oldest claimant of every (listener, name), kept as the index of
     // one of its certificates.
     let mut winners: BTreeMap<NameKey, usize> = BTreeMap::new();
-    for (i, c) in certs.iter().enumerate() {
-        for name in &c.cert.cert.names {
+    for &(i, _) in &shared {
+        let c = &certs[i];
+        for name in c.cert.names.iter() {
             let best = winners.entry(key(c, name)).or_insert(i);
             if rank(i) < rank(*best) {
                 *best = i;
@@ -4859,11 +4980,12 @@ fn arbitrate_certificate_names(
     // Every certificate the winner loaded for each of its names. Another
     // object's copy of one of them is the same certificate, not a rival.
     let mut winning: BTreeSet<(NameKey, &[u8])> = BTreeSet::new();
-    for (i, c) in certs.iter().enumerate() {
-        for name in &c.cert.cert.names {
+    for &(i, _) in &shared {
+        let c = &certs[i];
+        for name in c.cert.names.iter() {
             let k = key(c, name);
             if winners.get(&k).is_some_and(|&w| owners[w] == owners[i]) {
-                winning.insert((k, c.cert.fingerprint.as_slice()));
+                winning.insert((k, c.cert.material.fingerprint.as_slice()));
             }
         }
     }
@@ -4871,17 +4993,18 @@ fn arbitrate_certificate_names(
     // What each object lost, grouped per certificate it asked for: one
     // Secret listed twice, or loaded for two entries, is still one report.
     let mut lost: BTreeMap<(&CertificateSource, &str), BTreeSet<ClaimedName>> = BTreeMap::new();
-    let mut kept_names: Vec<Vec<String>> = Vec::with_capacity(certs.len());
-    for c in &certs {
-        let mut names = Vec::with_capacity(c.cert.cert.names.len());
+    let mut kept: Vec<FingerprintedCert> = Vec::with_capacity(shared.len());
+    for (i, references) in &shared {
+        let c = &certs[*i];
+        let mut names = Vec::with_capacity(c.cert.names.len());
         let mut lost_here = Vec::new();
-        for name in &c.cert.cert.names {
+        for name in c.cert.names.iter() {
             let k = key(c, name);
             let Some(&winner) = winners.get(&k) else {
                 names.push(name.clone());
                 continue;
             };
-            if winning.contains(&(k, c.cert.fingerprint.as_slice())) {
+            if winning.contains(&(k, c.cert.material.fingerprint.as_slice())) {
                 names.push(name.clone());
                 continue;
             }
@@ -4892,11 +5015,21 @@ fn arbitrate_certificate_names(
             });
         }
         if !lost_here.is_empty() {
-            lost.entry((&c.source, c.secret.as_str()))
-                .or_default()
-                .extend(lost_here);
+            let reports: BTreeSet<_> = references
+                .iter()
+                .map(|&i| (&certs[i].source, certs[i].secret.as_str()))
+                .collect();
+            for report in reports {
+                lost.entry(report)
+                    .or_default()
+                    .extend(lost_here.iter().cloned());
+            }
         }
-        kept_names.push(names);
+        kept.push(FingerprintedCert {
+            material: c.cert.material.clone(),
+            listener: c.cert.listener,
+            names: names.into(),
+        });
     }
     let lost = lost
         .into_iter()
@@ -4907,15 +5040,6 @@ fn arbitrate_certificate_names(
                 names: names.into_iter().collect(),
             };
             (source.clone(), problem)
-        })
-        .collect();
-
-    let kept = certs
-        .into_iter()
-        .zip(kept_names)
-        .map(|(mut c, names)| {
-            c.cert.cert.names = names;
-            c.cert
         })
         .collect();
     (kept, lost)
@@ -4943,29 +5067,37 @@ fn arbitrate_certificate_names(
 /// the names never decides the chain a name is served with; then a leaf whose
 /// entries kept no name at all is dropped, never emitted with `names: []`.
 fn merge_certificates(certs: Vec<FingerprintedCert>) -> Vec<ir::Certificate> {
-    let mut merged: BTreeMap<(SocketAddr, Vec<u8>), (ir::Certificate, BTreeSet<String>)> =
-        BTreeMap::new();
-    for FingerprintedCert { fingerprint, cert } in certs {
-        match merged.entry((cert.listener, fingerprint)) {
+    type Leaf = (SocketAddr, Vec<u8>);
+    let mut merged: BTreeMap<Leaf, (Arc<CertMaterial>, BTreeSet<String>)> = BTreeMap::new();
+    for FingerprintedCert {
+        material,
+        listener,
+        names: own,
+    } in certs
+    {
+        match merged.entry((listener, material.fingerprint.clone())) {
             std::collections::btree_map::Entry::Occupied(mut entry) => {
                 let (served, names) = entry.get_mut();
-                names.extend(cert.names.iter().cloned());
-                if served_first(&cert, served) {
-                    *served = cert;
+                names.extend(own.iter().cloned());
+                // One Secret named again is the same material, not a rival.
+                if !Arc::ptr_eq(&material, served) && served_first(&material, served) {
+                    *served = material;
                 }
             }
             std::collections::btree_map::Entry::Vacant(entry) => {
-                let names = cert.names.iter().cloned().collect();
-                entry.insert((cert, names));
+                entry.insert((material, own.iter().cloned().collect()));
             }
         }
     }
     merged
-        .into_values()
-        .filter(|(_, names)| !names.is_empty())
-        .map(|(mut cert, names)| {
-            cert.names = names.into_iter().collect();
-            cert
+        .into_iter()
+        .filter(|(_, (_, names))| !names.is_empty())
+        .map(|((listener, _), (material, names))| ir::Certificate {
+            listener,
+            certificate: material.certificate.clone(),
+            chain: material.chain.clone(),
+            key: material.key.clone(),
+            names: names.into_iter().collect(),
         })
         .collect()
 }
@@ -4973,15 +5105,15 @@ fn merge_certificates(certs: Vec<FingerprintedCert>) -> Vec<ir::Certificate> {
 /// Whether `candidate`'s material should be served rather than `current`'s
 /// when both carry the same leaf: more chain links first, then the smallest
 /// chain, key and PEM, a total order independent of input order.
-fn served_first(candidate: &ir::Certificate, current: &ir::Certificate) -> bool {
-    let rank = |c: &ir::Certificate| {
+fn served_first(candidate: &CertMaterial, current: &CertMaterial) -> bool {
+    fn rank(c: &CertMaterial) -> impl Ord + '_ {
         (
             std::cmp::Reverse(c.chain.len()),
-            c.chain.clone(),
-            c.key.clone(),
-            c.certificate.clone(),
+            &c.chain,
+            &c.key,
+            &c.certificate,
         )
-    };
+    }
     rank(candidate) < rank(current)
 }
 
@@ -5054,37 +5186,37 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
                 });
                 continue;
             }
-            match index.secrets.get(&(namespace.clone(), secret_name.clone())) {
+            let certificate = index.certificate(
+                &namespace,
+                secret_name,
+                cfg.bind_for(ExposedProtocol::Https)
+                    .expect("HTTPS is always exposed"),
+                hosts.clone(),
+            );
+            match certificate {
                 None => problems.push(Problem::SecretNotFound {
                     secret: secret_name.clone(),
                 }),
-                Some(secret) => match extract_cert(
-                    secret,
-                    cfg.bind_for(ExposedProtocol::Https)
-                        .expect("HTTPS is always exposed"),
-                    hosts.clone(),
-                ) {
-                    Ok(cert) => {
-                        // A host whose name goes to an older claimant's
-                        // certificate stays HTTPS: the name is served, by
-                        // that certificate.
-                        for h in &hosts {
-                            tls_ready_hosts.insert(h.clone());
-                        }
-                        certificates.push(ClaimedCert {
-                            cert,
-                            secret: secret_name.clone(),
-                            source: CertificateSource::Ingress {
-                                namespace: namespace.clone(),
-                                name: name.clone(),
-                            },
-                        });
+                Some(Ok(cert)) => {
+                    // A host whose name goes to an older claimant's
+                    // certificate stays HTTPS: the name is served, by
+                    // that certificate.
+                    for h in &hosts {
+                        tls_ready_hosts.insert(h.clone());
                     }
-                    Err(reason) => problems.push(Problem::InvalidCertificate {
+                    certificates.push(ClaimedCert {
+                        cert,
                         secret: secret_name.clone(),
-                        reason,
-                    }),
-                },
+                        source: CertificateSource::Ingress {
+                            namespace: namespace.clone(),
+                            name: name.clone(),
+                        },
+                    });
+                }
+                Some(Err(reason)) => problems.push(Problem::InvalidCertificate {
+                    secret: secret_name.clone(),
+                    reason,
+                }),
             }
         }
 
@@ -6041,6 +6173,140 @@ mod header_match_precedence {
             assert_eq!(can_meet(&a, &b, &mut regexes), expected, "{a:?} and {b:?}");
             assert_eq!(can_meet(&b, &a, &mut regexes), expected, "{b:?} and {a:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tls_secret_references {
+    use super::*;
+    use serde_json::json;
+
+    const LEAF: &str = include_str!("../tests/fixtures/cert_a.pem");
+    const KEY: &str = include_str!("../tests/fixtures/key_a.pem");
+    const OTHER_KEY: &str = include_str!("../tests/fixtures/key_b.pem");
+
+    fn object<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Arc<T> {
+        Arc::new(serde_json::from_value(value).expect("valid fixture"))
+    }
+
+    fn secret(name: &str, crt: &str, key: &str) -> Arc<Secret> {
+        let bytes = |s: &str| k8s_openapi::ByteString(s.as_bytes().to_vec());
+        object(json!({
+            "metadata": { "name": name, "namespace": "demo" },
+            "data": { "tls.crt": bytes(crt), "tls.key": bytes(key) }
+        }))
+    }
+
+    /// Two Ingresses with two entries each and a Gateway with a named and an
+    /// unnamed listener, all naming the Secret `tls` that `crt` and `key` make.
+    fn six_references(crt: &str, key: &str) -> Inputs {
+        let ingress = |name: &str| {
+            object(json!({
+                "metadata": { "name": name, "namespace": "demo" },
+                "spec": { "ingressClassName": "sozu", "tls": [
+                    { "hosts": [format!("{name}-1.example.com")], "secretName": "tls" },
+                    { "hosts": [format!("{name}-2.example.com")], "secretName": "tls" }
+                ] }
+            }))
+        };
+        let listener = |name: &str, hostname: Option<&str>| {
+            json!({
+                "name": name, "hostname": hostname, "port": 443, "protocol": "HTTPS",
+                "tls": { "certificateRefs": [{ "name": "tls" }] }
+            })
+        };
+        Inputs {
+            ingresses: vec![ingress("one"), ingress("two")],
+            gateway_classes: vec![object(json!({
+                "metadata": { "name": "sozu" },
+                "spec": { "controllerName": "sozu.io/gateway-controller" }
+            }))],
+            gateways: vec![object(json!({
+                "metadata": { "name": "gw", "namespace": "demo" },
+                "spec": { "gatewayClassName": "sozu", "listeners": [
+                    listener("named", Some("gw.example.com")),
+                    listener("inferred", None)
+                ] }
+            }))],
+            secrets: vec![secret("tls", crt, key), secret("unused", LEAF, KEY)],
+            ..Default::default()
+        }
+    }
+
+    /// `build`'s output, and how many Secrets it read to get there.
+    fn counted(inputs: &Inputs) -> (BuildOutput, usize) {
+        EXTRACTED_SECRETS.with(|n| n.set(0));
+        let out = build(&BuildConfig::default(), inputs);
+        (out, EXTRACTED_SECRETS.with(|n| n.get()))
+    }
+
+    #[test]
+    fn a_secret_is_read_once_per_build_and_serves_every_reference() {
+        let inputs = six_references(LEAF, KEY);
+        let (out, reads) = counted(&inputs);
+        assert_eq!(reads, 1);
+        assert_eq!(out.ir.certificates.len(), 1);
+        assert_eq!(
+            out.ir.certificates[0].names,
+            [
+                "app.example.com",
+                "gw.example.com",
+                "one-1.example.com",
+                "one-2.example.com",
+                "two-1.example.com",
+                "two-2.example.com"
+            ]
+        );
+        // Nothing outlives the build: a Secret changed since is read again.
+        assert_eq!(counted(&inputs).1, 1);
+    }
+
+    #[test]
+    fn a_broken_secret_is_read_once_and_reported_on_every_reference() {
+        // Refused at the leaf, and past it.
+        for (crt, key, reason) in [
+            ("no certificate", KEY, "tls.crt contains no PEM blocks"),
+            (LEAF, OTHER_KEY, "tls.key does not match tls.crt"),
+        ] {
+            let (out, reads) = counted(&six_references(crt, key));
+            assert_eq!(reads, 1);
+            assert!(out.ir.certificates.is_empty());
+            let problem = Problem::InvalidCertificate {
+                secret: "tls".into(),
+                reason: reason.into(),
+            };
+            assert_eq!(out.results.len(), 2);
+            for ingress in &out.results {
+                assert_eq!(ingress.problems, [problem.clone(), problem.clone()]);
+            }
+            // Both listeners.
+            assert_eq!(out.gateways[0].problems, [problem.clone(), problem]);
+            for listener in &out.gateways[0].listeners {
+                assert_eq!(listener.resolved_refs_reason, "InvalidCertificateRef");
+            }
+        }
+    }
+
+    /// Only a listener without a hostname needs the certificate's own names,
+    /// so only it is told they are missing, ahead of a key that does not fit.
+    #[test]
+    fn missing_inferred_names_are_told_to_the_reference_that_needs_them() {
+        let no_names = include_str!("../tests/fixtures/cert_no_names.pem");
+        let (out, reads) = counted(&six_references(no_names, OTHER_KEY));
+        assert_eq!(reads, 1);
+        let refused = |reason: &str| Problem::InvalidCertificate {
+            secret: "tls".into(),
+            reason: reason.into(),
+        };
+        let mismatch = refused("tls.key does not match tls.crt");
+        assert_eq!(out.results[0].problems, vec![mismatch.clone(); 2]);
+        assert_eq!(
+            out.gateways[0].problems,
+            [
+                mismatch,
+                refused("tls.crt has no DNS SAN or common name to infer for the listener")
+            ]
+        );
     }
 }
 
