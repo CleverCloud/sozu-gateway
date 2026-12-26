@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check automatic Gateway infrastructure and status publication with Helm's own YAML parser."""
+"""Check automatic Gateway infrastructure, status publication and exposure rules with Helm's own YAML parser."""
 import json
 from pathlib import Path
 import shutil
@@ -315,6 +315,40 @@ class StatusPublication(RenderedChart):
                 variables = env(select(resources, "Deployment", "sozu"))
                 self.assertEqual(variables.get("SOZU_GW_PUBLISH_SERVICE"), publish)
                 self.assertNotIn("SOZU_GW_INGRESS_STATUS_WRITES", variables)
+
+
+class ExposureRules(RenderedChart):
+    """An exposure table that cannot work is refused by the rule that says why."""
+
+    HTTP = {"name": "http", "port": 80, "bind": 8080, "protocol": "HTTP", "transport": "TCP"}
+    HTTPS = {"name": "https", "port": 443, "bind": 8443, "protocol": "HTTPS", "transport": "TCP"}
+    PG = {"name": "pg", "port": 5432, "bind": 5432, "protocol": "TCP", "transport": "TCP"}
+
+    def test_an_unworkable_table_is_refused_for_the_fault_it_holds(self):
+        # The table every case below departs from by one fault renders, so a
+        # refusal can only come from that fault. A case must keep it that way:
+        # one that also lacked an HTTP or HTTPS entry would be refused whether
+        # or not the rule it is about still worked.
+        self.render(exposure=[self.HTTP, self.HTTPS, self.PG])
+        cases = [
+            ("advertised port taken", [self.HTTP, self.HTTPS, {**self.PG, "port": 443}],
+             'exposure entries "https" and "pg" both advertise 443/TCP'),
+            ("bind taken", [self.HTTP, self.HTTPS, {**self.PG, "bind": 8080}],
+             'exposure entry "pg" binds 8080/TCP, already taken by http'),
+            ("bind taken by the Pod itself", [self.HTTP, self.HTTPS, {**self.PG, "bind": 9100}],
+             'exposure entry "pg" binds 9100/TCP, already taken by the metrics endpoint'),
+            ("privileged bind", [{**self.HTTP, "bind": 80}, self.HTTPS, self.PG],
+             'exposure entry "http" binds 80: nothing in the Pod can bind a privileged port'),
+            ("reserved name", [self.HTTP, self.HTTPS, {**self.PG, "name": "metrics"}],
+             'exposure entry 2 is named "metrics", which the Pod already uses'),
+            ("no HTTP entry", [self.HTTPS, self.PG], "exposure must hold at least one HTTP entry"),
+            ("no HTTPS entry", [self.HTTP, self.PG], "exposure must hold at least one HTTPS entry"),
+        ]
+        for fault, exposure, message in cases:
+            with self.subTest(fault=fault):
+                with self.assertRaises(subprocess.CalledProcessError) as error:
+                    self.render(exposure=exposure)
+                self.assertIn(message, error.exception.stderr)
 
 
 if __name__ == "__main__":
