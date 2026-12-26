@@ -71,6 +71,47 @@ chart-lint:
     helm template {{HELM_RELEASE}} {{CHART}} --set sozu.timeouts.front=45 --set sozu.timeouts.request=8 > /dev/null
     helm template {{HELM_RELEASE}} {{CHART}} --set sozu.hardening.hsts.enabled=true > /dev/null
     helm template {{HELM_RELEASE}} {{CHART}} --set sozu.timeouts=null > /dev/null
+    # An HSTS max-age of 0 is how browsers are told to forget the policy, so it
+    # is rendered on presence: without the key Sōzu advertises a year. A removed
+    # key still leaves Sōzu's default.
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml --set sozu.hardening.hsts.enabled=true | grep -qx '    max_age = 31536000'
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml --set sozu.hardening.hsts.enabled=true --set sozu.hardening.hsts.maxAge=0 | grep -qx '    max_age = 0'
+    out="$(helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml --set sozu.hardening.hsts.enabled=true --set sozu.hardening.hsts.maxAge=null)" && printf '%s\n' "$out" | grep -qF '[listeners.hsts]' && ! printf '%s\n' "$out" | grep -q max_age
+    # A quoted whole number is that number, in decimal, and an empty max-age is
+    # an unset one: releases passing them (--set-string, quotes in a values file)
+    # render as they did.
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml --set sozu.hardening.hsts.enabled=true --set-string sozu.hardening.hsts.maxAge=0 | grep -qx '    max_age = 0'
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml --set sozu.hardening.hsts.enabled=true --set-string sozu.hardening.hsts.maxAge=31536000 | grep -qx '    max_age = 31536000'
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml --set sozu.hardening.hsts.enabled=true --set-string sozu.hardening.hsts.maxAge=010 | grep -qx '    max_age = 10'
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml --set sozu.hardening.hsts.enabled=true --set-string sozu.hardening.hsts.maxAge=4294967295 | grep -qx '    max_age = 4294967295'
+    out="$(helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml --set sozu.hardening.hsts.enabled=true --set-string sozu.hardening.hsts.maxAge=)" && printf '%s\n' "$out" | grep -qF '[listeners.hsts]' && ! printf '%s\n' "$out" | grep -q max_age
+    # So does a switch whose spelling rendered what it says.
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml --set-string sozu.hardening.hsts.enabled=true | grep -qF '[listeners.hsts]'
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml --set sozu.hardening.hsts.enabled=yes | grep -qF '[listeners.hsts]'
+    out="$(helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml --set sozu.hardening.hsts.enabled=0)" && ! printf '%s\n' "$out" | grep -qF '[listeners.hsts]'
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml --set sozu.hardening.hsts.enabled=true --set-string sozu.hardening.hsts.includeSubdomains=true | grep -qx '    include_subdomains = true'
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml --set sozu.hardening.hsts.enabled=true --set-string sozu.hardening.hsts.includeSubdomains=false | grep -qx '    include_subdomains = false'
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml --set sozu.hardening.hsts.enabled=true --set-string sozu.hardening.hsts.preload=true | grep -qx '    preload = true'
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml --set sozu.hardening.hsts.enabled=true --set-string sozu.hardening.hsts.preload=false | grep -qx '    preload = false'
+    # A max-age Sōzu cannot parse stops it from starting, and a coerced string
+    # would be another policy than the one asked for ("1y" reads as 0, "false"
+    # as on), so each must fail the render, naming the value.
+    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.hardening.hsts.maxAge=1y 2>&1 | grep -q 'sozu.hardening.hsts.maxAge must be a whole number of seconds, got 1y (string)'
+    helm template {{HELM_RELEASE}} {{CHART}} --set-string sozu.hardening.hsts.maxAge=-5 2>&1 | grep -qF 'sozu.hardening.hsts.maxAge must be a whole number of seconds, got -5 (string)'
+    helm template {{HELM_RELEASE}} {{CHART}} --set-string sozu.hardening.hsts.maxAge=+5 2>&1 | grep -qF 'sozu.hardening.hsts.maxAge must be a whole number of seconds, got +5 (string)'
+    helm template {{HELM_RELEASE}} {{CHART}} --set-string sozu.hardening.hsts.maxAge=1.5 2>&1 | grep -qF 'sozu.hardening.hsts.maxAge must be a whole number of seconds, got 1.5 (string)'
+    helm template {{HELM_RELEASE}} {{CHART}} --set-string sozu.hardening.hsts.maxAge=1e3 2>&1 | grep -qF 'sozu.hardening.hsts.maxAge must be a whole number of seconds, got 1e3 (string)'
+    helm template {{HELM_RELEASE}} {{CHART}} --set-string sozu.hardening.hsts.maxAge=' 5' 2>&1 | grep -qF 'sozu.hardening.hsts.maxAge must be a whole number of seconds, got  5 (string)'
+    helm template {{HELM_RELEASE}} {{CHART}} --set-json sozu.hardening.hsts.maxAge=1.5 2>&1 | grep -q 'sozu.hardening.hsts.maxAge must be a whole number of seconds, got 1.5'
+    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.hardening.hsts.maxAge=-5 2>&1 | grep -q 'sozu.hardening.hsts.maxAge must be at least 0, got -5'
+    helm template {{HELM_RELEASE}} {{CHART}} --set-string sozu.hardening.hsts.maxAge=4294967296 2>&1 | grep -q 'sozu.hardening.hsts.maxAge is 4294967296, past the u32'
+    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.hardening.hsts.maxAge=4294967296 2>&1 | grep -q 'sozu.hardening.hsts.maxAge is 4294967296, past the u32'
+    helm template {{HELM_RELEASE}} {{CHART}} --set-string sozu.hardening.hsts.enabled=false 2>&1 | grep -q 'sozu.hardening.hsts.enabled must be true or false, got false (string)'
+    helm template {{HELM_RELEASE}} {{CHART}} --set-string sozu.hardening.hsts.includeSubdomains=yes 2>&1 | grep -q 'sozu.hardening.hsts.includeSubdomains must be true or false'
+    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.hardening.hsts.preload=1 2>&1 | grep -q 'sozu.hardening.hsts.preload must be true or false'
+    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.hardening.hsts=true 2>&1 | grep -q 'sozu.hardening.hsts must be a mapping'
+    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.hardening.hsts=false 2>&1 | grep -q 'sozu.hardening.hsts must be a mapping'
+    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.hardening.hsts=null 2>&1 | grep -q 'sozu.hardening.hsts must be a mapping'
     # A timeout Sōzu could not load must fail the render, not the proxy's boot.
     ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.timeouts.conect=1 > /dev/null 2>&1
     ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.timeouts.front=true > /dev/null 2>&1
@@ -198,6 +239,26 @@ chart-lint:
     ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.drain.delaySeconds=40 > /dev/null 2>&1
     ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.drain.delaySeconds=-1 > /dev/null 2>&1
     ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.drain.gracePeriodSeconds=30s > /dev/null 2>&1
+    # An explicit 0 delay is a delay of 0, not the default: it reaches the hook,
+    # and the whole grace period is left to the drain. A removed key gets 5.
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/deployment.yaml --set sozu.drain.delaySeconds=0 | grep -A2 -x '                  - drain' | tr -d ' \n' | grep -qxF -- '-drain-"0"-"40000"'
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/deployment.yaml --set sozu.drain.delaySeconds=null | grep -A2 -x '                  - drain' | tr -d ' \n' | grep -qxF -- '-drain-"5"-"35000"'
+    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.drain.delaySeconds=5s 2>&1 | grep -q 'sozu.drain.delaySeconds must be a whole number of seconds, got 5s'
+    # A quoted whole number is that number, in decimal, and bound by the grace
+    # period however long it is.
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/deployment.yaml --set-string sozu.drain.delaySeconds=0 | grep -A2 -x '                  - drain' | tr -d ' \n' | grep -qxF -- '-drain-"0"-"40000"'
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/deployment.yaml --set-string sozu.drain.delaySeconds=12 | grep -A2 -x '                  - drain' | tr -d ' \n' | grep -qxF -- '-drain-"12"-"28000"'
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/deployment.yaml --set-string sozu.drain.delaySeconds=08 | grep -A2 -x '                  - drain' | tr -d ' \n' | grep -qxF -- '-drain-"8"-"32000"'
+    helm template {{HELM_RELEASE}} {{CHART}} --set-string sozu.drain.delaySeconds=-1 2>&1 | grep -q 'sozu.drain.delaySeconds must be a whole number of seconds, got -1'
+    helm template {{HELM_RELEASE}} {{CHART}} --set-string sozu.drain.delaySeconds=1.5 2>&1 | grep -q 'sozu.drain.delaySeconds must be a whole number of seconds, got 1.5'
+    helm template {{HELM_RELEASE}} {{CHART}} --set-string sozu.drain.delaySeconds=40 2>&1 | grep -qF 'must exceed sozu.drain.delaySeconds (40)'
+    helm template {{HELM_RELEASE}} {{CHART}} --set-string sozu.drain.delaySeconds=99999999999999999999 2>&1 | grep -q 'must exceed sozu.drain.delaySeconds'
+    # Quoted switches keep the hook they rendered; one that asks for the hook in
+    # any other word than true would switch it off without a word.
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/deployment.yaml --set-string sozu.drain.enabled=true | grep -A2 -x '                  - drain' | tr -d ' \n' | grep -qxF -- '-drain-"5"-"35000"'
+    out="$(helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/deployment.yaml --set-string sozu.drain.enabled=false)" && ! printf '%s\n' "$out" | grep -qx '                  - drain'
+    out="$(helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/deployment.yaml --set-string sozu.drain.enabled=no)" && ! printf '%s\n' "$out" | grep -qx '                  - drain'
+    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.drain.enabled=yes 2>&1 | grep -q 'sozu.drain.enabled must be true or false, got yes (string)'
     # An exposure table that cannot work must fail the render, not the apiserver.
     ! helm template {{HELM_RELEASE}} {{CHART}} --set-json 'exposure=[{"name":"https","port":443,"bind":8443,"protocol":"HTTPS","transport":"TCP"},{"name":"pass","port":443,"bind":9443,"protocol":"TCP","transport":"TCP"}]' > /dev/null 2>&1
     ! helm template {{HELM_RELEASE}} {{CHART}} --set-json 'exposure=[{"name":"http","port":80,"bind":8080,"protocol":"HTTP","transport":"TCP"},{"name":"pg","port":5432,"bind":8080,"protocol":"TCP","transport":"TCP"}]' > /dev/null 2>&1

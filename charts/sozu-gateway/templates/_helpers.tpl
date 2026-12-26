@@ -355,6 +355,56 @@ value in a values file is a mistake worth a message, as for
 {{- end -}}
 
 {{/*
+Reject, while rendering, an HSTS policy other than the one that was meant.
+Browsers remember it long after the config is fixed, and a coerced string is
+another policy: "1y" would read as 0, and a quoted "false" as on. A max-age
+that is not a u32 fails Sōzu's whole config file instead, and the proxy does
+not start. 0 is a policy too, the one that makes browsers forget the host, so
+it is accepted; an absent, null or empty key leaves Sōzu's own default.
+
+A quoted value is accepted wherever it renders what it says, since releases
+pass them: a whole number for the max-age, and for the switches the spellings
+the config template turns into the setting they name.
+*/}}
+{{- define "sozu-gateway.validateHsts" -}}
+{{- $hsts := ((.Values.sozu | default dict).hardening | default dict).hsts -}}
+{{- /* Not defaulted: the config template reads `hsts.enabled` on every HTTPS
+     listener, so a null or false here would end in a Go template trace. */ -}}
+{{- if not (kindIs "map" $hsts) -}}
+  {{- fail (printf "sozu.hardening.hsts must be a mapping, got %v — to turn HSTS off, set its enabled to false" $hsts) -}}
+{{- end -}}
+{{- /* `enabled` is read for its truthiness, so any non-empty string is on; the
+     two others are written as they are, and TOML knows only true and false.
+     A falsy value, 0 or "", is off for all three. */ -}}
+{{- range $key, $words := dict "enabled" (list "true" "yes" "on" "1") "includeSubdomains" (list "true" "false") "preload" (list "true" "false") -}}
+  {{- $value := get $hsts $key -}}
+  {{- $word := toString $value -}}
+  {{- if eq $key "enabled" -}}{{- $word = lower $word -}}{{- end -}}
+  {{- if and $value (not (has $word $words)) -}}
+    {{- fail (printf "sozu.hardening.hsts.%s must be true or false, got %v (%s)" $key $value (kindOf $value)) -}}
+  {{- end -}}
+{{- end -}}
+{{- $maxAge := get $hsts "maxAge" -}}
+{{- if not (or (kindIs "invalid" $maxAge) (eq (toString $maxAge) "")) -}}
+  {{- $quoted := and (kindIs "string" $maxAge) (regexMatch "^[0-9]+$" (toString $maxAge)) -}}
+  {{- if not (or $quoted (kindIs "int" $maxAge) (kindIs "int64" $maxAge) (kindIs "float64" $maxAge)) -}}
+    {{- fail (printf "sozu.hardening.hsts.maxAge must be a whole number of seconds, got %v (%s)" $maxAge (kindOf $maxAge)) -}}
+  {{- end -}}
+  {{- /* As a float, which is how it is rendered: `int64` reads "010" as octal. */ -}}
+  {{- $seconds := float64 $maxAge -}}
+  {{- if ne $seconds (floor $seconds) -}}
+    {{- fail (printf "sozu.hardening.hsts.maxAge must be a whole number of seconds, got %v" $maxAge) -}}
+  {{- end -}}
+  {{- if lt $seconds 0.0 -}}
+    {{- fail (printf "sozu.hardening.hsts.maxAge must be at least 0, got %v — 0 makes browsers forget the policy" $maxAge) -}}
+  {{- end -}}
+  {{- if gt $seconds 4294967295.0 -}}
+    {{- fail (printf "sozu.hardening.hsts.maxAge is %v, past the u32 Sōzu parses it into — the config would fail to load and the proxy would not start" $maxAge) -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 The oldest Sōzu this chart's controller can drive. It sends every `Exact`
 path, every `Prefix` path but the root `/`, and every HTTPRoute
 `RegularExpression` path as `REGEX_PATH`, a rule kind Sōzu added in 2.3.4;
@@ -433,10 +483,13 @@ values: `helm upgrade --reuse-values` replays the previous release's values over
 the new chart and does not pick up keys the chart has since added, so an existing
 user upgrading into this feature arrives with `sozu.drain` absent. Reading it
 blind is a nil dereference and a Go template trace; defaulting makes that upgrade
-simply work.
+simply work. The delay is defaulted on presence, because `default` would also
+replace an explicit 0, which asks for no wait at all. It is written in decimal
+through a float: `int` reads a quoted "010" as octal, and "08" as 0.
 */}}
 {{- define "sozu-gateway.drainDelay" -}}
-{{- (.Values.sozu.drain | default dict).delaySeconds | default 5 -}}
+{{- $drain := .Values.sozu.drain | default dict -}}
+{{- if and (hasKey $drain "delaySeconds") (not (kindIs "invalid" $drain.delaySeconds)) -}}{{ printf "%.0f" (float64 $drain.delaySeconds) }}{{- else -}}5{{- end -}}
 {{- end -}}
 
 {{- define "sozu-gateway.drainGrace" -}}
@@ -462,6 +515,12 @@ number the user never wrote.
 */}}
 {{- define "sozu-gateway.validateDrain" -}}
 {{- $drain := .Values.sozu.drain | default dict -}}
+{{- /* `drainEnabled` is compared with "true", so any other value, "yes"
+     included, would drop the hook in silence. Those that ask for that, quoted
+     or not, are accepted. */ -}}
+{{- if and (hasKey $drain "enabled") (ne (toString $drain.enabled) "true") (not (has (lower (toString $drain.enabled)) (list "false" "no" "off" "0" ""))) -}}
+  {{- fail (printf "sozu.drain.enabled must be true or false, got %v (%s)" $drain.enabled (kindOf $drain.enabled)) -}}
+{{- end -}}
 {{- range $key := list "delaySeconds" "gracePeriodSeconds" -}}
   {{- $value := get $drain $key -}}
   {{- /* Absent is fine — the defaults above cover it, which is what makes
@@ -473,10 +532,11 @@ number the user never wrote.
     {{- end -}}
   {{- end -}}
 {{- end -}}
-{{- $d := int (include "sozu-gateway.drainDelay" .) -}}
+{{- /* Compared as floats: `int` makes 0 of a delay too long for it. */ -}}
+{{- $d := include "sozu-gateway.drainDelay" . -}}
 {{- $g := int (include "sozu-gateway.drainGrace" .) -}}
-{{- if le $g $d -}}
-  {{- fail (printf "sozu.drain.gracePeriodSeconds (%d) must exceed sozu.drain.delaySeconds (%d), otherwise the kubelet SIGKILLs the proxy before it has begun draining" $g $d) -}}
+{{- if le (float64 $g) (float64 $d) -}}
+  {{- fail (printf "sozu.drain.gracePeriodSeconds (%d) must exceed sozu.drain.delaySeconds (%s), otherwise the kubelet SIGKILLs the proxy before it has begun draining" $g $d) -}}
 {{- end -}}
 {{- end -}}
 

@@ -281,7 +281,7 @@ sozu:
     # sending only once its own health check fails, often 10-30s, by which time
     # the listener is already closed — so new connections are refused rather than
     # served. Raise this to at least the load balancer's depool time if you
-    # depend on one.
+    # depend on one. 0 stops the proxy at once, without that cover.
     delaySeconds: 5
     # Ceiling for the whole sequence: the delay above, then draining whatever is
     # still in flight. Must stay above `delaySeconds`. When it expires the kubelet
@@ -367,6 +367,11 @@ sozu:
     # by browsers long after the mistake is fixed.
     hsts:
       enabled: false
+      # Seconds a browser remembers the policy. 0 withdraws it: keep `enabled`
+      # on with `maxAge: 0`, so that each browser forgets the policy on its next
+      # HTTPS visit. Turning `enabled` off only stops sending the header, and
+      # browsers keep what they learnt until it expires. Null leaves Sōzu's
+      # default, one year.
       maxAge: 31536000
       includeSubdomains: false
       preload: false
