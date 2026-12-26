@@ -4,6 +4,34 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## Controller logs lose their colour codes, and can be JSON
+
+The controller used to colour its log lines whatever stdout was, so container
+logs carried terminal escape sequences around the timestamp, the level and the
+field names. It now colours them only when stdout is a terminal; a log pipeline
+whose pattern matches or strips those sequences should be checked against lines
+without them. The text is otherwise the same, but for the warning "sozu still
+routes this key for another cluster; removed the stored route", which now names
+Sōzu's reply `answer=` where it only appended it.
+
+`controller.logFormat: json` (`--log-format`, `SOZU_GW_LOG_FORMAT`; `text` by
+default) writes one JSON object per line instead, with `timestamp`, `level` and
+`target`, and the message and each structured field as keys of `fields`:
+
+```json
+{"timestamp":"…","level":"WARN","fields":{"message":"…","namespace":"…"},"target":"sozu_gw_controller"}
+```
+
+It applies to the controller, the provisioner and the Gateway instances it
+creates. Three things stay as they are: Sōzu's container keeps its own log
+format; an error that stops the controller is printed on stderr as plain text;
+and so is, on stdout, the rare error of the Sōzu client library about a reply it
+cannot read (too large or undecodable), which has a logger of its own. A
+pipeline must therefore tolerate a line that is not JSON on either stream. A
+`helm upgrade --reuse-values` from an older release renders `text`.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The

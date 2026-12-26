@@ -882,7 +882,9 @@ impl SozuAgent {
                         (applied, requests.len()),
                     )? {
                         Eviction::Removed => {
-                            warn!(message = %response.message, "sozu still routes this key for another cluster; removed the stored route");
+                            // Not `message = …`: the text is recorded under that name
+                            // already, and a JSON line would carry the key twice.
+                            warn!(answer = %response.message, "sozu still routes this key for another cluster; removed the stored route");
                         }
                         Eviction::Nothing => {}
                         Eviction::Left => progress.unproven(applied),
