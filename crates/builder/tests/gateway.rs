@@ -2865,6 +2865,69 @@ fn listener_port_mismatch_is_reported_and_not_programmed() {
     assert_eq!(p.accepted_reason, "NotAllowedByListeners");
 }
 
+/// A table with a single HTTP-family protocol, which only a controller run
+/// without the chart can be given: a Gateway with a listener of each keeps the
+/// one it can serve, and the other says why it is not.
+#[test]
+fn a_gateway_keeps_the_listener_whose_protocol_is_exposed() {
+    let http = json!({ "name": "http", "protocol": "HTTP", "port": 80 });
+    let https = https_listener("https", 443, Some("app.example.com"));
+    let build_on = |cfg: &BuildConfig, route: HttpRoute| {
+        build_https(
+            cfg,
+            vec![http.clone(), https.clone()],
+            route,
+            vec![],
+            CERT_A,
+        )
+    };
+    for (missing, (refused, protocol, port), served) in [
+        (ExposedProtocol::Https, ("https", "HTTPS", 443), "http"),
+        (ExposedProtocol::Http, ("http", "HTTP", 80), "https"),
+    ] {
+        let mut cfg = BuildConfig::default();
+        cfg.exposure.retain(|e| e.protocol != missing);
+        let served_tls = served == "https";
+
+        // Attached to both listeners, the route is served by the exposed one.
+        let out = build_on(&cfg, route_to_web(false));
+        let gw = &out.gateways[0];
+        assert_eq!(
+            gw.problems,
+            vec![Problem::PortNotExposed {
+                listener: refused.to_string(),
+                declared: port,
+                protocol: protocol.to_string(),
+                exposed: vec![],
+            }]
+        );
+        for l in &gw.listeners {
+            let is_served = l.name == served;
+            assert_eq!(l.accepted, is_served, "{missing:?}: {}", l.name);
+            assert_eq!(l.programmed, is_served, "{missing:?}: {}", l.name);
+            assert_eq!(l.attached_routes, i32::from(is_served), "{}", l.name);
+            if !is_served {
+                assert_eq!(l.accepted_reason, "PortUnavailable");
+            }
+        }
+        assert!(out.routes[0].parents[0].accepted);
+        assert!(out.routes[0].parents[0].problems.is_empty());
+        let [frontend] = out.ir.frontends.as_slice() else {
+            panic!("{missing:?}: one frontend: {:?}", out.ir.frontends);
+        };
+        assert_eq!(frontend.tls, served_tls);
+        assert_eq!(out.ir.backends.len(), 2);
+        assert_eq!(out.ir.certificates.len(), usize::from(served_tls));
+
+        // Naming the refused listener alone, it is told so and serves nothing.
+        let out = build_on(&cfg, route_on_section(refused, &["app.example.com"]));
+        let parent = &out.routes[0].parents[0];
+        assert!(!parent.accepted, "{missing:?}");
+        assert_eq!(parent.accepted_reason, "NotAllowedByListeners");
+        assert!(out.ir.frontends.is_empty());
+    }
+}
+
 #[test]
 fn listener_on_the_advertised_port_is_programmed() {
     // The check compares against the *configured* advertised port, not a
