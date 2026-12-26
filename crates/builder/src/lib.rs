@@ -674,6 +674,25 @@ pub enum Problem {
     GrpcNeedsCleartextHttp2 {
         listener: String,
     },
+    /// A route parent reads `NotAllowedByListeners` because every listener of
+    /// `gateway` that would take the route is itself refused (`Accepted:
+    /// False`), each for the reason listed. Told on the route, whose owner may
+    /// not be allowed to read the Gateway and would otherwise look for the
+    /// cause in `allowedRoutes`. Listeners whose `allowedRoutes` shut the route
+    /// out are left out: for them the reason is exact. One report per parent,
+    /// however many listeners the Gateway declares, since each is an Event on
+    /// every route naming it. The problem is the route's, not the listeners':
+    /// [`Problem::listener`] is `None`.
+    ListenersNotAccepted {
+        /// `namespace/name`.
+        gateway: String,
+        listeners: Vec<RefusedListener>,
+        /// The reason of the Gateway's own `Accepted: False` when it is
+        /// rejected whole, its listeners then reading only `Invalid`. The
+        /// reason alone: the detail names objects the Gateway refers to, which
+        /// are no business of the route's owner.
+        gateway_rejection: Option<&'static str>,
+    },
     /// A listener declares a `(port, protocol)` pair this gateway does not
     /// expose. The port is the client-visible one — the Service's port, not the
     /// pod bind — and only the exposed set can carry traffic, because the
@@ -1095,6 +1114,7 @@ impl Problem {
             Problem::BackendTlsPolicyUnsupported { .. } => "BackendTlsPolicyUnsupported",
             Problem::UnsupportedGrpcAppProtocol { .. } => "UnsupportedAppProtocol",
             Problem::GrpcNeedsCleartextHttp2 { .. } => "GrpcNeedsCleartextHttp2",
+            Problem::ListenersNotAccepted { .. } => "ListenersNotAccepted",
             Problem::PortNotExposed { .. } => "PortNotExposed",
             Problem::ListenerPortNotOwned { .. } => "ListenerPortNotOwned",
             Problem::L4RouteConflict { .. } => "L4RouteConflict",
@@ -1215,6 +1235,14 @@ pub struct ClaimedName {
     pub owner_kind: &'static str,
     /// `namespace/name`.
     pub owner: String,
+}
+
+/// One listener not accepted ([`Problem::ListenersNotAccepted`]).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct RefusedListener {
+    pub name: String,
+    /// The reason of its `Accepted: False` condition.
+    pub reason: &'static str,
 }
 
 /// The most a [`Problem::CertificateNameClaimed`] message takes, in bytes.
@@ -1505,6 +1533,36 @@ impl std::fmt::Display for Unbounded<'_> {
                  cleartext HTTP/2 by prior knowledge on it (chart value sozu.h2cPriorKnowledge), \
                  which gRPC without TLS needs; GRPCRoutes are not admitted there"
             ),
+            Problem::ListenersNotAccepted {
+                gateway,
+                listeners,
+                gateway_rejection,
+            } => {
+                /// Listeners named at most, the others counted: as many as fit
+                /// the budget at their longest.
+                const SHOWN: usize = 2;
+                let shown: Vec<String> = listeners
+                    .iter()
+                    .take(SHOWN)
+                    .map(|l| format!("{:?} ({})", clip(&l.name, MESSAGE_PIECE), l.reason))
+                    .collect();
+                write!(
+                    f,
+                    "no listener of Gateway {} this route could bind to is accepted: {}",
+                    clip(gateway, MESSAGE_PIECE),
+                    shown.join(", ")
+                )?;
+                if listeners.len() > SHOWN {
+                    write!(f, " and {} more", listeners.len() - SHOWN)?;
+                }
+                match gateway_rejection {
+                    Some(reason) => write!(
+                        f,
+                        "; that Gateway is itself rejected ({reason}), and its status says why"
+                    ),
+                    None => f.write_str("; the status of that Gateway says why"),
+                }
+            }
             Problem::PortNotExposed {
                 listener,
                 declared,

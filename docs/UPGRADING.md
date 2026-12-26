@@ -4,6 +4,23 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## A route names the refused listeners it targets
+
+A route whose parentRef only reaches listeners that are themselves refused (a
+port `exposure` does not advertise, a hostname Sōzu cannot parse, client
+certificates asked for, a rejected Gateway) read `Accepted: False` /
+`NotAllowedByListeners` with no cause, as if `allowedRoutes` shut it out. The
+condition's message now names those listeners with the reason of each, plus the
+Gateway's own reason when it is rejected whole, and the route gets a
+`ListenersNotAccepted` Warning Event.
+
+Nothing to do: the condition's status and reason are unchanged, and so is what
+is served. On the first reconcile after the upgrade, expect one status write
+per such route and one Event per parent. The message shows the Gateway's name
+(with its reason if it is rejected), the names of up to two of its listeners and
+their reasons to whoever can read the route, and only for listeners whose
+`allowedRoutes` admit it.
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The

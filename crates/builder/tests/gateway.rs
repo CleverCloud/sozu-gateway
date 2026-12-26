@@ -11,7 +11,8 @@ use k8s_openapi::ByteString;
 use serde_json::json;
 
 use sozu_gw_builder::{
-    build, AddressType, BuildConfig, ExposedPort, ExposedProtocol, Inputs, Problem, RetryGap,
+    build, AddressType, BuildConfig, BuildOutput, ExposedPort, ExposedProtocol, Inputs, Problem,
+    RetryGap,
 };
 use sozu_gw_gateway_api::{Gateway, GatewayClass, HttpRoute, TcpRoute, UdpRoute};
 use sozu_gw_ir as ir;
@@ -2865,6 +2866,176 @@ fn listener_port_mismatch_is_reported_and_not_programmed() {
     assert_eq!(p.accepted_reason, "NotAllowedByListeners");
 }
 
+/// What the build tells one parent of the named route, as the status prints it.
+fn parent_messages(out: &BuildOutput, route: &str) -> Vec<String> {
+    let route = out.routes.iter().find(|r| r.name == route).unwrap();
+    assert_eq!(
+        route.parents[0].accepted_reason, "NotAllowedByListeners",
+        "{route:?}"
+    );
+    route.parents[0]
+        .problems
+        .iter()
+        .map(|p| p.to_string())
+        .collect()
+}
+
+/// `NotAllowedByListeners` alone sends the owner of a route to
+/// `allowedRoutes`. When what stands in the way is a listener refused for a
+/// reason of its own, on a Gateway that owner may not be allowed to read, the
+/// route names the listener and the reason.
+#[test]
+fn a_route_is_told_why_the_listeners_it_targets_are_refused() {
+    let gw: Gateway = from_json(json!({
+        "metadata": { "name": "gw", "namespace": "infra" },
+        "spec": { "gatewayClassName": "sozu", "listeners": [
+            { "name": "http", "protocol": "HTTP", "port": 80 },
+            { "name": "web-alt", "protocol": "HTTP", "port": 8081,
+              "allowedRoutes": { "namespaces": { "from": "All" } } },
+            { "name": "bad-name", "protocol": "HTTP", "port": 80,
+              "hostname": "xn--a.example.com",
+              "allowedRoutes": { "namespaces": { "from": "All" } } },
+            { "name": "private-alt", "protocol": "HTTP", "port": 8082 }
+        ]}
+    }));
+    let route = |name: &str, section: Option<&str>| -> HttpRoute {
+        from_json(json!({
+            "metadata": { "name": name, "namespace": "demo" },
+            "spec": {
+                "parentRefs": [{ "name": "gw", "namespace": "infra", "sectionName": section }],
+                "rules": [{ "backendRefs": [{ "name": "web", "port": 80 }] }]
+            }
+        }))
+    };
+    let inputs = Inputs {
+        gateway_classes: arcs(vec![gateway_class("sozu.io/gateway-controller")]),
+        gateways: arcs(vec![gw]),
+        http_routes: arcs(vec![
+            route("one", Some("web-alt")),
+            route("whole", None),
+            route("open", Some("http")),
+            route("both", Some("private-alt")),
+        ]),
+        services: arcs(vec![web_service()]),
+        endpointslices: arcs(vec![web_slice()]),
+        ..Default::default()
+    };
+    let out = build(&BuildConfig::default(), &inputs);
+
+    let one = parent_messages(&out, "one");
+    assert_eq!(
+        one,
+        [
+            "no listener of Gateway infra/gw this route could bind to is accepted: \
+          \"web-alt\" (PortUnavailable); the status of that Gateway says why"
+        ]
+    );
+    // Without a sectionName, one report names every refused listener that
+    // would take the route, and not the accepted one that would not.
+    let whole = parent_messages(&out, "whole");
+    assert_eq!(whole.len(), 1, "{whole:?}");
+    assert!(
+        whole[0].contains("\"web-alt\" (PortUnavailable), \"bad-name\" (UnsupportedValue);"),
+        "{whole:?}"
+    );
+    // A namespace the listener does not admit is what the reason says it is,
+    // on an accepted listener and on a refused one alike.
+    for name in ["open", "both"] {
+        let messages = parent_messages(&out, name);
+        assert!(messages.is_empty(), "{name}: {messages:?}");
+    }
+    assert!(out.ir.frontends.is_empty());
+}
+
+#[test]
+fn a_route_with_an_accepted_listener_is_not_told_about_a_refused_one() {
+    let mut gw = http_gateway();
+    let mut refused = gw.spec.listeners[0].clone();
+    refused.name = "web-alt".into();
+    refused.port = 8081;
+    gw.spec.listeners.push(refused);
+    let inputs = Inputs {
+        gateways: arcs(vec![gw]),
+        ..inputs_with(route_to_web(false))
+    };
+    let parent = &build(&BuildConfig::default(), &inputs).routes[0].parents[0];
+    assert!(parent.accepted);
+    assert!(parent.problems.is_empty(), "{:?}", parent.problems);
+}
+
+/// The listeners of a rejected Gateway only read `Invalid`: the cause is the
+/// Gateway's own reason, so the route is told that one too, but never what the
+/// Gateway references.
+#[test]
+fn a_route_is_told_why_the_gateway_it_targets_is_rejected() {
+    for (spec, reason) in [
+        (
+            json!({ "infrastructure": { "parametersRef":
+                { "group": "", "kind": "ConfigMap", "name": "private-params" } } }),
+            "InvalidParameters",
+        ),
+        (
+            json!({ "addresses": [{ "type": "NamedAddress", "value": "private-params" }] }),
+            "UnsupportedAddress",
+        ),
+    ] {
+        let mut gw = serde_json::to_value(http_gateway()).unwrap();
+        gw["spec"]
+            .as_object_mut()
+            .unwrap()
+            .extend(spec.as_object().unwrap().clone());
+        let inputs = Inputs {
+            gateways: arcs(vec![from_json(gw)]),
+            ..inputs_with(route_to_web(false))
+        };
+        let messages = parent_messages(&build(&BuildConfig::default(), &inputs), "route");
+        assert_eq!(
+            messages,
+            [format!(
+                "no listener of Gateway demo/gw this route could bind to is accepted: \
+                 \"http\" (Invalid); that Gateway is itself rejected ({reason}), and its \
+                 status says why"
+            )]
+        );
+    }
+}
+
+/// The report is an Event note, refused past 1 kB, and one per parent however
+/// many listeners a Gateway declares.
+#[test]
+fn many_refused_listeners_make_one_bounded_report() {
+    let listeners: Vec<_> = (0..64)
+        .map(|i| {
+            json!({ "name": format!("l{i}-{}", "x".repeat(249)), "protocol": "HTTP",
+                "port": 9000 + i })
+        })
+        .collect();
+    let mut gw = http_gateway();
+    gw.metadata.name = Some("g".repeat(253));
+    gw.spec.listeners = from_json(json!(listeners));
+    let mut rejected = gw.clone();
+    rejected.spec.addresses = Some(from_json(json!([{ "type": "Other", "value": "x" }])));
+    for (gw, tail) in [
+        (gw, " and 62 more; the status of that Gateway says why"),
+        (
+            rejected,
+            " and 62 more; that Gateway is itself rejected (UnsupportedAddress), \
+             and its status says why",
+        ),
+    ] {
+        let mut route = route_to_web(false);
+        route.spec.parent_refs.as_mut().unwrap()[0].name = "g".repeat(253);
+        let inputs = Inputs {
+            gateways: arcs(vec![gw]),
+            ..inputs_with(route)
+        };
+        let messages = parent_messages(&build(&BuildConfig::default(), &inputs), "route");
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(messages[0].len() <= 900, "{} bytes", messages[0].len());
+        assert!(messages[0].ends_with(tail), "{messages:?}");
+    }
+}
+
 #[test]
 fn listener_on_the_advertised_port_is_programmed() {
     // The check compares against the *configured* advertised port, not a
@@ -4246,6 +4417,13 @@ fn an_unexposed_l4_listener_port_is_refused() {
         .any(|p| matches!(p, Problem::PortNotExposed { declared: 9999, .. })));
     // The listener still declares which kind it would have served.
     assert_eq!(l.supported_kinds, ["TCPRoute"]);
+    // And the route targeting it is told what refuses it.
+    let messages = parent_messages(&out, "db");
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(
+        messages[0].contains("\"postgres\" (PortUnavailable)"),
+        "{messages:?}"
+    );
 }
 
 /// A layer-4 socket carries exactly one route and has no hostname to
