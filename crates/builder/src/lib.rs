@@ -541,13 +541,12 @@ pub enum Problem {
     /// (listener + host + path + method, joined with `;`), or that key but for
     /// the regex rule kind (`kind_twin`), with a different match or effect.
     /// This route is dropped — never silently applied on top
-    /// — in favour of `winner` (a cluster id, or `"<redirect>"` for a
-    /// frontend that answers a redirect). Applies to Ingress and Gateway API
-    /// routes alike.
+    /// — in favour of `winner`, the object that holds the key. Applies to
+    /// Ingress and Gateway API routes alike.
     RouteCollision {
         hostname: String,
         path: String,
-        winner: String,
+        winner: RouteHolder,
         /// `true` when the dropped match is *not* the winner's match — it
         /// covers other requests and only Sōzu's `;`-joined key spelling
         /// merges the two (a regex `/x;GET` against `/x` restricted to `GET`),
@@ -1217,6 +1216,33 @@ pub struct ClaimedName {
     pub owner: String,
 }
 
+/// The object holding a contested route key ([`Problem::RouteCollision`]).
+///
+/// Its fields identify it fully, for the controller's own log. What the losing
+/// object's tenant reads (conditions, Events) is the `Display` form: the kind
+/// and `namespace/name` within one namespace, and only the kind of an object
+/// in another one, whose names are not that tenant's to learn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RouteHolder {
+    /// `Ingress`, `HTTPRoute` or `GRPCRoute`.
+    pub kind: &'static str,
+    /// `namespace/name`. Boxed: a wider variant would cost `Problem` its
+    /// niche, as [`Problem::HeaderMatchOutranksRoute`] explains.
+    pub object: Box<str>,
+    /// Whether it lives in another namespace than the object that lost.
+    pub foreign: bool,
+}
+
+impl std::fmt::Display for RouteHolder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.foreign {
+            write!(f, "another namespace's {}", self.kind)
+        } else {
+            write!(f, "{} {}", self.kind, self.object)
+        }
+    }
+}
+
 /// The most a [`Problem::CertificateNameClaimed`] message takes, in bytes.
 ///
 /// The message is an Event note, which the apiserver refuses past 1 kB
@@ -1319,6 +1345,18 @@ const EVENT_NOTE_BUDGET: usize = CLAIMED_NAMES_MESSAGE_BUDGET;
 /// (a match, a hostname, a route's `Kind namespace/name`).
 const MESSAGE_PIECE: usize = 200;
 
+/// A [`Problem::RouteCollision`] message: `before`, the contested host and
+/// path, then `after`, which names the holder. The path takes what the rest
+/// leaves of [`EVENT_NOTE_BUDGET`], never less than a [`MESSAGE_PIECE`]: a long
+/// one cannot push the holder out, and two paths of one object are not cut to
+/// one text, hence one Event, any sooner than the budget requires.
+fn collision_message(before: &str, hostname: &str, path: &str, after: &str) -> String {
+    let hostname = clip(hostname, MESSAGE_PIECE);
+    let room = EVENT_NOTE_BUDGET.saturating_sub(before.len() + hostname.len() + after.len());
+    let path = clip(path, room.max(MESSAGE_PIECE));
+    format!("{before}{hostname}{path}{after}")
+}
+
 /// Human one-liner carrying the *detail* (which Secret, which Service, which
 /// port) — what status condition messages and Events show to users, so they
 /// can self-diagnose without controller log access — within
@@ -1391,34 +1429,44 @@ impl std::fmt::Display for Unbounded<'_> {
                 winner,
                 kind_twin: true,
                 ..
-            } => write!(
-                f,
-                "the match on host+path {hostname}{path} spells the route key of the frontend \
-                 of {winner} in the other regex kind (one read against the request path alone, \
-                 the other against the target with its query); Sōzu would hold both and rank \
-                 them by the order it added them where both match, so this match was dropped"
-            ),
+            } => f.write_str(&collision_message(
+                "the match on host+path ",
+                hostname,
+                path,
+                &format!(
+                    " spells the route key of the frontend \
+                     of {winner} in the other regex kind (one read against the request path alone, \
+                     the other against the target with its query); Sōzu would hold both and rank \
+                     them by the order it added them where both match, so this match was dropped"
+                ),
+            )),
             Problem::RouteCollision {
                 hostname,
                 path,
                 winner,
                 key_only: false,
                 ..
-            } => write!(
-                f,
-                "host+path {hostname}{path} is already served by {winner}; this route was dropped"
-            ),
+            } => f.write_str(&collision_message(
+                "host+path ",
+                hostname,
+                path,
+                &format!(" is already served by {winner}; this route was dropped"),
+            )),
             Problem::RouteCollision {
                 hostname,
                 path,
                 winner,
                 key_only: true,
                 ..
-            } => write!(
-                f,
-                "the match on host+path {hostname}{path} shares Sōzu's route key with the \
-                 frontend of {winner} and was dropped"
-            ),
+            } => f.write_str(&collision_message(
+                "the match on host+path ",
+                hostname,
+                path,
+                &format!(
+                    " shares Sōzu's route key with the \
+                     frontend of {winner} and was dropped"
+                ),
+            )),
             Problem::InvalidPathRegex { path, reason } => write!(
                 f,
                 "path {path:?} is not a regular expression Sōzu can compile ({reason}); no \
@@ -3261,7 +3309,7 @@ fn resolve_frontend_collisions(
     }
 
     // Resolve all candidates against the final winner. Events must name the
-    // actual winning backend.
+    // object that actually holds the key.
     let mut collisions = Vec::new();
     let mut folded = Vec::new();
     for (_, sf) in frontends {
@@ -3273,11 +3321,11 @@ fn resolve_frontend_collisions(
         // A *different* match that only shares Sōzu's key spelling is always
         // reported, even within one object: it is not served.
         let same_match = same_match(winner, &sf.frontend);
+        let holder = owner_ident(&kept[index].source);
+        let loser = owner_ident(&sf.source);
         let same_effect =
             winner.cluster_id == sf.frontend.cluster_id && winner.filters == sf.frontend.filters;
-        if same_match
-            && (owner_ident(&kept[index].source) == owner_ident(&sf.source) || same_effect)
-        {
+        if same_match && (holder == loser || same_effect) {
             // The kept frontend itself, and a repeat from its own source, add
             // nothing; a same-object repeat with another effect is shadowed by
             // emission order and serves nothing.
@@ -3291,12 +3339,10 @@ fn resolve_frontend_collisions(
             Problem::RouteCollision {
                 hostname: sf.frontend.hostname.clone(),
                 path: path_value(&sf.frontend.path).to_string(),
-                // A redirect frontend answers on that key whatever cluster
-                // it carries (an Ingress's HTTPS redirect, a backendRef's
-                // RequestRedirect): Sōzu never reaches the cluster.
-                winner: match (&winner.filters.redirect, &winner.cluster_id) {
-                    (None, Some(cluster_id)) => cluster_id.clone(),
-                    _ => "<redirect>".to_string(),
+                winner: RouteHolder {
+                    kind: owner_kind(&holder),
+                    foreign: holder.1 != loser.1,
+                    object: format!("{}/{}", holder.1, holder.2).into(),
                 },
                 key_only: !same_match,
                 // Contested as one key, held by Sōzu as two: the keys differ
@@ -6112,7 +6158,7 @@ mod http_route_collisions {
             assert_eq!(collisions.len(), 1);
             assert_eq!(collisions[0].0, loser);
             assert!(
-                matches!(&collisions[0].1, Problem::RouteCollision { winner, .. } if winner == older)
+                matches!(&collisions[0].1, Problem::RouteCollision { winner, .. } if &*winner.object == "demo/older")
             );
         }
     }
@@ -6140,7 +6186,8 @@ mod http_route_collisions {
         assert_eq!(collisions.len(), 2);
         assert!(collisions.iter().all(|(source, problem)| {
             matches!(source, FrontendSource::Route { .. })
-                && matches!(problem, Problem::RouteCollision { winner, .. } if winner == "middle")
+                && matches!(problem, Problem::RouteCollision { winner, .. }
+                    if winner.to_string() == "Ingress demo/ingress")
         }));
     }
 

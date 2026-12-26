@@ -454,7 +454,7 @@ its backendRef looked up, for `ResolvedRefs`, but gets no cluster. Filters on on
 among several are reported with the split, which `ResolvedRefs` alone tells. A `RequestRedirect`
 rule has no `backendRef` (the API forbids it), so it becomes a **cluster-less frontend** — hence `ir::Frontend::cluster_id` is
 `Option<String>`; one on a backendRef keeps that backend's cluster, which Sōzu never reaches
-(a `RouteCollision` it wins names `<redirect>`). Sōzu answers a redirect before it copies the
+(a `RouteCollision` names the holding object, not that cluster). Sōzu answers a redirect before it copies the
 frontend's response edits, so a `ResponseHeaderModifier` beside one refuses the rule, whichever
 of the rule and its backendRef carries each (measured on 2.3.7, `redirect-response-headers_*`).
 **`URLRewrite.hostname` and `path.replaceFullPath` are wired**, as `rewrite_host` and

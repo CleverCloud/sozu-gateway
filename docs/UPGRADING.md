@@ -4,6 +4,30 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## A `RouteCollision` names the object that holds the route
+
+An Ingress, HTTPRoute or GRPCRoute that loses a host and path to an older
+object was told the cluster that serves it (`demo.web.80`), or `<redirect>`
+when the holder answers with a redirect. A team moving a TLS host from an
+Ingress to an HTTPRoute, the route applied first, thus read `already served by
+<redirect>`, with nothing to say the old Ingress was in the way.
+
+The message, in the Warning Event and in a route's `Accepted` condition, now
+gives the holder's kind and `namespace/name` when it lives in the loser's own
+namespace (`already served by Ingress demo/web`). For a holder in another
+namespace it says only that and the kind (`already served by another
+namespace's HTTPRoute`): the cluster shown before gave away that namespace and
+its Service. An operator finds the full identity in the controller's log,
+in the `winner` of the `RouteCollision`. A hostname over 200 bytes is cut in the
+message, and a long path to the room left, so the holder always shows.
+
+Which object wins is unchanged, and so are the reasons. On the first reconcile
+after the upgrade, a route in collision gets one status write for the new
+text. Adjust anything that parses the old one. The IR and the shadow format
+are unchanged.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The
@@ -408,9 +432,6 @@ kubectl get httproute -A -o json | jq -r '
   the redirect itself and never applies the response edits to it. It is now
   refused the same way when either filter is on the backendRef, the report
   naming it ("on backendRef …", or "across the rule and backendRef …").
-- **A route that loses a key to a redirect** reads `<redirect>` as the
-  winner of its `RouteCollision`, also when that redirect carries a cluster
-  (an Ingress's HTTPS redirect used to be named by its cluster).
 - **Unchanged:** `RequestMirror` and `ExtensionRef` on a backendRef are still
   reported and the rule served without them, as on a rule, and so is a
   `URLRewrite` `ReplacePrefixMatch`. A rule with several backendRefs is still
