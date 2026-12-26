@@ -1485,7 +1485,9 @@ fn route_parents(
                         .iter()
                         .copied()
                         .filter(|problem| match problem {
-                            Problem::L4RouteConflict { .. } => true,
+                            Problem::L4RouteConflict { .. } | Problem::RouteKindConflict { .. } => {
+                                true
+                            }
                             Problem::RetryUnsupported { gap } => !gap.skips_rule(),
                             _ => false,
                         })
@@ -2617,6 +2619,32 @@ mod tests {
                 status_for_section(&parents, "dedicated").conditions[0]["message"],
                 "Route accepted by sozu-gateway"
             );
+        }
+    }
+
+    /// A route kept off one listener by an older route of the other kind, and
+    /// served on another, is accepted and says in that condition which
+    /// listener it lost and to whom.
+    #[test]
+    fn a_kind_conflict_on_one_listener_stays_in_the_accepted_message() {
+        let mut partial = parent(None, true);
+        partial.problems.push(Problem::RouteKindConflict {
+            listener: "https".into(),
+            hostname: "app.example.com".into(),
+            winner: "GRPCRoute demo/echo".into(),
+        });
+        let parents = route_parents(
+            "sozu.io/gateway-controller",
+            &route(vec![partial]),
+            &[],
+            Some(3),
+            &GatewayScope::default(),
+        );
+        let accepted = typed(&parents[0].conditions[0]);
+        assert_eq!(accepted.status, "True");
+        assert_eq!(accepted.reason, "Accepted");
+        for piece in ["GRPCRoute demo/echo", "listener https", "app.example.com"] {
+            assert!(accepted.message.contains(piece), "{}", accepted.message);
         }
     }
 
