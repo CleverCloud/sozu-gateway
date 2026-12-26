@@ -184,7 +184,9 @@ rbac:
   # read): a LoadBalancer's ingress IPs or hostnames, a ClusterIP's cluster IPs,
   # nothing for a NodePort. While a LoadBalancer has no address yet, its
   # Gateways read Programmed=False / AddressNotAssigned; routing is not held
-  # back. Gateways under gatewayProvisioning get their own Service's address.
+  # back. Gateways under gatewayProvisioning get their own Service's address,
+  # and read Programmed=False / NoResources while the provisioner cannot create
+  # their instance (it is granted gateways/status for that alone).
   #
   # What "degraded status" means, spelled out: this switch covers EVERY route
   # kind, not just HTTPRoute. With it off, a route that this controller refuses

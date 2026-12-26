@@ -1067,7 +1067,9 @@ async fn run_provisioner(
     let config: provision::ProvisionConfig =
         serde_json::from_slice(&std::fs::read(path).context("read the provisioning template")?)
             .context("parse the provisioning template")?;
-    let provisioner = provision::Provisioner::new(ops_client, config).await?;
+    let provisioner = provision::Provisioner::new(ops_client, config)
+        .await?
+        .with_status_writes(args.gateway_status_writes);
     let (tx, mut rx) = mpsc::channel(64);
     let (gateways, writer) = reflector::store();
     spawn_watch(
