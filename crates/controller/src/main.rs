@@ -139,7 +139,8 @@ struct Args {
     /// `.status.addresses` of the Gateways this instance programs, while
     /// Gateway status writes are on, and into managed Ingresses' `.status`,
     /// while Ingress status writes are on (`ingresses/status` RBAC, Helm
-    /// `rbac.allowStatusWrites`). Unset = publish no address anywhere.
+    /// `rbac.allowStatusWrites`). An address the Service loses is withdrawn
+    /// from both. Unset = publish no address anywhere.
     #[arg(long, env = "SOZU_GW_PUBLISH_SERVICE")]
     publish_service: Option<String>,
     /// Bind address for the health endpoints (`/healthz`, `/readyz`).
@@ -1152,6 +1153,7 @@ async fn reconcile(
     agent: &SozuAgentHandle,
     shadow: &mut shadow::Shadow,
     problem_events: &mut events::ProblemEvents,
+    ingress_publications: &mut status::IngressPublications,
     referenced_services: &RwLock<BTreeSet<String>>,
     exposure: &[ExposedPort],
 ) -> Result<()> {
@@ -1368,7 +1370,7 @@ async fn reconcile(
         .map(|s| status::lb_points(s))
         .unwrap_or_default();
     if args.gateway_scope.is_default() && args.ingress_status_writes {
-        status::write_ingress_status(client, &out.results, &lb_points).await;
+        status::write_ingress_status(client, &out.results, &lb_points, ingress_publications).await;
     }
 
     Ok(())
@@ -1839,6 +1841,8 @@ async fn main() -> Result<()> {
 
     // Event publisher for reported problems, with its diff baseline.
     let mut problem_events = events::ProblemEvents::new(ops_client.clone());
+    // What was published into Ingress statuses, to withdraw it from there.
+    let mut ingress_publications = status::IngressPublications::default();
 
     // Initial reconcile (full apply). Readiness latches once this succeeds.
     let started = std::time::Instant::now();
@@ -1849,6 +1853,7 @@ async fn main() -> Result<()> {
         &agent,
         &mut shadow,
         &mut problem_events,
+        &mut ingress_publications,
         &referenced_services,
         &exposure,
     )
@@ -2010,6 +2015,7 @@ async fn main() -> Result<()> {
             &agent,
             &mut shadow,
             &mut problem_events,
+            &mut ingress_publications,
             &referenced_services,
             &exposure,
         )
