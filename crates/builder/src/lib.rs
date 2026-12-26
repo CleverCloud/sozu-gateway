@@ -2670,6 +2670,12 @@ fn slice_port<'s>(ports: &'s [EndpointPort], svc_port: &ServicePort) -> Option<&
 /// Non-fatal findings (an ignored FQDN slice) are appended to `problems`;
 /// the `Err` variant is reserved for failures that leave nothing to program.
 /// The addresses are sorted and free of duplicates.
+///
+/// They are the port's ready endpoints or, when it has none, the terminating
+/// ones that still serve, as kube-proxy picks them: the last pods of a Service
+/// stay reachable until they stop passing their readiness probe, instead of
+/// from the moment they are deleted. Whoever says "ready endpoints" of what
+/// this returns means both.
 pub(crate) fn resolve_backends(
     index: &Index,
     namespace: &str,
@@ -2680,6 +2686,9 @@ pub(crate) fn resolve_backends(
     let (svc_port, cluster_id) = service_port(index, namespace, service, port_ref)?;
 
     let mut addrs = Vec::new();
+    // Used only when no slice has a ready endpoint for the port, so it cannot
+    // be settled slice by slice.
+    let mut draining = Vec::new();
     if let Some(slices) = index
         .slices
         .get(&(namespace.to_string(), service.to_string()))
@@ -2711,24 +2720,31 @@ pub(crate) fn resolve_backends(
             };
 
             for endpoint in slice.endpoints.iter().flatten() {
-                // Treat ready=None (unknown) as ready; exclude only ready=Some(false).
-                let ready = endpoint
-                    .conditions
-                    .as_ref()
-                    .and_then(|c| c.ready)
-                    .unwrap_or(true);
-                if !ready {
+                // The API reads an unset `ready` or `serving` as true, an unset
+                // `terminating` as false.
+                let conditions = endpoint.conditions.as_ref();
+                let ready = conditions.and_then(|c| c.ready).unwrap_or(true);
+                let serving = conditions.and_then(|c| c.serving).unwrap_or(true);
+                let terminating = conditions.and_then(|c| c.terminating).unwrap_or(false);
+                let usable = if ready {
+                    &mut addrs
+                } else if serving && terminating {
+                    &mut draining
+                } else {
                     continue;
-                }
+                };
                 for addr in &endpoint.addresses {
                     if let Ok(ip) = addr.parse::<IpAddr>() {
-                        addrs.push(SocketAddr::new(ip, pod_port));
+                        usable.push(SocketAddr::new(ip, pod_port));
                     }
                 }
             }
         }
     }
 
+    if addrs.is_empty() {
+        addrs = draining;
+    }
     addrs.sort();
     addrs.dedup();
     Ok((cluster_id, svc_port.port, addrs))

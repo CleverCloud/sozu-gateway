@@ -199,6 +199,49 @@ fn grpc_route_at(
     route
 }
 
+/// Pods that are terminating but still serve are used when no pod is ready,
+/// by an HTTPRoute through the port's cluster and by a GRPCRoute through its
+/// own HTTP/2 one alike.
+#[test]
+fn http_and_grpc_routes_keep_the_last_draining_pods() {
+    let mut inputs = inputs(vec![grpc_route("calls", Some("https"), echo_rule("api"))]);
+    inputs.http_routes = arcs(vec![http_route(
+        "web",
+        "2026-01-01T00:00:00Z",
+        Some("http"),
+        None,
+    )]);
+    inputs.endpointslices = arcs(vec![from_json(json!({
+        "metadata": { "name": "api-1", "namespace": "demo",
+            "labels": { "kubernetes.io/service-name": "api" } },
+        "addressType": "IPv4",
+        "ports": [{ "name": "grpc", "port": 3000 }],
+        "endpoints": [{ "addresses": ["10.0.0.2"],
+            "conditions": { "ready": false, "serving": true, "terminating": true } }]
+    }))]);
+    let out = build(&BuildConfig::default(), &inputs);
+
+    let backends: BTreeMap<&str, String> = out
+        .ir
+        .backends
+        .iter()
+        .map(|b| (b.cluster_id.as_str(), b.address.to_string()))
+        .collect();
+    assert_eq!(
+        backends,
+        BTreeMap::from([
+            ("demo.api.8080", "10.0.0.2:3000".to_string()),
+            ("demo.api.8080.h2c", "10.0.0.2:3000".to_string()),
+        ])
+    );
+    for (kind, name) in [
+        (RouteKind::HttpRoute, "web"),
+        (RouteKind::GrpcRoute, "calls"),
+    ] {
+        assert_eq!(route(&out, kind, name).parents[0].problems, []);
+    }
+}
+
 const UNAVAILABLE: &str = "sozu-gateway.unavailable";
 
 #[test]
