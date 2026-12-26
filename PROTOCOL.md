@@ -94,7 +94,7 @@ Rust variant names (PascalCase; proto field names are snake_case):
 | `AddCertificate(AddCertificate)` | | load Secret cert onto :443 listener |
 | `ReplaceCertificate(ReplaceCertificate)` | | atomic cert rotation |
 | `RemoveCertificate(RemoveCertificate)` | by fingerprint | |
-| `LoadState(String)` / `SaveState(String)` | path | bootstrap/persist (optional) |
+| `LoadState(String)` / `SaveState(String)` | path | **never sent**: a saved state holds every certificate with its private key |
 | `ListFrontends(FrontendFilters)` / `QueryClusterById(String)` | | verification/queries |
 | `AddHttpListener`/`AddHttpsListener`/`ActivateListener` | | **not needed** when listeners are static in `config.toml` (see §8) |
 
@@ -428,7 +428,8 @@ Caveats (respect these):
   clusters/backends/listeners are deterministic (BTreeMap). **Sort the `Vec<Request>`** if
   we want stable logs/golden tests.
 - We still keep an in-memory shadow as the "last applied"; on (re)start we push the full
-  desired state (and may `LoadState`/`SaveState` to a file for crash recovery — TBD).
+  desired state, or diff from the shadow the controller persisted itself, private keys
+  stripped, when Sōzu did not restart (never a Sōzu `SaveState` file, which holds the keys).
 
 ---
 
@@ -473,9 +474,9 @@ Reproduce: `bash .scratch/run-probe.sh` (will be promoted into the `justfile`).
 
 1. **Listener ports / model**: static listeners on `:80`+`:443` in `config.toml`
    (recommended, verified) vs dynamic via socket. → defaulting to static.
-2. **State persistence on restart**: rely solely on the in-memory shadow + full re-push at
-   startup, or also `SaveState`/`LoadState` a file for fast crash recovery? → defaulting to
-   re-push; file persistence optional later.
+2. **State persistence on restart**: settled. The controller persists its own shadow, private
+   keys stripped, and re-pushes the full state when Sōzu restarted. `SaveState`/`LoadState` is
+   not used: the file would leave every private key at rest on the shared volume.
 3. **Regex path semantics** are now measured against a live Sōzu 2.1.0: rules are matched
    against the request target with the **query string still attached** (so `Equals("/foo")`
    does not match `/foo?page=2`), and regexes are **not anchored** (`/foo(/|$)` also matches

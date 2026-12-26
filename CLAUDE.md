@@ -178,7 +178,7 @@ then a no-op that still counts as a successful reconcile.
   generation** of the Sōzu it was applied to (command-socket identity + live worker PIDs) and is
   resumed **only if the Sōzu found at startup answers with the same socket identity**: a Sōzu that
   restarted while the controller was down recreated its socket, so the file is ignored and the full
-  state re-applied. (An emptiness probe via `save_state` cannot do this: with the static listeners
+  state re-applied. (An emptiness probe via `SaveState` cannot do this: with the static listeners
   a fresh Sōzu already dumps four records, so it never reads "empty".) Mid-life, a restart under a
   live controller is detected the same way (checked on every resync tick, pending reconnect, and
   post-apply reconnect); a changed **socket** resets the shadow, and the file with it, so the next

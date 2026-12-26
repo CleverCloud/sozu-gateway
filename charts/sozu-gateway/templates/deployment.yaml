@@ -246,9 +246,9 @@ spec:
           resources:
             {{- toYaml .Values.resources.controller | nindent 12 }}
       volumes:
-        # tmpfs, not node disk: this volume carries the command socket, the
-        # persisted shadow and Sōzu state dumps — material that must die with
-        # the pod instead of lingering on the node's filesystem.
+        # tmpfs, not node disk: this volume carries the command socket and
+        # the persisted shadow — material that must die with the pod instead of
+        # lingering on the node's filesystem.
         - name: sozu-run
           emptyDir:
             medium: Memory

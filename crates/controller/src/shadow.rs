@@ -15,7 +15,7 @@
 //! shadow is ignored: we start empty and re-apply everything. Any read or parse
 //! error falls back to empty too, because re-applying is always correct.
 //!
-//! An emptiness probe (`save_state` and "is the dump empty?") cannot do this
+//! An emptiness probe (`SaveState` and "is the dump empty?") cannot do this
 //! job: with the static HTTP/HTTPS listeners of this deployment a fresh Sōzu
 //! already dumps four listener records, so such a probe never reads "empty".
 
