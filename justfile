@@ -168,6 +168,14 @@ chart-lint:
     helm template {{HELM_RELEASE}} {{CHART}} | grep -A1 SOZU_GW_WATCH_TIMEOUT_SECS | grep -q '"60"'
     helm template {{HELM_RELEASE}} {{CHART}} --set controller.watchTimeoutSecs=0 | grep -A1 SOZU_GW_WATCH_TIMEOUT_SECS | grep -q '"0"'
     ! helm template {{HELM_RELEASE}} {{CHART}} --set controller.watchTimeoutSecs=null | grep -q SOZU_GW_WATCH_TIMEOUT_SECS
+    # The log format is text unless asked for, also when the key is absent (as
+    # --reuse-values from a pre-key release replays), and one the controller
+    # would refuse at startup must fail the render instead. The provisioner and
+    # its Gateway template are checked in test_gateway_instances.py.
+    helm template {{HELM_RELEASE}} {{CHART}} | grep -A1 SOZU_GW_LOG_FORMAT | grep -q '"text"'
+    helm template {{HELM_RELEASE}} {{CHART}} --set controller.logFormat=null | grep -A1 SOZU_GW_LOG_FORMAT | grep -q '"text"'
+    helm template {{HELM_RELEASE}} {{CHART}} --set controller.logFormat=json | grep -A1 SOZU_GW_LOG_FORMAT | grep -q '"json"'
+    helm template {{HELM_RELEASE}} {{CHART}} --set controller.logFormat=yaml 2>&1 | grep -q 'controller.logFormat must be "text" or "json", got yaml'
     # Health checks are off unless asked for, and the whole block is always
     # rendered from the chart's defaults — also when it is absent, as
     # --reuse-values from a release predating it replays values. A value the

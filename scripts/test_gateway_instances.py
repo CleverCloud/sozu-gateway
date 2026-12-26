@@ -207,6 +207,15 @@ class GatewayProvisioning(RenderedChart):
                 self.assertEqual(env(deployment).get("SOZU_GW_METRICS_PER_CLUSTER"),
                                  "true" if per_cluster else None)
 
+    def test_every_controller_process_logs_in_the_chosen_format(self):
+        for controller, expected in (({}, "text"), ({"logFormat": "json"}, "json")):
+            with self.subTest(expected=expected):
+                resources = self.render(gatewayProvisioning={"enabled": True}, controller=controller)
+                manager = select(resources, "Deployment", "sozu-provisioner")
+                for variables in (env(select(resources, "Deployment", "sozu")), env(manager, "provisioner"),
+                                  env(config(resources)["deployment"])):
+                    self.assertEqual(variables["SOZU_GW_LOG_FORMAT"], expected)
+
     def test_only_provisioner_has_namespaced_workload_permissions(self):
         resources = self.render(gatewayProvisioning={"enabled": True})
         roles = [r for r in resources if r["kind"] == "Role"]

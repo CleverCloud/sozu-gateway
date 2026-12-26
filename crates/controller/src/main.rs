@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::Hash;
+use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -310,6 +311,44 @@ struct Args {
         action = clap::ArgAction::Set
     )]
     sozu_h2c_prior_knowledge: bool,
+    /// How log lines are written on stdout: `text`, one human-readable line
+    /// per event, or `json`, one object per line whose `fields` hold the
+    /// message and each structured field under its own key. Verbosity stays
+    /// `RUST_LOG`'s. Two kinds of line are plain text in either format: an
+    /// error that stops the process, on stderr, and the Sōzu client library's
+    /// about a reply it cannot read, on stdout.
+    #[arg(
+        long,
+        env = "SOZU_GW_LOG_FORMAT",
+        value_enum,
+        default_value_t = LogFormat::Text
+    )]
+    log_format: LogFormat,
+}
+
+/// `--log-format`.
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+enum LogFormat {
+    Text,
+    Json,
+}
+
+/// Install the global log subscriber.
+fn init_logging(format: LogFormat) {
+    let mut logs = tracing_subscriber::fmt().with_env_filter(
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+    );
+    // Colours are for a person at a terminal; in a container log or a file
+    // they are escape sequences in the middle of the text. Only ever turned
+    // off here: turning them on would override `NO_COLOR`, which the
+    // subscriber's own default honours.
+    if !std::io::stdout().is_terminal() {
+        logs = logs.with_ansi(false);
+    }
+    match format {
+        LogFormat::Text => logs.init(),
+        LogFormat::Json => logs.json().init(),
+    }
 }
 
 /// `--default-health-check`.
@@ -1376,13 +1415,8 @@ async fn reconcile(
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
-
     let args = Args::parse();
+    init_logging(args.log_format);
     args.gateway_scope.validate().map_err(anyhow::Error::msg)?;
     validate_watch_timeout(args.watch_timeout_secs)?;
     validate_health_check_default(&health_check_default(&args))?;
