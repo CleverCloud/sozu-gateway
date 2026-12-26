@@ -79,6 +79,17 @@ pub enum ExposedProtocol {
     Tls,
 }
 
+impl ExposedProtocol {
+    /// The transport this protocol runs over, and so the kind of socket its
+    /// entry binds: UDP for `UDP`, TCP for everything else.
+    pub fn transport(self) -> ir::L4Protocol {
+        match self {
+            Self::Udp => ir::L4Protocol::Udp,
+            Self::Http | Self::Https | Self::Tcp | Self::Tls => ir::L4Protocol::Tcp,
+        }
+    }
+}
+
 /// One port this gateway exposes.
 ///
 /// The two ports are not interchangeable and both have to be written down.
@@ -103,8 +114,10 @@ pub struct ExposedPort {
     pub bind: u16,
     pub protocol: ExposedProtocol,
     /// The Service port's transport protocol. Carried so the chart's values and
-    /// this struct are the same shape; routing never reads it — `protocol` is
-    /// what decides where a listener attaches.
+    /// this struct are the same shape; nothing here reads it — `protocol` is
+    /// what decides where a listener attaches and which transport it binds
+    /// ([`ExposedProtocol::transport`]), and the chart refuses an entry whose
+    /// two fields disagree.
     #[serde(default)]
     pub transport: Option<String>,
     /// Namespace allowed to claim this port. `None` means shared, which is how
@@ -325,25 +338,31 @@ impl BuildConfig {
             .collect()
     }
 
-    /// Bind ports already taken by an exposed entry. A layer-4 route may not
+    /// Sockets already taken by an exposed entry: its bind port, on the
+    /// transport its protocol runs over. A layer-4 route may not
     /// land on one: it would resolve to an address Sōzu already listens on,
     /// `AddTcpListener` is rejected, and since the translation is
     /// all-or-nothing the whole reconcile fails with it.
-    pub fn reserved_binds(&self) -> BTreeSet<u16> {
-        self.exposure.iter().map(|e| e.bind).collect()
+    pub fn reserved_binds(&self) -> BTreeSet<(u16, ir::L4Protocol)> {
+        self.exposure
+            .iter()
+            .map(|e| (e.bind, e.protocol.transport()))
+            .collect()
     }
 
-    /// Pairs of entries that would land on the same bind address.
+    /// Pairs of entries that would land on the same socket.
     ///
     /// The check that matters is on `bind`, not on the advertised
     /// `(protocol, port)` key: two entries can differ in everything a user
     /// reads and still resolve to one socket. A TCP entry advertising 8080 does
     /// not collide with `(HTTP, 80)` on any key, yet both bind `0.0.0.0:8080`.
+    /// A TCP and a UDP entry on one number are two sockets, which Sōzu keeps as
+    /// two listeners, so DNS may bind 5353 over both.
     pub fn colliding_binds(&self) -> Vec<(&ExposedPort, &ExposedPort)> {
         let mut out = Vec::new();
         for (i, a) in self.exposure.iter().enumerate() {
             for b in self.exposure.iter().skip(i + 1) {
-                if a.bind == b.bind {
+                if a.bind == b.bind && a.protocol.transport() == b.protocol.transport() {
                     out.push((a, b));
                 }
             }

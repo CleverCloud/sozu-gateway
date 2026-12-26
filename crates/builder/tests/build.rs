@@ -1908,6 +1908,59 @@ fn colliding_binds_are_detected_on_the_bind_not_the_advertised_key() {
 }
 
 #[test]
+fn a_tcp_and_a_udp_entry_may_share_a_bind() {
+    // Sockets are per transport: DNS on 5353/TCP and 5353/UDP is two of them,
+    // and Sōzu keeps its UDP listeners apart from every TCP-carried one. An
+    // HTTPS entry holds the TCP side of its bind, so UDP beside it is free
+    // too, and a second TCP-carried entry is not.
+    let entry = |name: &str, port, bind, protocol| ExposedPort {
+        name: name.into(),
+        port,
+        bind,
+        protocol,
+        transport: None,
+        owner: None,
+    };
+    let mut cfg = BuildConfig {
+        exposure: vec![
+            entry("https", 443, 8443, ExposedProtocol::Https),
+            entry("quic", 443, 8443, ExposedProtocol::Udp),
+            entry("dns-tcp", 53, 5353, ExposedProtocol::Tcp),
+            entry("dns-udp", 53, 5353, ExposedProtocol::Udp),
+        ],
+        ..Default::default()
+    };
+    assert!(cfg.colliding_binds().is_empty());
+    assert_eq!(
+        cfg.reserved_binds(),
+        [
+            (5353, ir::L4Protocol::Tcp),
+            (5353, ir::L4Protocol::Udp),
+            (8443, ir::L4Protocol::Tcp),
+            (8443, ir::L4Protocol::Udp),
+        ]
+        .into_iter()
+        .collect()
+    );
+
+    // The transport is the one the protocol runs over, never the declared
+    // `transport`, which only names the Service port's: two UDP listeners
+    // clash whatever the table says there.
+    cfg.exposure.push(ExposedPort {
+        transport: Some("TCP".into()),
+        ..entry("dns-alt", 5300, 5353, ExposedProtocol::Udp)
+    });
+    cfg.exposure
+        .push(entry("tls", 8443, 8443, ExposedProtocol::Tls));
+    let clashes: Vec<_> = cfg
+        .colliding_binds()
+        .into_iter()
+        .map(|(a, b)| (a.name.as_str(), b.name.as_str()))
+        .collect();
+    assert_eq!(clashes, [("https", "tls"), ("dns-udp", "dns-alt")]);
+}
+
+#[test]
 fn the_chart_default_shape_is_collision_free() {
     let cfg = BuildConfig {
         exposure: vec![
@@ -1937,7 +1990,12 @@ fn the_chart_default_shape_is_collision_free() {
         Some(8443)
     );
     // A layer-4 route may not land on a bind an exposed entry already holds.
-    assert_eq!(cfg.reserved_binds(), [8080, 8443].into_iter().collect());
+    assert_eq!(
+        cfg.reserved_binds(),
+        [(8080, ir::L4Protocol::Tcp), (8443, ir::L4Protocol::Tcp)]
+            .into_iter()
+            .collect()
+    );
 }
 
 #[test]

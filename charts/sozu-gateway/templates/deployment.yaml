@@ -96,7 +96,7 @@ spec:
             {{- range .Values.exposure }}
             - name: {{ .name }}
               containerPort: {{ .bind }}
-              protocol: {{ .transport | default "TCP" }}
+              protocol: {{ include "sozu-gateway.exposureTransport" . }}
             {{- end }}
           readinessProbe:
             tcpSocket:

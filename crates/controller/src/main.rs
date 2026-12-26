@@ -102,7 +102,7 @@ struct Args {
     /// scalars any more: a gateway serving arbitrary layer-4 ports cannot
     /// encode them in a fixed pair.
     ///
-    /// `[{"name":"http","port":80,"bind":"0.0.0.0:8080","protocol":"HTTP"}]`
+    /// `[{"name":"http","port":80,"bind":8080,"protocol":"HTTP"}]`
     ///
     /// `port` is advertised (what a listener declares, what clients dial),
     /// `bind` is where Sōzu listens in the Pod, and `owner` — optional, layer-4
@@ -1397,9 +1397,10 @@ async fn main() -> Result<()> {
         anyhow::bail!("--exposure is empty: the gateway would serve nothing");
     }
     {
-        // Injectivity on `bind`, not on the advertised key: two entries can
-        // differ in everything a user reads and still resolve to one socket,
-        // and the second listener add would fail the whole reconcile.
+        // Injectivity on the socket (`bind` and its transport), not on the
+        // advertised key: two entries can differ in everything a user reads
+        // and still resolve to one socket, and the second listener add would
+        // fail the whole reconcile.
         let probe = BuildConfig {
             exposure: exposure.clone(),
             ..Default::default()
@@ -1407,10 +1408,14 @@ async fn main() -> Result<()> {
         let clashes = probe.colliding_binds();
         if let Some((a, b)) = clashes.first() {
             anyhow::bail!(
-                "exposure entries {:?} and {:?} both bind {} — one socket cannot serve two",
+                "exposure entries {:?} and {:?} both bind {} over {} — one socket cannot serve two",
                 a.name,
                 b.name,
-                a.bind
+                a.bind,
+                match a.protocol.transport() {
+                    sozu_gw_ir::L4Protocol::Tcp => "TCP",
+                    sozu_gw_ir::L4Protocol::Udp => "UDP",
+                }
             );
         }
     }
