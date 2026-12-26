@@ -631,8 +631,10 @@ What that settles:
    `rewrite_port`). The Gateway API keeps the listener's port when a `RequestRedirect` names
    neither `scheme` nor `port`, so the builder spells that port out per listener, from the port
    the Gateway declares — the bind is never what the client dialled — unless it is the
-   well-known port of the listener's scheme, which the `Location` leaves out anyway. Any other
-   redirect goes out as its rule wrote it, a `port` equal to the well-known port of the rule's
+   well-known port of the listener's scheme, which the `Location` leaves out anyway. The
+   automatic redirect of a TLS-enabled Ingress host (`USE_HTTPS`) likewise carries the advertised
+   port of the HTTPS entry serving Ingresses when it is not 443. Any other `RequestRedirect`
+   goes out as its rule wrote it, a `port` equal to the well-known port of the rule's
    own `scheme` dropped; a scheme-less `port: 80` on an HTTP listener is sent, and Sōzu leaves
    it out of the `Location`.
 
