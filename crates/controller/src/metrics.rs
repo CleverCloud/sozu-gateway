@@ -34,14 +34,15 @@ const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 /// reconcile churn) are silent from the data plane's point of view — the pod
 /// stays Ready and `/metrics` keeps serving Sōzu's numbers — so operators
 /// need the controller to report on itself: when it last applied
-/// successfully, how often it fails, and how often it had to reset the
-/// shadow. Updated from the reconcile loop with relaxed atomics (monitoring
-/// must never contend with routing).
+/// successfully, how often it fails, how often it had to reset the shadow, and
+/// how often it could not persist it. Updated from the reconcile loop with
+/// relaxed atomics (monitoring must never contend with routing).
 #[derive(Default)]
 pub struct SelfMetrics {
     reconciles_total: AtomicU64,
     reconcile_failures_total: AtomicU64,
     shadow_resets_total: AtomicU64,
+    shadow_write_failures_total: AtomicU64,
     last_success_unix_seconds: AtomicI64,
     last_reconcile_duration_ms: AtomicU64,
 }
@@ -71,6 +72,12 @@ impl SelfMetrics {
         self.shadow_resets_total.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record a failed write of the persisted shadow, retries included.
+    pub fn record_shadow_write_failure(&self) {
+        self.shadow_write_failures_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Text exposition of the self-metrics, prepended to the data-plane
     /// exposition on each scrape.
     pub fn render(&self) -> String {
@@ -86,6 +93,9 @@ impl SelfMetrics {
              # HELP sozu_gw_controller_shadow_resets_total Shadow resets after a detected Sōzu restart (each one triggers a full re-apply).\n\
              # TYPE sozu_gw_controller_shadow_resets_total counter\n\
              sozu_gw_controller_shadow_resets_total {}\n\
+             # HELP sozu_gw_controller_shadow_write_failures_total Failed writes of the persisted shadow, retries included (while they fail, a controller restart re-applies the full state without pruning).\n\
+             # TYPE sozu_gw_controller_shadow_write_failures_total counter\n\
+             sozu_gw_controller_shadow_write_failures_total {}\n\
              # HELP sozu_gw_controller_last_successful_reconcile_timestamp_seconds Unix time of the last fully successful reconcile (0 until the first one).\n\
              # TYPE sozu_gw_controller_last_successful_reconcile_timestamp_seconds gauge\n\
              sozu_gw_controller_last_successful_reconcile_timestamp_seconds {}\n\
@@ -95,6 +105,7 @@ impl SelfMetrics {
             self.reconciles_total.load(Ordering::Relaxed),
             self.reconcile_failures_total.load(Ordering::Relaxed),
             self.shadow_resets_total.load(Ordering::Relaxed),
+            self.shadow_write_failures_total.load(Ordering::Relaxed),
             self.last_success_unix_seconds.load(Ordering::Relaxed),
             duration_seconds,
         )
@@ -455,10 +466,12 @@ mod tests {
         m.record_reconcile(Duration::from_millis(250), false);
         m.record_reconcile(Duration::from_millis(500), true);
         m.record_shadow_reset();
+        m.record_shadow_write_failure();
         let r = m.render();
         assert!(r.contains("sozu_gw_controller_reconciles_total 2\n"));
         assert!(r.contains("sozu_gw_controller_reconcile_failures_total 1\n"));
         assert!(r.contains("sozu_gw_controller_shadow_resets_total 1\n"));
+        assert!(r.contains("sozu_gw_controller_shadow_write_failures_total 1\n"));
         assert!(r.contains("sozu_gw_controller_last_reconcile_duration_seconds 0.5\n"));
         // The last-success timestamp moved off zero on the successful pass.
         assert!(!r.contains("last_successful_reconcile_timestamp_seconds 0\n"));

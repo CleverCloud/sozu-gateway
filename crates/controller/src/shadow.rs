@@ -14,18 +14,26 @@
 //! was down recreated its socket, so its generation differs and the persisted
 //! shadow is ignored: we start empty and re-apply everything. Any read or parse
 //! error falls back to empty too, because re-applying is always correct.
+//! A file that a failed write left behind would parse and match, though, while
+//! listing objects removed since, so that write takes the file away with it
+//! (see [`ShadowFile::persist`]).
 //!
 //! An emptiness probe (`save_state` and "is the dump empty?") cannot do this
 //! job: with the static HTTP/HTTPS listeners of this deployment a fresh Sōzu
 //! already dumps four listener records, so such a probe never reads "empty".
+
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sozu_gw_agent::{Request, SozuAgentHandle, SozuError, SozuGeneration};
 use sozu_gw_ir::Ir;
 use tracing::{debug, info, warn};
 
+use crate::metrics::SelfMetrics;
+
 /// The last-applied state, paired with the generation of the Sōzu it was
-/// applied to. This is also the on-disk format (see [`persist`]).
+/// applied to. This is also the on-disk format (see
+/// [`ShadowFile::persist`]).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Shadow {
     /// The generation of the Sōzu that holds `ir`; `None` until a probe has
@@ -239,7 +247,7 @@ fn should_reset(
 /// A count past the end of the batch cannot come from the agent; it is read
 /// as nothing acknowledged rather than trusted.
 pub fn replay_acknowledged(
-    shadow_file: &str,
+    shadow_file: &mut ShadowFile,
     shadow: &mut Shadow,
     desired: &Ir,
     batch: &[Request],
@@ -266,53 +274,129 @@ pub fn replay_acknowledged(
         return false;
     }
     shadow.ir = replayed;
-    persist(shadow_file, shadow);
+    shadow_file.persist(shadow);
     true
 }
 
-/// Persist the shadow. Best-effort: a write failure must never fail a reconcile.
-///
-/// Written atomically — temp file in the same directory, `sync_all`, then
-/// `rename` over the target — so a crash mid-write can never leave a truncated
-/// JSON behind. A torn shadow would parse-fail on restart and fall back to a
-/// full re-apply against a Sōzu that still holds state, which is exactly the
-/// divergence this file exists to avoid.
-///
-/// TLS private keys are stripped before writing: the previous side of a diff
-/// only ever needs a certificate's public identity (PEM → fingerprint, SNI
-/// names, listener) — Add/Replace requests are always built from the freshly
-/// built *desired* IR, whose keys come straight from the Secrets. Persisting
-/// keys would put every tenant's private key at rest on the shared volume for
-/// zero functional benefit.
-pub fn persist(shadow_file: &str, shadow: &Shadow) {
-    if shadow_file.is_empty() {
-        return;
+/// The file the shadow is persisted to, and whether it is behind the shadow
+/// because its last write failed.
+pub struct ShadowFile {
+    /// Empty disables persistence.
+    path: String,
+    metrics: Arc<SelfMetrics>,
+    /// The last write failed: [`ShadowFile::retry`] owes another one.
+    unsaved: bool,
+}
+
+impl ShadowFile {
+    pub fn new(path: &str, metrics: Arc<SelfMetrics>) -> Self {
+        Self {
+            path: path.to_string(),
+            metrics,
+            unsaved: false,
+        }
     }
+
+    /// Persist the shadow. Best-effort: a write failure must never fail a
+    /// reconcile.
+    ///
+    /// Written atomically — temp file in the same directory, `sync_all`, then
+    /// `rename` over the target — so a crash mid-write can never leave a
+    /// truncated JSON behind. A torn shadow would parse-fail on restart and
+    /// fall back to a full re-apply against a Sōzu that still holds state,
+    /// which is exactly the divergence this file exists to avoid.
+    ///
+    /// When the write fails, the older file is discarded: its generation still
+    /// matches the running Sōzu, so a restarted controller would resume it,
+    /// and an object removed since it was written then wanted again would diff
+    /// to nothing and stay missing. Without a file the restart re-applies
+    /// everything, which only costs the pruning of what left the desired state
+    /// while no controller ran — hence [`ShadowFile::retry`].
+    ///
+    /// TLS private keys are stripped before writing: the previous side of a
+    /// diff only ever needs a certificate's public identity (PEM →
+    /// fingerprint, SNI names, listener) — Add/Replace requests are always
+    /// built from the freshly built *desired* IR, whose keys come straight
+    /// from the Secrets. Persisting keys would put every tenant's private key
+    /// at rest on the shared volume for zero functional benefit.
+    pub fn persist(&mut self, shadow: &Shadow) {
+        if self.path.is_empty() {
+            return;
+        }
+        let Err(e) = write_shadow(&self.path, shadow) else {
+            if std::mem::take(&mut self.unsaved) {
+                info!(file = %self.path, "the shadow is persisted again");
+            }
+            return;
+        };
+        self.metrics.record_shadow_write_failure();
+        let discarded = discard(&self.path);
+        // Retries come as often as the liveness tick: one warning per streak.
+        if std::mem::replace(&mut self.unsaved, true) {
+            debug!(error = %e, ?discarded, file = %self.path, "still failing to persist the shadow");
+            return;
+        }
+        match discarded {
+            Ok(()) => warn!(
+                error = %e,
+                file = %self.path,
+                "failed to persist the shadow; discarded the older file, so a controller restart \
+                 re-applies the full state; will retry"
+            ),
+            Err(discard_error) => warn!(
+                error = %e,
+                %discard_error,
+                file = %self.path,
+                "failed to persist the shadow and to discard the older file: a controller restart \
+                 would resume it, and leave out objects removed since then and created again; \
+                 will retry"
+            ),
+        }
+    }
+
+    /// Write the shadow again if its last write failed, whether or not there
+    /// is anything to apply: on a quiet cluster no apply would come to do it.
+    pub fn retry(&mut self, shadow: &Shadow) {
+        if self.unsaved {
+            self.persist(shadow);
+        }
+    }
+}
+
+/// Serialize the shadow, private keys blanked, and replace the file at `path`.
+fn write_shadow(path: &str, shadow: &Shadow) -> std::io::Result<()> {
     let redacted = Shadow {
         generation: shadow.generation.clone(),
         ir: redact_private_keys(&shadow.ir),
     };
-    let bytes = match serde_json::to_vec(&redacted) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            warn!(error = %e, "failed to serialize shadow");
-            return;
-        }
-    };
+    let bytes = serde_json::to_vec(&redacted)?;
     // A predictable sibling name is fine: the directory is a private shared
     // volume and only one controller writes there.
-    let tmp_file = format!("{shadow_file}.tmp");
-    if let Err(e) = write_atomically(shadow_file, &tmp_file, &bytes) {
-        warn!(error = %e, file = %shadow_file, "failed to persist shadow");
+    let tmp_file = format!("{path}.tmp");
+    write_atomically(path, &tmp_file, &bytes).inspect_err(|_| {
         // Best-effort cleanup so a failed attempt leaves no stale temp behind.
         let _ = std::fs::remove_file(&tmp_file);
+    })
+}
+
+/// Make sure [`load_initial`] cannot resume the file at `path`: remove it, or
+/// empty it where the directory entry cannot go (a file mounted on its own),
+/// since an empty file does not parse.
+fn discard(path: &str) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .map(drop),
+        _ => Ok(()),
     }
 }
 
-/// The IR with every certificate's private key blanked — what [`persist`]
-/// actually writes. A reloaded key-less shadow still identifies its
-/// certificates (the diff works on fingerprints computed from the public PEM),
-/// so it diffs cleanly against a freshly built desired IR.
+/// The IR with every certificate's private key blanked — what
+/// [`ShadowFile::persist`] actually writes. A reloaded key-less shadow still
+/// identifies its certificates (the diff works on fingerprints computed from
+/// the public PEM), so it diffs cleanly against a freshly built desired IR.
 fn redact_private_keys(shadow: &Ir) -> Ir {
     let mut redacted = shadow.clone();
     for cert in &mut redacted.certificates {
@@ -337,6 +421,14 @@ fn write_atomically(target: &str, tmp_file: &str, bytes: &[u8]) -> std::io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shadow_file(path: &str) -> ShadowFile {
+        ShadowFile::new(path, Arc::default())
+    }
+
+    fn persist(path: &str, shadow: &Shadow) {
+        shadow_file(path).persist(shadow);
+    }
 
     #[test]
     fn reset_only_on_a_successful_probe_showing_a_new_generation() {
@@ -782,6 +874,116 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// Makes every write of the shadow at `path` fail, as a full volume does,
+    /// until the returned directory is removed: it holds the temp file's name.
+    fn block_writes(path: &str) -> String {
+        let blocker = format!("{path}.tmp");
+        std::fs::create_dir(&blocker).expect("block the temp file");
+        blocker
+    }
+
+    /// The object is applied and persisted, then removed while the volume
+    /// refuses writes, and created again while the controller is down. The
+    /// restarted controller must send it: resuming the file from before the
+    /// removal would diff it to nothing and leave it missing in Sōzu.
+    #[test]
+    fn a_restart_after_a_failed_write_sends_an_object_created_again() {
+        let path = temp_shadow_path("failed-write");
+        let metrics = Arc::new(SelfMetrics::default());
+        let mut file = ShadowFile::new(&path, metrics.clone());
+        let generation = generation_fixture([7, 8]);
+        let mut shadow = Shadow {
+            generation: Some(generation.clone()),
+            ir: applied_ir(),
+        };
+        file.persist(&shadow);
+        assert_eq!(load_initial(&path, Some(&generation)), shadow);
+
+        let blocker = block_writes(&path);
+        shadow.ir = Ir::default();
+        file.persist(&shadow);
+        std::fs::remove_dir(&blocker).expect("unblock");
+
+        let resumed = load_initial(&path, Some(&generation));
+        assert_eq!(resumed, Shadow::empty(Some(generation)));
+        assert!(
+            !sozu_gw_translator::reconcile(&resumed.ir, &applied_ir())
+                .expect("translate")
+                .is_empty(),
+            "the object created again must be sent"
+        );
+        assert!(metrics
+            .render()
+            .contains("sozu_gw_controller_shadow_write_failures_total 1\n"));
+    }
+
+    /// A failed write is retried with nothing new to apply, each attempt is
+    /// counted, and once one succeeds the shadow is resumable and no longer
+    /// rewritten.
+    #[test]
+    fn a_failed_write_is_retried_until_it_succeeds_and_only_then_stops() {
+        let path = temp_shadow_path("retried-write");
+        let metrics = Arc::new(SelfMetrics::default());
+        let mut file = ShadowFile::new(&path, metrics.clone());
+        let generation = generation_fixture([7, 8]);
+        let shadow = Shadow {
+            generation: Some(generation.clone()),
+            ir: applied_ir(),
+        };
+        file.retry(&shadow);
+        assert!(
+            !std::path::Path::new(&path).exists(),
+            "nothing failed, so nothing is owed"
+        );
+
+        let blocker = block_writes(&path);
+        file.persist(&shadow);
+        file.retry(&shadow);
+        assert!(!std::path::Path::new(&path).exists());
+        std::fs::remove_dir(&blocker).expect("unblock");
+
+        file.retry(&shadow);
+        assert_eq!(load_initial(&path, Some(&generation)), shadow);
+        assert!(metrics
+            .render()
+            .contains("sozu_gw_controller_shadow_write_failures_total 2\n"));
+
+        std::fs::remove_file(&path).expect("remove the shadow");
+        file.retry(&shadow);
+        assert!(
+            !std::path::Path::new(&path).exists(),
+            "a write that succeeded is not repeated"
+        );
+    }
+
+    /// Where the file can be neither replaced nor removed but still written
+    /// to, as when it is mounted on its own, it is emptied, which a restart
+    /// ignores. A `/proc/self/fd` link stands in for the mount: procfs refuses
+    /// both, and opening it reaches the file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_older_file_that_cannot_be_removed_is_emptied() {
+        use std::os::fd::AsRawFd;
+
+        let path = temp_shadow_path("unremovable");
+        let generation = generation_fixture([7, 8]);
+        let shadow = Shadow {
+            generation: Some(generation.clone()),
+            ir: applied_ir(),
+        };
+        persist(&path, &shadow);
+        let held = std::fs::File::open(&path).expect("open the shadow");
+        let link = format!("/proc/self/fd/{}", held.as_raw_fd());
+        assert_eq!(load_initial(&link, Some(&generation)), shadow);
+
+        persist(&link, &shadow);
+        assert_eq!(
+            load_initial(&link, Some(&generation)),
+            Shadow::empty(Some(generation))
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// After a failed batch the shadow becomes the previous one with the
     /// requests Sōzu acknowledged replayed onto it, adds included, keeps its
     /// generation, and is persisted only when that changed it, so a
@@ -812,14 +1014,20 @@ mod tests {
 
         let mut shadow = fresh();
         assert!(!replay_acknowledged(
-            &path,
+            &mut shadow_file(&path),
             &mut shadow,
             &desired,
             &batch,
             0
         ));
         assert!(
-            !replay_acknowledged(&path, &mut shadow, &desired, &batch, batch.len() + 1),
+            !replay_acknowledged(
+                &mut shadow_file(&path),
+                &mut shadow,
+                &desired,
+                &batch,
+                batch.len() + 1
+            ),
             "a count past the batch is not trusted"
         );
         assert_eq!(shadow, fresh());
@@ -828,7 +1036,13 @@ mod tests {
             "an unchanged shadow is not rewritten"
         );
 
-        assert!(replay_acknowledged(&path, &mut shadow, &desired, &batch, 1));
+        assert!(replay_acknowledged(
+            &mut shadow_file(&path),
+            &mut shadow,
+            &desired,
+            &batch,
+            1
+        ));
         let mut both = applied.clone();
         both.backends.push(backend(2));
         assert_eq!(shadow.ir, both, "the new backend's add was acknowledged");
@@ -838,7 +1052,13 @@ mod tests {
         assert_eq!(persisted, shadow);
 
         let mut shadow = fresh();
-        assert!(replay_acknowledged(&path, &mut shadow, &desired, &batch, 2));
+        assert!(replay_acknowledged(
+            &mut shadow_file(&path),
+            &mut shadow,
+            &desired,
+            &batch,
+            2
+        ));
         assert_eq!(shadow.ir, desired);
         let _ = std::fs::remove_file(&path);
     }
@@ -886,12 +1106,24 @@ mod tests {
         };
 
         let mut shadow = fresh();
-        assert!(replay_acknowledged(&path, &mut shadow, &desired, &batch, 1));
+        assert!(replay_acknowledged(
+            &mut shadow_file(&path),
+            &mut shadow,
+            &desired,
+            &batch,
+            1
+        ));
         assert_eq!(shadow.ir, applied_ir(), "under neither key");
         assert_eq!(reload(), shadow);
 
         let mut shadow = fresh();
-        assert!(replay_acknowledged(&path, &mut shadow, &desired, &batch, 2));
+        assert!(replay_acknowledged(
+            &mut shadow_file(&path),
+            &mut shadow,
+            &desired,
+            &batch,
+            2
+        ));
         assert_eq!(shadow.ir, desired);
         let raw = std::fs::read_to_string(&path).expect("shadow file present");
         assert!(raw.contains("\"path_only\":true"), "{raw}");
@@ -936,7 +1168,7 @@ mod tests {
 
         let mut shadow = fresh.clone();
         assert!(!replay_acknowledged(
-            &path,
+            &mut shadow_file(&path),
             &mut shadow,
             &desired,
             &batch,
@@ -958,7 +1190,7 @@ mod tests {
         );
 
         assert!(replay_acknowledged(
-            &path,
+            &mut shadow_file(&path),
             &mut shadow,
             &desired,
             &batch,

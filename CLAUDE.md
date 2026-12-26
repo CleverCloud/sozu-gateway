@@ -174,8 +174,11 @@ then a no-op that still counts as a successful reconcile.
 - The shadow is **persisted** to the shared volume (`--shadow-file`, default `/run/sozu/shadow.json`)
   the moment a socket apply succeeds — before the status/Event apiserver calls that follow, which
   must never hold the baseline back — and reloaded at startup, so restarting *only* the controller
-  resumes from the real baseline and still prunes orphans. The file carries the **restart
-  generation** of the Sōzu it was applied to (command-socket identity + live worker PIDs) and is
+  resumes from the real baseline and still prunes orphans — unless the last write failed: the older
+  file is then discarded (resumed, it would hide what was removed since), the write is retried on
+  every pass that finds Sōzu answering, and a restart meanwhile re-applies everything without
+  pruning (a replaced Pod's address stays a backend). The file carries the **restart generation**
+  of the Sōzu it was applied to (command-socket identity + live worker PIDs) and is
   resumed **only if the Sōzu found at startup answers with the same socket identity**: a Sōzu that
   restarted while the controller was down recreated its socket, so the file is ignored and the full
   state re-applied. (An emptiness probe via `save_state` cannot do this: with the static listeners
