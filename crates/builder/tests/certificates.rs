@@ -399,7 +399,7 @@ mod sni_name_ownership {
     use super::*;
     use k8s_openapi::api::core::v1::Secret;
     use k8s_openapi::api::networking::v1::Ingress;
-    use sozu_gw_builder::{BuildOutput, ClaimedName, Problem};
+    use sozu_gw_builder::{BuildOutput, ClaimedName, IngressResult, Problem};
     use sozu_gw_gateway_api::Gateway;
 
     /// `app.example.com`, ECDSA, expires 2036-06-19.
@@ -466,12 +466,25 @@ mod sni_name_ownership {
         names.iter().map(|n| n.to_string()).collect()
     }
 
-    fn ingress_problems<'a>(out: &'a BuildOutput, ns: &str) -> &'a [Problem] {
-        &out.results
-            .iter()
-            .find(|r| r.namespace == ns)
-            .expect("an Ingress result")
+    /// What an Ingress is told, but for the hosts its certificate does not
+    /// cover: these tests contest names their few fixture certificates do not
+    /// carry, and `build.rs` pins that report.
+    fn problems_of(result: &IngressResult) -> Vec<Problem> {
+        result
             .problems
+            .iter()
+            .filter(|p| !matches!(p, Problem::CertificateHostMismatch { .. }))
+            .cloned()
+            .collect()
+    }
+
+    fn ingress_problems(out: &BuildOutput, ns: &str) -> Vec<Problem> {
+        problems_of(
+            out.results
+                .iter()
+                .find(|r| r.namespace == ns)
+                .expect("an Ingress result"),
+        )
     }
 
     /// One name lost on an Ingress, to `owner`.
@@ -872,8 +885,8 @@ mod sni_name_ownership {
         let reports: Vec<String> = out
             .results
             .iter()
-            .flat_map(|r| &r.problems)
-            .map(Problem::to_string)
+            .flat_map(problems_of)
+            .map(|p| p.to_string())
             .collect();
         assert_eq!(reports.len(), 2, "{reports:?}");
         assert!(reports.iter().any(|r| r.starts_with("5 SNI names")));
@@ -1005,7 +1018,7 @@ mod sni_name_ownership {
             names_of(&out, EARLY_CERT),
             Some(&names(&["api.example.com"])[..])
         );
-        assert!(out.results.iter().all(|r| r.problems.is_empty()));
+        assert!(out.results.iter().all(|r| problems_of(r).is_empty()));
     }
 
     #[test]
