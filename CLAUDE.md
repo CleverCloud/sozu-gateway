@@ -553,7 +553,7 @@ condition type outside `POLICY_ANCESTOR_CONDITIONS` as read, and leaves a condit
 observed at a later generation alone — so scoped instances sharing a policy, or another
 controller with its own order, never undo each other's writes. Status
 (`Accepted`/`Programmed`/`ResolvedRefs`, and `PartiallyInvalid` on route parents) is written by [`controller/src/status.rs`](crates/controller/src/status.rs),
-which is **loop-safe** — it reuses `lastTransitionTime` for unchanged conditions and skips no-op
+which is **loop-safe** — it moves a condition's `lastTransitionTime` only when its `status` changes and skips no-op
 patches, so a status write costs one more pass that writes nothing — and **decides from the
 reflector cache first**: an object whose cached status is already what would be written costs no
 request (the reads are serial, inside the reconcile loop), any other gets the live read, merge and
