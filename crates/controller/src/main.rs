@@ -310,6 +310,20 @@ struct Args {
         action = clap::ArgAction::Set
     )]
     sozu_h2c_prior_knowledge: bool,
+    /// Bind each Ingress hostname to one namespace: that of the oldest Ingress
+    /// with a rule for it (`creationTimestamp`, then `namespace/name`). The
+    /// rules other namespaces' Ingresses have for that hostname are not
+    /// programmed, and are reported (`HostnameOwnedByOtherNamespace`). Off by
+    /// default: any namespace may then add paths to a hostname another one
+    /// serves, and take its requests with a path Sōzu ranks higher. Gateway
+    /// API routes are not concerned.
+    #[arg(
+        long,
+        env = "SOZU_GW_INGRESS_HOSTNAME_OWNERSHIP",
+        default_value_t = false,
+        action = clap::ArgAction::Set
+    )]
+    ingress_hostname_ownership: bool,
 }
 
 /// `--default-health-check`.
@@ -1164,6 +1178,7 @@ async fn reconcile(
         health_check: health_check_default(args),
         sozu_request_headers: sozu_request_headers(args),
         h2c_prior_knowledge: args.sozu_h2c_prior_knowledge,
+        ingress_hostname_ownership: args.ingress_hostname_ownership,
     };
     let policy_status_ready = policy_status_ready(&stores.config_maps);
     // The stores hand out `Arc`s to the cached objects; the builder borrows
@@ -2198,6 +2213,33 @@ mod tests {
         assert_eq!(
             arg.get_env(),
             Some(std::ffi::OsStr::new("SOZU_GW_SOZU_H2C_PRIOR_KNOWLEDGE"))
+        );
+    }
+
+    /// Hostnames are shared between namespaces unless the operator says
+    /// otherwise, under the variable the chart renders.
+    #[test]
+    fn ingress_hostname_ownership_is_off_unless_asked_for() {
+        use clap::CommandFactory;
+
+        assert!(
+            !Args::try_parse_from(["controller"])
+                .unwrap()
+                .ingress_hostname_ownership
+        );
+        assert!(
+            Args::try_parse_from(["controller", "--ingress-hostname-ownership", "true"])
+                .unwrap()
+                .ingress_hostname_ownership
+        );
+        let command = Args::command();
+        let arg = command
+            .get_arguments()
+            .find(|a| a.get_id() == "ingress_hostname_ownership")
+            .expect("the ingress_hostname_ownership argument exists");
+        assert_eq!(
+            arg.get_env(),
+            Some(std::ffi::OsStr::new("SOZU_GW_INGRESS_HOSTNAME_OWNERSHIP"))
         );
     }
 

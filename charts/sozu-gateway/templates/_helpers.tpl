@@ -355,6 +355,19 @@ value in a values file is a mistake worth a message, as for
 {{- end -}}
 
 {{/*
+Reject, while rendering, a `controller.ingressHostnameOwnership` that is not a
+boolean, a quoted "true" included: read as off, it would leave the hostnames
+shared without a word. An absent or null key, as `helm upgrade --reuse-values`
+from a release predating it replays, is off.
+*/}}
+{{- define "sozu-gateway.validateIngressHostnameOwnership" -}}
+{{- $value := .Values.controller.ingressHostnameOwnership -}}
+{{- if not (or (kindIs "invalid" $value) (kindIs "bool" $value)) -}}
+  {{- fail (printf "controller.ingressHostnameOwnership must be true or false, got %v (%s)" $value (kindOf $value)) -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 The oldest Sōzu this chart's controller can drive. It sends every `Exact`
 path, every `Prefix` path but the root `/`, and every HTTPRoute
 `RegularExpression` path as `REGEX_PATH`, a rule kind Sōzu added in 2.3.4;

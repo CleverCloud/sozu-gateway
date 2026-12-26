@@ -4,6 +4,68 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## An Ingress hostname can belong to one namespace, opt-in
+
+New and off by default, so nothing changes until you ask; a
+`helm upgrade --reuse-values` from an older release leaves it off. **With it
+off, hostnames shared across namespaces are not isolated**, as before: the
+gateway arbitrates a hostname and path (`RouteCollision`), not the hostname, so
+an Ingress of any namespace can add another path to a hostname an older one
+serves, and receives, HTTPS included, every request Sōzu ranks that path higher
+for. Nothing is reported, since both routes are programmed.
+
+`controller.ingressHostnameOwnership: true` (`--ingress-hostname-ownership`,
+`SOZU_GW_INGRESS_HOSTNAME_OWNERSHIP`) gives each hostname to the namespace of
+the oldest Ingress of the gateway's class with a rule for it
+(`creationTimestamp`, then `namespace/name`). Rules other namespaces' Ingresses
+have for that hostname are not programmed; each such Ingress gets a
+`HostnameOwnedByOtherNamespace` Warning Event listing the first few, which does
+not say whose they are. Its rules for other hostnames are served as before.
+
+**Before turning it on**, look for hostnames split over namespaces on purpose
+(one namespace serving `/`, another `/api`): the newer namespaces' paths stop
+being served on the first reconcile. This lists every hostname Ingresses of
+several namespaces name, `*` being the rules without a host:
+
+```sh
+kubectl get ingress -A -o json | jq -r '[.items[] | .metadata.namespace as $ns
+  | .spec.rules[]? | {host: (.host // "*"), ns: $ns}] | unique | group_by(.host)[]
+  | select(length > 1) | .[0].host + ": " + (map(.ns) | join(", "))'
+```
+
+It counts Ingresses of every class; only those of the gateway's class matter.
+
+With [automatic Gateway instances](#automatic-gateway-instances), changing the
+value also rolls the per-Gateway Pods, which inherit the variable although they
+serve no Ingress.
+
+What it does not cover:
+
+- **Age is the Ingress's, not the rule's.** A namespace holding an Ingress
+  older than the owner's takes the hostname, all of it, by adding a rule for it
+  there. The other way round, an owner that deletes and re-creates its only
+  Ingress for a hostname loses it to another namespace already naming it.
+- **Hostnames are owned as written.** `*.example.com`, `app.example.com` and
+  the rules without a host are owned separately: another namespace can still
+  claim `app.example.com` under your wildcard, and a wildcard or hostless rule
+  still answers the paths your exact host's rules do not match.
+- **Certificates keep their own arbitration**
+  ([SNI names](#a-contested-sni-name-is-served-by-its-oldest-claimants-certificate)):
+  a refused Ingress's `tls[]` entries are still loaded, and its certificate is
+  the one served for the hostname, in front of the owner's routes, unless an
+  older object names that same hostname with a certificate. An owner's wildcard
+  (`tls[].hosts: ["*.example.com"]`) does not count: Sōzu prefers the exact
+  name. To keep the owner's certificate, list the exact host in
+  `tls[].hosts` of an Ingress older than the refused one; its Secret may hold
+  the wildcard certificate.
+- **Gateway API routes are not concerned.** They neither own an Ingress
+  hostname nor are refused one: restrict who may attach with the Gateway's
+  `allowedRoutes`.
+
+The IR and shadow format are unchanged.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The
@@ -2754,7 +2816,11 @@ namespace's `host+path` just by having a backend whose cluster id
 claimed the route first. Two consequences on upgrade: an install relying on
 the old cluster-id order may see a different Ingress win a contested
 `host+path` (the loser is reported with `RouteCollision`), and the winner no
-longer depends on the backend Service's namespace.
+longer depends on the backend Service's namespace. This settles one
+`host+path`, not the hostname: a newer Ingress of another namespace can still
+add another path to it, a longer prefix or a regex, and take the requests Sōzu
+ranks that path higher for, unless
+[hostnames are bound to namespaces](#an-ingress-hostname-can-belong-to-one-namespace-opt-in).
 
 Rules skipped because of unsupported or unresolved configuration do not reserve
 a route key. Collisions between different objects still report the final winner

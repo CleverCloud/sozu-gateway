@@ -128,6 +128,24 @@ controller:
   # watchTimeoutSecs; 0 keeps kube-rs's default, which is *no* timeout.
   kubeReadTimeoutSecs: 0
 
+  # Bind each Ingress hostname to one namespace: that of the oldest Ingress of
+  # this class with a rule for it (creationTimestamp, then namespace/name).
+  # Rules other namespaces have for that hostname are not programmed; their
+  # Ingress gets a HostnameOwnedByOtherNamespace Warning Event.
+  #
+  # Off, hostnames shared across namespaces are not isolated: an Ingress of any
+  # namespace can add a path to a hostname another namespace serves, and take
+  # its requests, HTTPS included, when Sōzu ranks that path higher. Turn it on
+  # when tenants who do not trust each other share this gateway, after checking
+  # that no hostname is split over namespaces on purpose: the newer ones stop
+  # being served (docs/UPGRADING.md has a command that lists them).
+  #
+  # Age is the Ingress's, not the rule's: a namespace with an older Ingress
+  # takes a hostname by adding it there. A wildcard, a name it covers and a
+  # rule without a host are three hostnames, each owned on its own. Gateway API
+  # routes are not concerned: allowedRoutes says which may attach.
+  ingressHostnameOwnership: false
+
 # Prometheus /metrics on the controller. Each scrape serves the controller's own
 # health signals (sozu_gw_controller_*: last successful reconcile, failures,
 # shadow resets) and pulls Sōzu's data-plane metrics over the command socket
