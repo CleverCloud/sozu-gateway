@@ -4,6 +4,26 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## An Ingress certificate that does not cover its hosts is reported
+
+An Ingress `tls` entry whose Secret holds a certificate for other names (the
+wrong Secret, a staging certificate) used to be served without a word, its
+plain HTTP redirecting to an HTTPS endpoint that clients refuse. It is still
+served exactly as before, since self-signed and proxied setups rely on it, but
+the Ingress now gets a `CertificateHostMismatch` Warning Event naming the
+Secret and the first few hosts it does not cover, by the certificate's DNS
+SANs (its CN when it has none), a wildcard covering one label. When several
+Secrets of one Ingress are in that state, the Event may show only one of them;
+the controller log lists them all.
+
+**What to do:** nothing to upgrade. The first reconcile publishes the Event for
+the Ingresses already in that state, which an alert on Warning Events will
+pick up: `kubectl get events -A --field-selector reason=CertificateHostMismatch`
+lists them. Point the entry at the right Secret, or ignore the Event where
+clients are known not to check the name.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The
