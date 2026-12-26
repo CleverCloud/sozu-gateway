@@ -199,16 +199,24 @@ spec:
               value: "true"
             {{- end }}
             {{- end }}
-            {{- /* With provisioning on, this instance serves Ingress only and
-                   each Gateway instance gets its own Service from the
+            # This Pod's own IPs, never programmed as a backend on a port Sōzu
+            # binds: the gateway would forward to itself in a loop.
+            - name: SOZU_GW_POD_IPS
+              valueFrom:
+                fieldRef:
+                  apiVersion: v1
+                  fieldPath: status.podIPs
+            {{- /* A provisioned Gateway instance gets its own Service from the
                    provisioner, which writes the key itself. */}}
-            {{- $gatewayAddresses := and .Values.rbac.allowGatewayStatusWrites (ne (include "sozu-gateway.gatewayProvisioningEnabled" .) "true") }}
-            {{- if or .Values.rbac.allowStatusWrites $gatewayAddresses }}
-            # The Service whose address is published: into the .status.addresses
-            # of the Gateways this instance programs (none when it serves
-            # Ingress only) while Gateway status writes are on, and into managed
-            # Ingresses' .status only under rbac.allowStatusWrites, which gates
-            # the ingresses/status grant.
+            {{- if not .gatewayInstance }}
+            # The Service this gateway is reached through. Its addresses (on the
+            # ports it advertises) and endpoints (the other replicas) are never
+            # programmed as backends either, so it is set whatever the status
+            # switches say. They decide where its address is published: into the
+            # .status.addresses of the Gateways this instance programs (none when
+            # it serves Ingress only) while Gateway status writes are on, and
+            # into managed Ingresses' .status only under rbac.allowStatusWrites,
+            # which gates the ingresses/status grant.
             - name: SOZU_GW_PUBLISH_SERVICE
               value: "{{ .Release.Namespace }}/{{ include "sozu-gateway.fullname" . }}"
             {{- if not .Values.rbac.allowStatusWrites }}

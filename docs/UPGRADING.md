@@ -4,6 +4,81 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## The gateway is never its own backend
+
+An endpoint that is the gateway itself used to be programmed like any other.
+A request routed to it came back to the listener it had entered by, matched
+the same route and was forwarded again, until the proxy ran out of connections
+or memory, for every tenant. It took no more than a Service without a selector
+pointed at a public IP that turned out to be this gateway's.
+
+Such an endpoint is now left out, for every route kind (Ingress, HTTPRoute,
+GRPCRoute, TCPRoute, UDPRoute, weighted rules included). An endpoint is the
+gateway itself when both its address and its port are:
+
+- a Pod of the gateway, on a port Sōzu binds (the `bind` of an `exposure`
+  entry): this Pod's IPs, which the chart passes in `SOZU_GW_POD_IPS`
+  (`--pod-ips`), and every endpoint, ready or not, of the Service it is
+  published behind (`SOZU_GW_PUBLISH_SERVICE`, `--publish-service`), which are
+  the other replicas;
+- an address of that Service, on a port it advertises (the `port` of an
+  `exposure` entry): its cluster IPs, its `externalIPs` and its load-balancer
+  IPs;
+- one of those same addresses of any other Service, on a port of it that leads
+  to the gateway: one of its endpoints for that port, ready or not, is the
+  gateway itself, or the address of a further Service that leads there. The
+  cluster network takes the connection to those endpoints, so it is the same
+  loop. A chain of Services is followed whatever its length. An address that
+  leads to the gateway on more than 64 ports beyond the number `exposure`
+  advertises is refused on every port: telling them all apart would cost too
+  much.
+
+The port counts for the transport the route uses, TCP for all but a UDPRoute.
+Any other port of these addresses is programmed as before: the `-metrics`
+Service, or an application in the host network of a node whose IP the load
+balancer publishes. So is the address of a Service that does not lead to the
+gateway.
+
+A Service holds whatever its `externalIPs` name, a neighbour's Pod IP included,
+in any namespace: if it leads to the gateway on that Pod's port, the
+neighbour's endpoint is refused as well, whether or not the cluster network
+honours that external IP. Where tenants can write both Services and
+EndpointSlices, restrict who may set `externalIPs` (the
+`DenyServiceExternalIPs` admission plugin, or a policy); the Event on the
+neighbour's route names the address.
+
+The other endpoints of the Service keep serving. Every object routing to it
+gets a `GatewayAsBackend` Warning Event naming the Service and the addresses.
+With no endpoint left it is a Service without ready endpoints: Sōzu answers
+`503`, `NoReadyEndpoints` is reported too, and a weighted rule giving it a
+share fails closed (`WeightedRuleNotServed`).
+
+Check before upgrading whether a route sends requests back through the gateway
+on purpose, to be matched by another route under a rewritten hostname: it is
+refused too, so point it at the final Service. After the upgrade,
+`kubectl get events -A --field-selector reason=GatewayAsBackend` lists what is
+refused.
+
+What is not covered: a load balancer known only by a hostname (the controller
+resolves no name), a node's IP reached on the gateway's `NodePort`, an address
+translated to the gateway's outside the cluster, a Pod running a proxy of its
+own that forwards to the gateway, and a loop through another gateway, another
+instance of `gatewayProvisioning` included, since each instance knows its own
+addresses only. Without a publish Service, only the Pod IPs are known, not the
+other replicas.
+
+The chart now sets `SOZU_GW_PUBLISH_SERVICE` on the release's instance whatever
+the status switches say; it used to be left out when nothing was to be written.
+What is written to status does not change: `SOZU_GW_INGRESS_STATUS_WRITES` is
+`"false"` wherever `rbac.allowStatusWrites` is off. An install that does not use
+the chart must do the same: a controller given a publish Service writes
+Ingress status unless told not to. The provisioner sets both on each Gateway
+instance, as before. The upgrade rolls the gateway Pods. The IR and the
+shadow file are unchanged: a downgrade needs no Sōzu restart, and programs
+those endpoints again.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The

@@ -19,7 +19,7 @@ fn config() -> ProvisionConfig {
                     "securityContext":{"runAsUser":1000}, "terminationGracePeriodSeconds":120,
                     "containers":[
                         {"name":"sozu","image":"clevercloud/sozu:2.3.7","resources":{"requests":{"cpu":"100m"}},"lifecycle":{"preStop":{"exec":{"command":["sozu","shutdown"]}}}},
-                        {"name":"controller","image":"controller:test","env":[{"name":"SOZU_GW_EXPOSURE","value":"[]"},{"name":"SOZU_GW_PROVISION_TEMPLATE","value":"/template.json"},{"name":"SOZU_GW_INGRESS_ONLY","value":"true"}]}
+                        {"name":"controller","image":"controller:test","env":[{"name":"SOZU_GW_EXPOSURE","value":"[]"},{"name":"SOZU_GW_PROVISION_TEMPLATE","value":"/template.json"},{"name":"SOZU_GW_INGRESS_ONLY","value":"true"},{"name":"SOZU_GW_POD_IPS","valueFrom":{"fieldRef":{"apiVersion":"v1","fieldPath":"status.podIPs"}}}]}
                     ],
                     "volumes":[{"name":"sozu-config","configMap":{"name":"template-sozu"}}],
                     "topologySpreadConstraints":[{"maxSkew":1,"topologyKey":"kubernetes.io/hostname","whenUnsatisfiable":"DoNotSchedule","labelSelector":{"matchLabels":{"app":"sozu","app.kubernetes.io/instance":"release"}}}],
@@ -403,6 +403,16 @@ async fn gateways_created_after_startup_receive_isolated_resources_and_settle_wi
                 !env.iter().any(|e| e["name"] == "SOZU_GW_PROVISION_TEMPLATE"
                     || e["name"] == "SOZU_GW_INGRESS_ONLY")
             );
+            // What the worker refuses as its own address: its Service, not the
+            // release's, and its Pod's IPs.
+            assert!(env.contains(&json!({
+                "name": "SOZU_GW_PUBLISH_SERVICE",
+                "value": format!("sozu-system/{}", instance.name)
+            })));
+            assert!(env.contains(&json!({
+                "name": "SOZU_GW_POD_IPS",
+                "valueFrom": {"fieldRef": {"apiVersion": "v1", "fieldPath": "status.podIPs"}}
+            })));
             let service = &state.objects
                 [&format!("/api/v1/namespaces/sozu-system/services/{}", instance.name)];
             assert_eq!(

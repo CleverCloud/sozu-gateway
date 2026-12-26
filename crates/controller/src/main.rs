@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::Hash;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -140,8 +140,21 @@ struct Args {
     /// Gateway status writes are on, and into managed Ingresses' `.status`,
     /// while Ingress status writes are on (`ingresses/status` RBAC, Helm
     /// `rbac.allowStatusWrites`). Unset = publish no address anywhere.
+    ///
+    /// It also names the gateway to itself: the Service's cluster, external
+    /// and load-balancer IPs on the ports `exposure` advertises, and the
+    /// addresses of all its endpoints on the ports it binds, are never
+    /// programmed as backends, since the gateway would forward to itself in a
+    /// loop. Unset, only `pod_ips` are refused.
     #[arg(long, env = "SOZU_GW_PUBLISH_SERVICE")]
     publish_service: Option<String>,
+    /// Comma-separated IPs of the Pod this controller runs in (the chart sets
+    /// them from `status.podIPs`), never programmed as a backend on a port
+    /// `exposure` binds, for the same reason as `publish_service`: they cover
+    /// a Pod its Service does not list yet, and an install without a publish
+    /// Service.
+    #[arg(long, env = "SOZU_GW_POD_IPS", default_value = "")]
+    pod_ips: String,
     /// Bind address for the health endpoints (`/healthz`, `/readyz`).
     #[arg(long, env = "SOZU_GW_HEALTH_LISTEN", default_value = "0.0.0.0:8081")]
     health_listen: SocketAddr,
@@ -470,11 +483,11 @@ where
     });
 }
 
-/// Should an EndpointSlice event wake the reconcile loop? Only when its
-/// Service (`kubernetes.io/service-name` label + namespace) is one the last
-/// build referenced — resolved or not. Endpoint churn from unrelated
-/// workloads is the dominant wakeup source on a busy cluster, and every
-/// wakeup is a full rebuild.
+/// Should an EndpointSlice event wake the reconcile loop? Only when its Service
+/// (`kubernetes.io/service-name` label + namespace) is one the last build
+/// referenced — resolved or not — or the gateway's own. Endpoint churn from
+/// unrelated workloads is the dominant wakeup source on a busy cluster, and
+/// every wakeup is a full rebuild.
 ///
 /// An empty set passes everything: before the first build has populated it,
 /// a missed wakeup is an outage risk while a spurious one only costs CPU
@@ -1032,6 +1045,19 @@ fn parse_publish_service(value: &str) -> Option<(&str, &str)> {
     })
 }
 
+/// The addresses `--pod-ips` lists; none when it is empty.
+fn parse_pod_ips(value: &str) -> Result<Vec<IpAddr>> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|ip| !ip.is_empty())
+        .map(|ip| {
+            ip.parse()
+                .with_context(|| format!("--pod-ips: {ip:?} is not an IP address"))
+        })
+        .collect()
+}
+
 /// Names can be reused after deletion. An old Pod must never program the
 /// replacement Gateway or publish its old Service address into its status.
 async fn verify_gateway_identity(args: &Args, client: &Client) -> Result<()> {
@@ -1140,6 +1166,30 @@ fn sozu_request_headers(args: &Args) -> SozuRequestHeaders {
     }
 }
 
+/// What the builder is told of this deployment: the settings, and the two
+/// facts read elsewhere (the IngressClass, the parsed exposure table).
+fn build_config(
+    args: &Args,
+    class_is_default: bool,
+    exposure: &[ExposedPort],
+) -> Result<BuildConfig> {
+    Ok(BuildConfig {
+        class_name: args.class_name.clone(),
+        class_is_default,
+        controller_name: args.controller_name.clone(),
+        exposure: exposure.to_vec(),
+        health_check: health_check_default(args),
+        sozu_request_headers: sozu_request_headers(args),
+        h2c_prior_knowledge: args.sozu_h2c_prior_knowledge,
+        publish_service: args
+            .publish_service
+            .as_deref()
+            .and_then(parse_publish_service)
+            .map(|(namespace, name)| (namespace.to_string(), name.to_string())),
+        pod_ips: parse_pod_ips(&args.pod_ips)?,
+    })
+}
+
 /// One global reconcile: caches → IR → diff → apply. Advances `shadow` (the
 /// last-applied IR) to the desired IR only on a successful apply; a failed
 /// push replays onto it the requests Sōzu acknowledged when the result
@@ -1156,15 +1206,7 @@ async fn reconcile(
     exposure: &[ExposedPort],
 ) -> Result<()> {
     verify_gateway_identity(args, client).await?;
-    let cfg = BuildConfig {
-        class_name: args.class_name.clone(),
-        class_is_default: class_is_default(stores, &args.class_name),
-        controller_name: args.controller_name.clone(),
-        exposure: exposure.to_vec(),
-        health_check: health_check_default(args),
-        sozu_request_headers: sozu_request_headers(args),
-        h2c_prior_knowledge: args.sozu_h2c_prior_knowledge,
-    };
+    let cfg = build_config(args, class_is_default(stores, &args.class_name), exposure)?;
     let policy_status_ready = policy_status_ready(&stores.config_maps);
     // The stores hand out `Arc`s to the cached objects; the builder borrows
     // them as-is, so a reconcile never deep-clones the whole cluster state.
@@ -1386,6 +1428,7 @@ async fn main() -> Result<()> {
     args.gateway_scope.validate().map_err(anyhow::Error::msg)?;
     validate_watch_timeout(args.watch_timeout_secs)?;
     validate_health_check_default(&health_check_default(&args))?;
+    parse_pod_ips(&args.pod_ips)?;
     info!(?args, "starting sozu gateway controller");
 
     // The exposure table decides both what a Gateway listener may declare and
@@ -1428,7 +1471,7 @@ async fn main() -> Result<()> {
 
     if let Some(ps) = &args.publish_service {
         if parse_publish_service(ps).is_none() {
-            warn!(publish_service = %ps, "--publish-service must be namespace/name; no address will be published into Ingress or Gateway status");
+            warn!(publish_service = %ps, "--publish-service must be namespace/name; no address will be published into Ingress or Gateway status, and of the gateway's own addresses only --pod-ips are refused as backends");
         }
     }
 
@@ -2282,6 +2325,48 @@ mod tests {
                 verify_gateway_identity(&args, &client).await.is_ok(),
                 expected
             );
+        }
+    }
+
+    /// Without these two the builder programs the gateway as its own backend:
+    /// off the variables the chart renders, down to what the builder reads.
+    #[test]
+    fn the_builder_is_told_which_addresses_are_the_gateways_own() {
+        use clap::CommandFactory;
+
+        let config = |flags: &[&str]| {
+            let args = Args::try_parse_from([&["controller"], flags].concat()).unwrap();
+            build_config(&args, false, &[])
+        };
+        let cfg = config(&[
+            "--publish-service",
+            "sozu-system/gateway",
+            "--pod-ips",
+            "10.0.0.5,fd00::5",
+        ])
+        .unwrap();
+        assert_eq!(
+            cfg.publish_service,
+            Some(("sozu-system".to_string(), "gateway".to_string()))
+        );
+        let expected: Vec<IpAddr> = vec!["10.0.0.5".parse().unwrap(), "fd00::5".parse().unwrap()];
+        assert_eq!(cfg.pod_ips, expected);
+
+        let cfg = config(&[]).unwrap();
+        assert_eq!(cfg.publish_service, None);
+        assert!(cfg.pod_ips.is_empty());
+        assert!(config(&["--pod-ips", "10.0.0.5,pod"]).is_err());
+
+        let command = Args::command();
+        for (id, env) in [
+            ("publish_service", "SOZU_GW_PUBLISH_SERVICE"),
+            ("pod_ips", "SOZU_GW_POD_IPS"),
+        ] {
+            let arg = command
+                .get_arguments()
+                .find(|a| a.get_id() == id)
+                .expect("the argument exists");
+            assert_eq!(arg.get_env(), Some(std::ffi::OsStr::new(env)));
         }
     }
 
