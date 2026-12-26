@@ -8,7 +8,7 @@ license.workspace = true
 
 # sozu-agent = thin wrapper around sozu-command-lib: connect to the command
 # socket, send requests and absorb the non-idempotent ones (teardown
-# tolerance, duplicate-add repair), LoadState, handle reconnection/errors.
+# tolerance, duplicate-add repair), handle reconnection/errors.
 # This is the ONLY place the socket I/O lives.
 [dependencies]
 sozu-command-lib = { workspace = true }

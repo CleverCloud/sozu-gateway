@@ -1144,16 +1144,6 @@ impl SozuAgent {
         })
     }
 
-    /// Ask Sōzu to load its routing state from a file path (visible to Sōzu).
-    pub fn load_state(&mut self, path: impl Into<String>) -> Result<(), SozuError> {
-        self.apply_one(&RequestType::LoadState(path.into()).into())
-    }
-
-    /// Ask Sōzu to persist its current routing state to a file path.
-    pub fn save_state(&mut self, path: impl Into<String>) -> Result<(), SozuError> {
-        self.apply_one(&RequestType::SaveState(path.into()).into())
-    }
-
     /// Pull Sōzu's aggregated metrics over the command socket (a `QueryMetrics`
     /// round-trip). Unlike a mutation, this keeps the response body and extracts
     /// the `AggregatedMetrics` from it.
@@ -1178,7 +1168,6 @@ impl SozuAgent {
 
 enum Job {
     Apply(Vec<Request>, oneshot::Sender<Result<(), ApplyError>>),
-    SaveState(String, oneshot::Sender<Result<(), SozuError>>),
     QueryMetrics(
         QueryMetricsOptions,
         oneshot::Sender<Result<AggregatedMetrics, SozuError>>,
@@ -1194,7 +1183,6 @@ impl Job {
     fn is_abandoned(&self) -> bool {
         match self {
             Job::Apply(_, reply) => reply.is_closed(),
-            Job::SaveState(_, reply) => reply.is_closed(),
             Job::QueryMetrics(_, reply) => reply.is_closed(),
             Job::WorkerPids(reply) => reply.is_closed(),
             Job::Generation(reply) => reply.is_closed(),
@@ -1240,9 +1228,6 @@ impl SozuAgentHandle {
                             let result = agent.apply_unless(&requests, || reply.is_closed());
                             let _ = reply.send(result);
                         }
-                        Job::SaveState(path, reply) => {
-                            let _ = reply.send(agent.save_state(path));
-                        }
                         Job::QueryMetrics(options, reply) => {
                             let _ = reply.send(agent.query_metrics(options));
                         }
@@ -1286,16 +1271,6 @@ impl SozuAgentHandle {
             .send(Job::Apply(requests, reply_tx))
             .map_err(|_| worker_gone())?;
         reply_rx.await.map_err(|_| worker_gone())?
-    }
-
-    /// Ask Sōzu to dump its full routing state to `path` (a file both the
-    /// controller and Sōzu can see via the shared volume).
-    pub async fn save_state(&self, path: String) -> Result<(), SozuError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(Job::SaveState(path, reply_tx))
-            .map_err(|_| SozuError::WorkerGone)?;
-        reply_rx.await.map_err(|_| SozuError::WorkerGone)?
     }
 
     /// Pull Sōzu's aggregated metrics over the command socket.

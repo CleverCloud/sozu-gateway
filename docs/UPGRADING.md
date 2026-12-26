@@ -2606,7 +2606,7 @@ was applied to. At startup the file is resumed only when the Sōzu found
 answers with the same socket identity; a Sōzu that restarted while the
 controller was down is otherwise indistinguishable from one that kept its
 state, because with the static HTTP/HTTPS listeners a fresh Sōzu already dumps
-four records to `save_state` — the previous emptiness probe could never say
+four records to `SaveState` — the previous emptiness probe could never say
 "empty". A file in the old bare-`Ir` format carries no such proof and is
 ignored. On a controller-only restart that discards a legacy file, the new
 empty baseline can only emit *adds*, so anything deleted from Kubernetes while
@@ -3121,9 +3121,10 @@ WARN persisted shadow is unreadable; will re-apply
 ### The procedure
 
 **Restart the Sōzu container as part of the downgrade.** That is the operative
-step: an empty Sōzu makes the controller ignore the persisted shadow outright
-(it probes `save_state` first) and re-apply the full desired state against a
-clean data plane, so there is nothing left to orphan.
+step: a restarted Sōzu is empty and has a new command socket, so the controller
+ignores the persisted shadow, which names the old one (a release from before the
+file named a socket cannot read it at all), and re-applies the full desired
+state against a clean data plane. There is nothing left to orphan.
 
 ```sh
 # roll the whole Pod — both containers share the socket and the volume anyway
