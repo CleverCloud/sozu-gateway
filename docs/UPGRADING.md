@@ -4,6 +4,41 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## Warning Events no longer hold routing back
+
+The Warning Events that report problems on Ingresses, Gateways, routes and
+ListenerSets used to be published one by one before each push to Sōzu. An
+object with thousands of problems, or an apiserver slow to take Events or
+refusing them for a while (each call was then retried for minutes), kept every
+routing change of the instance waiting, endpoint withdrawals included. They are
+now published beside the reconcile, which never waits for them. Nothing to
+configure; what you may notice:
+
+- **An Event can appear a little after the routing change it goes with**, and a
+  problem that comes and goes while the publisher is busy may get none: only
+  the problems of the latest pass are published.
+- **Each publication has 5 seconds** and is not retried on the spot. An Event
+  the apiserver refused or did not answer is tried again on later passes, which
+  a change or the resync brings (`controller.resyncSecs`; with `0`, changes
+  only), a few refused Events at most on each. It used to be remembered as
+  published and never sent again.
+- **A failure is logged at `warn`**, once until every Event went through again
+  (`failed to publish a problem Event`), where it was only at `debug`. If it
+  shows right after the upgrade, check that the controller's role grants
+  `create` on `events.k8s.io` Events: the owners of Ingresses have no other
+  signal.
+- **An object gets one Event per reason**, whose note lists every problem of
+  that reason (as many as fit 1 KiB, the others counted). Two missing Services
+  used to show as one Event repeated, naming the first only, even once that one
+  was fixed. When the list changes, a new Event gives the new list; the earlier
+  ones keep their text until they expire, so read the newest. Anything that
+  matches on the note, such as an alert, now meets several problems in one.
+- **The chart's ClusterRole no longer grants `patch` on Events**, which only
+  served to count repeats. A controller older than the chart keeps publishing,
+  but its repeated Events are refused.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The

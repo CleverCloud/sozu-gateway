@@ -126,8 +126,9 @@ Legend: ✅ supported · 🟡 planned · ❌ not supported.
   most, shared among the rules shown so each keeps its index). A route whose every rule is
   dropped reads `Accepted: False` / `UnsupportedValue` and is not counted; a fully valid route
   has no `PartiallyInvalid`, and the controller removes the one it wrote once the rules are
-  fixed. Each reason is also a Warning Event on the route, its note cut, marked `…`, to fit the
-  1 KiB the apiserver accepts when its text is longer (a long refused regex, for example; every
+  fixed. Each reason is also a Warning Event on the route, one per reason, its note listing the
+  distinct problems of that reason: as many as fit the 1 KiB the apiserver accepts, the others
+  counted, the text of long ones cut, marked `…` (a long refused regex, for example; every
   problem message is held to 900 bytes, each long tenant piece of it clipped first). The
   `Accepted` and `ResolvedRefs` messages that list problems show five at most, the others
   counted, within 8 KiB shared among them: a long diagnostic (a refused regex quotes its

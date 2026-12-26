@@ -913,7 +913,7 @@ fn route_retry_gaps_are_reported_once_per_parent() {
 
 #[test]
 fn retry_reports_fit_an_event_note() {
-    // An Event note over 1 kB is refused, and Events are never retried.
+    // An Event note over 1 kB is refused, at every try.
     for gap in [
         RetryGap::Backoff,
         RetryGap::Disabled { attempts: i64::MIN },

@@ -458,7 +458,7 @@ mod tests {
 
     /// A selector's key and operator are unbounded strings in the CRD, and a
     /// diagnostic quoting them whole would outgrow what the apiserver takes:
-    /// an Event note past 1024 bytes is refused (and never retried), a
+    /// an Event note past 1024 bytes is refused (at every try), a
     /// condition message past 32768 characters gets the whole status patch
     /// refused. Every message naming them stays far below both, whatever
     /// their size, and is cut on a character boundary.

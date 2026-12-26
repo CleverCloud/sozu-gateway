@@ -3392,8 +3392,8 @@ fn grpc_regex_matches_stop_at_a_per_hostname_limit() {
         .any(|f| f.cluster_id.as_deref() == Some(UNAVAILABLE)));
 }
 
-/// Every report is an Event note, which the apiserver refuses past 1 kB and
-/// the controller never retries: legal names at their longest (a GRPCRoute
+/// Every report is an Event note, which the apiserver refuses past 1 kB at
+/// every try: legal names at their longest (a GRPCRoute
 /// service, method or regex takes 1024 characters, a route name 253, a
 /// listener name and a hostname 253) never push one past it, nor does a cut
 /// ever split a multi-byte character.

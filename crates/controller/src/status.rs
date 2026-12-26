@@ -108,7 +108,7 @@ fn problems_message(problems: &[&Problem], fallback: &str) -> String {
 }
 
 /// " (+N more)", or nothing when nothing is left out.
-fn more_suffix(extra: usize) -> String {
+pub(crate) fn more_suffix(extra: usize) -> String {
     if extra > 0 {
         format!(" (+{extra} more)")
     } else {
@@ -122,7 +122,7 @@ fn more_suffix(extra: usize) -> String {
 /// each taking at most an even share of what is left, so what a short entry
 /// does not use goes to the longer ones. A cut is on a character boundary and
 /// marked `…`.
-fn share_out(entries: &[String], suffix: &str, max: usize) -> String {
+pub(crate) fn share_out(entries: &[String], suffix: &str, max: usize) -> String {
     const SEPARATOR: &str = "; ";
     let mut left = max
         .saturating_sub(suffix.len())

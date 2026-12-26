@@ -1220,9 +1220,8 @@ pub struct ClaimedName {
 /// The most a [`Problem::CertificateNameClaimed`] message takes, in bytes.
 ///
 /// The message is an Event note, which the apiserver refuses past 1 kB
-/// (kube-runtime's `Event::note`), and the controller records a refused
-/// publication as seen, so it is never retried: an over-long message is a
-/// report lost for good. Its pieces are tenant-chosen and long — a name
+/// (kube-runtime's `Event::note`) however often it is retried: an over-long
+/// message is a report lost for good. Its pieces are tenant-chosen and long — a name
 /// inferred from a certificate takes up to 4096 bytes, an owner's
 /// `namespace/name` up to 317, a Secret name up to 253 — so the budget is
 /// enforced rather than assumed, with room to spare under the limit.
@@ -1307,7 +1306,7 @@ fn claimed_names_message(secret: &str, names: &[ClaimedName]) -> String {
 }
 
 /// The most any [`Problem`] message takes, in bytes. Every message is an
-/// Event note, refused past 1 kB and then never retried (see
+/// Event note, refused past 1 kB whatever the retries (see
 /// [`CLAIMED_NAMES_MESSAGE_BUDGET`], the same budget), and many carry
 /// tenant-chosen pieces — a GRPCRoute service or method takes up to 1024
 /// bytes, a regex as many — so the whole message is bounded, whatever its
@@ -1752,7 +1751,7 @@ impl std::fmt::Display for Unbounded<'_> {
             ),
             // The listener name and the reference are tenant-chosen (up to
             // 253 bytes each, a reference four such pieces), and the message
-            // is an Event note, refused past 1 kB and never retried (see
+            // is an Event note, refused past 1 kB at every try (see
             // `CLAIMED_NAMES_MESSAGE_BUDGET`): both are clipped, so every
             // message below stays under 900 bytes.
             Problem::ClientCertificateValidationUnsupported {

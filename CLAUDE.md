@@ -172,9 +172,10 @@ then a no-op that still counts as a successful reconcile.
   nothing at all. It costs traffic only when the world moves while they cannot see it, which is
   why a quiet cluster never shows this and an upgrade always does.
 - The shadow is **persisted** to the shared volume (`--shadow-file`, default `/run/sozu/shadow.json`)
-  the moment a socket apply succeeds — before the status/Event apiserver calls that follow, which
-  must never hold the baseline back — and reloaded at startup, so restarting *only* the controller
-  resumes from the real baseline and still prunes orphans. The file carries the **restart
+  the moment a socket apply succeeds — before the status writes that follow, which must never hold
+  the baseline back (Events never do: a task of their own publishes them) — and reloaded at startup,
+  so restarting *only* the controller resumes from the real baseline and still prunes orphans. The
+  file carries the **restart
   generation** of the Sōzu it was applied to (command-socket identity + live worker PIDs) and is
   resumed **only if the Sōzu found at startup answers with the same socket identity**: a Sōzu that
   restarted while the controller was down recreated its socket, so the file is ignored and the full
@@ -590,9 +591,17 @@ name a Gateway once per listener, and matching on `(name, namespace)` alone coll
 into one whose `lastTransitionTime` then moves on every pass.
 `Problem`s also surface to users: as the detail in `False` condition messages, and as Warning
 **Events** on the owning Ingress/Gateway/route/ListenerSet ([`controller/src/events.rs`](crates/controller/src/events.rs),
-diffed against the previous pass so resyncs never flood etcd, each note clipped to the apiserver's
-1 KiB). Every `Problem` message is held to 900 bytes in `Display` already (`EVENT_NOTE_BUDGET`, on
-a character boundary), and the messages carrying long tenant pieces clip each piece first.
+one per object and reason, its note listing the distinct details within the apiserver's 1 KiB,
+diffed against what was already published so resyncs never flood etcd; a changed note is a new
+Event, since the apiserver refuses to edit one and kube's `Recorder` would repeat the old text). A
+pass only **hands its problems over**, before the apply and whatever becomes of it: a task of its
+own publishes them, the latest pass superseding one not yet published, on a client without kube's
+retry layer (minutes of backoff on a 429/503/504) and under a deadline per publication. An Event
+counts as published only once the apiserver took it: a failed one is retried by a later pass, a few
+failures per namespace and per pass at most, with one `warn` per streak. Never await an Event in the
+reconcile loop: a tenant sets their number. Every `Problem` message is held to 900 bytes in
+`Display` already (`EVENT_NOTE_BUDGET`, on a character boundary), and the messages carrying long
+tenant pieces clip each piece first.
 
 **Conformance is documented, not claimed.** Every profile result the run log records is
 `failure` — not "partial", which upstream reserves for skipped tests or unexpected setup steps with
@@ -750,8 +759,9 @@ changes.
   the takeover only against tenants whose objects are all newer. Losers get one
   `CertificateNameClaimed` per certificate, listing the names (a tenant sets their number; keep
   this path linear, see the 100,000-name test) in a message held to 900 bytes, every piece clipped
-  on a character boundary — the apiserver refuses an Event note over 1 kB, so `events.rs` clips
-  every note to 1 KiB, and this budget keeps the list of names whole within it.
+  on a character boundary — the apiserver refuses an Event note over 1 kB, so `events.rs` holds
+  every note to 1 KiB, and this budget keeps the list of names whole within it when it is the
+  object's only problem of that reason.
   Arbitration settles names only: the material a leaf is served with is chosen afterwards among
   **every** entry carrying it, name-less ones included (fullest chain, then smallest material), so
   a holder stripped of its names still lends its chain and losing a name never downgrades another

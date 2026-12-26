@@ -981,6 +981,14 @@ fn bound_ops_config(cfg: &mut kube::Config) {
     cfg.write_timeout = Some(Duration::from_secs(30));
 }
 
+/// The ops bounds, and no retry layer: kube's default one answers a 429, a 503
+/// or a 504 with up to 15 more attempts, minutes of backoff in which the Event
+/// publisher would tell nobody anything else.
+fn bound_events_config(cfg: &mut kube::Config) {
+    bound_ops_config(cfg);
+    cfg.default_retry = false;
+}
+
 /// Classify the probe error: a 404 from the apiserver (what the list returns
 /// when the CRD's group/kind is not served) means the CRD is absent. Matched
 /// by HTTP code, not only by the parsed `NotFound` reason: managed clusters
@@ -1151,7 +1159,7 @@ async fn reconcile(
     stores: &Stores,
     agent: &SozuAgentHandle,
     shadow: &mut shadow::Shadow,
-    problem_events: &mut events::ProblemEvents,
+    problem_events: &events::ProblemEvents,
     referenced_services: &RwLock<BTreeSet<String>>,
     exposure: &[ExposedPort],
 ) -> Result<()> {
@@ -1226,11 +1234,11 @@ async fn reconcile(
 
     // Surface the problems on their owning objects (kubectl describe), before
     // and independent of the apply: a broken Secret must be visible to its
-    // owner even when the socket push fails. Best-effort, diffed against the
-    // previous pass so resyncs do not flood etcd with duplicate events.
-    problem_events
-        .publish_new(&out, &listener_sets.refusals)
-        .await;
+    // owner even when the socket push fails. Only handed over here: a task of
+    // its own publishes, so neither the number of problems nor a slow apiserver
+    // holds the apply back. Best-effort, diffed against what it already
+    // published so resyncs do not flood etcd with duplicate events.
+    problem_events.hand_over(&out, &listener_sets.refusals);
 
     let requests = tr::reconcile(&shadow.ir, &out.ir).context("translate IR to commands")?;
     if requests.is_empty() {
@@ -1294,9 +1302,9 @@ async fn reconcile(
         shadow::persist(&args.shadow_file, shadow);
     }
 
-    // Fence every pass, including one that applied nothing: `publish_new` above
-    // makes apiserver calls, so the pre-build check is not "a moment ago", and
-    // `write_route` guards only the *route*'s identity — nothing downstream
+    // Fence every pass, including one that applied nothing: the build and the
+    // apply above take their time, so the pre-build check is not "a moment
+    // ago", and `write_route` guards only the *route*'s identity — nothing downstream
     // notices that our Gateway was replaced. Worse, its 409 path re-merges and
     // retries, so a stale writer wins the race instead of losing it.
     verify_gateway_identity(args, client).await?;
@@ -1447,7 +1455,7 @@ async fn main() -> Result<()> {
         }
         Client::try_from(cfg).context("create kube client (in-cluster or kubeconfig)")?
     };
-    // Second client for one-shot calls (status writes, Events, probes), with
+    // Second client for one-shot calls (status writes, probes), with
     // tight timeouts. The default client has **no read timeout at all** —
     // `kube::Config` sets `read_timeout: None` in every constructor, and the
     // ~295 s often attributed to it is the *watcher's* idle timeout
@@ -1837,8 +1845,14 @@ async fn main() -> Result<()> {
     let mut sigterm = signal(SignalKind::terminate()).context("install SIGTERM handler")?;
     let mut sigint = signal(SignalKind::interrupt()).context("install SIGINT handler")?;
 
-    // Event publisher for reported problems, with its diff baseline.
-    let mut problem_events = events::ProblemEvents::new(ops_client.clone());
+    // Event publisher for reported problems, on its own task and client.
+    let problem_events = {
+        let mut cfg = kube::Config::infer()
+            .await
+            .context("infer kube config for the Event client")?;
+        bound_events_config(&mut cfg);
+        events::ProblemEvents::spawn(Client::try_from(cfg).context("create the Event client")?)
+    };
 
     // Initial reconcile (full apply). Readiness latches once this succeeds.
     let started = std::time::Instant::now();
@@ -1848,7 +1862,7 @@ async fn main() -> Result<()> {
         &stores,
         &agent,
         &mut shadow,
-        &mut problem_events,
+        &problem_events,
         &referenced_services,
         &exposure,
     )
@@ -2009,7 +2023,7 @@ async fn main() -> Result<()> {
             &stores,
             &agent,
             &mut shadow,
-            &mut problem_events,
+            &problem_events,
             &referenced_services,
             &exposure,
         )
@@ -2500,6 +2514,146 @@ mod tests {
         for t in [cfg.connect_timeout, cfg.read_timeout, cfg.write_timeout] {
             assert!(t.expect("bounded") <= Duration::from_secs(30));
         }
+    }
+
+    /// A store holding `objects`, as its reflector would leave it.
+    fn store_of<K>(objects: Vec<K>) -> Store<K>
+    where
+        K: kube::Resource + Clone + 'static,
+        K::DynamicType: std::hash::Hash + Eq + Clone + Default,
+    {
+        let (store, mut writer) = reflector::store::<K>();
+        for object in objects {
+            writer.apply_watcher_event(&watcher::Event::Apply(object));
+        }
+        store
+    }
+
+    /// The caches of a cluster holding one Ingress and nothing else.
+    fn stores_with_ingress(ingress: serde_json::Value) -> Stores {
+        Stores {
+            ingresses: store_of(vec![serde_json::from_value(ingress).unwrap()]),
+            namespaces: store_of(vec![]),
+            ingress_classes: store_of(vec![]),
+            services: store_of(vec![]),
+            endpointslices: store_of(vec![]),
+            secrets: store_of(vec![]),
+            gateway_classes: store_of(vec![]),
+            gateways: store_of(vec![]),
+            http_routes: store_of(vec![]),
+            reference_grants: store_of(vec![]),
+            tcp_routes: store_of(vec![]),
+            udp_routes: store_of(vec![]),
+            grpc_routes: store_of(vec![]),
+            listener_sets: store_of(vec![]),
+            listener_sets_served: false,
+            backend_tls_policies: store_of(vec![]),
+            config_maps: store_of(vec![]),
+        }
+    }
+
+    /// Events are told beside the apply, never in front of it: a pass goes on
+    /// to Sōzu while the apiserver holds its Event POST for good, and the POST
+    /// goes out even though the push to Sōzu fails.
+    #[tokio::test]
+    async fn a_held_event_neither_delays_the_apply_nor_depends_on_it() {
+        use kube::client::Body;
+        use serde_json::json;
+
+        let (posted, mut posts) = mpsc::unbounded_channel::<String>();
+        let service = tower::service_fn(move |request: http::Request<Body>| {
+            posted
+                .send(format!("{} {}", request.method(), request.uri().path()))
+                .unwrap();
+            std::future::pending::<Result<http::Response<Body>, std::convert::Infallible>>()
+        });
+        let problem_events = events::ProblemEvents::spawn(Client::new(service, "default"));
+
+        let args = Args::try_parse_from(["controller"]).unwrap();
+        // An Ingress whose TLS Secret is missing: a problem to tell, and a
+        // plain HTTP frontend to program.
+        let mut stores = stores_with_ingress(json!({
+            "metadata": { "name": "web", "namespace": "demo", "uid": "u" },
+            "spec": { "ingressClassName": args.class_name,
+                "tls": [{ "hosts": ["web.example.com"], "secretName": "missing" }],
+                "rules": [{ "host": "web.example.com", "http": { "paths": [{
+                    "path": "/", "pathType": "Prefix",
+                    "backend": { "service": { "name": "web", "port": { "number": 80 } } } }] } }] }
+        }));
+        stores.services = store_of(vec![serde_json::from_value(json!({
+            "metadata": { "name": "web", "namespace": "demo" },
+            "spec": { "ports": [{ "port": 80 }] }
+        }))
+        .unwrap()]);
+        // No Sōzu listens there, so the push fails.
+        let agent = SozuAgentHandle::spawn("/nonexistent/sozu.sock").unwrap();
+        let exposure: Vec<ExposedPort> = serde_json::from_str(&args.exposure).unwrap();
+        let unused = Client::new(
+            tower::service_fn(|request: http::Request<Body>| async move {
+                Err::<http::Response<Body>, _>(format!("unexpected call: {}", request.uri()))
+            }),
+            "default",
+        );
+
+        let pass = tokio::time::timeout(
+            Duration::from_secs(20),
+            reconcile(
+                &args,
+                &unused,
+                &stores,
+                &agent,
+                &mut shadow::Shadow::empty(None),
+                &problem_events,
+                &RwLock::default(),
+                &exposure,
+            ),
+        )
+        .await
+        .expect("the pass does not wait for the Event");
+        let failure = format!("{:#}", pass.expect_err("no Sōzu to push to"));
+        assert!(failure.contains("apply requests to sozu"), "{failure}");
+
+        let post = tokio::time::timeout(Duration::from_secs(20), posts.recv())
+            .await
+            .expect("the Event goes out although the push failed");
+        assert_eq!(
+            post.as_deref(),
+            Some("POST /apis/events.k8s.io/v1/namespaces/demo/events")
+        );
+    }
+
+    /// An apiserver refusing Events with a 503 costs one request each, not the
+    /// minutes of backoff kube's default client spends on it.
+    #[tokio::test]
+    async fn an_event_the_apiserver_refuses_is_posted_once() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (accepted, mut connections) = mpsc::unbounded_channel::<()>();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = accepted.send(());
+                let _ = stream.read(&mut [0; 4096]).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\
+                          Connection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+
+        let mut cfg = kube::Config::new(url.parse().unwrap());
+        bound_events_config(&mut cfg);
+        let api: Api<ConfigMap> = Api::namespaced(Client::try_from(cfg).unwrap(), "demo");
+        let answer = tokio::time::timeout(Duration::from_secs(20), api.get("any"))
+            .await
+            .expect("answered at once");
+        assert!(answer.is_err());
+        connections.try_recv().expect("the one attempt");
+        assert!(connections.try_recv().is_err(), "no retry");
     }
 
     #[tokio::test]
