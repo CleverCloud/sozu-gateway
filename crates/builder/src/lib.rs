@@ -964,10 +964,10 @@ pub enum Problem {
         holder: String,
     },
     /// A listener's `allowedRoutes.namespaces.selector` cannot be evaluated —
-    /// an operator this build does not know, a malformed expression, or
-    /// `from: Selector` with no selector at all. The listener fails CLOSED: it
-    /// admits no routes, rather than guessing at a control the Gateway owner
-    /// set precisely to restrict admission.
+    /// an operator this build does not know, a malformed expression, a key or
+    /// value no label can have, or `from: Selector` with no selector at all.
+    /// The listener fails CLOSED: it admits no routes, rather than guessing at
+    /// a control the Gateway owner set precisely to restrict admission.
     NamespaceSelectorInvalid {
         listener: String,
         reason: String,

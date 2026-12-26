@@ -729,10 +729,11 @@ fn listener_kinds(
 /// A listener's `allowedRoutes.namespaces.from` policy.
 ///
 /// `Selector` is evaluated against the Namespace cache's labels. A selector
-/// this build cannot evaluate — an unknown operator, a malformed expression,
-/// `from: Selector` with no selector — still fails CLOSED and is reported
-/// ([`Problem::NamespaceSelectorInvalid`]): guessing at a control the Gateway
-/// owner set precisely to *restrict* admission is the one outcome to avoid.
+/// this build cannot evaluate — an unknown operator, a malformed expression, a
+/// key or value no label can have, `from: Selector` with no selector — still
+/// fails CLOSED and is reported ([`Problem::NamespaceSelectorInvalid`]):
+/// guessing at a control the Gateway owner set precisely to *restrict*
+/// admission is the one outcome to avoid.
 ///
 /// A member of `from` this build does not know falls back to `Same`, the
 /// narrowest policy, for the same reason.
@@ -3182,7 +3183,7 @@ fn push_header_value(
 /// Whether `hostname` is a Gateway API `PreciseHostname`, the type the CRD
 /// gives a `URLRewrite` hostname: 1 to 253 bytes of lowercase RFC 1123 labels,
 /// `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`.
-fn is_precise_hostname(hostname: &str) -> bool {
+pub(crate) fn is_precise_hostname(hostname: &str) -> bool {
     !hostname.is_empty()
         && hostname.len() <= 253
         && hostname.split('.').all(|label| {
