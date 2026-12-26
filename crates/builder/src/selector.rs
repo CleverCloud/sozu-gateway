@@ -12,6 +12,11 @@
 //!    case to guard against, it is the documented meaning.
 //!  - `In`/`NotIn` need a non-empty `values`; `Exists`/`DoesNotExist` must not
 //!    carry one.
+//!  - Every key and value must be one a label can have, `matchLabels` included.
+//!    The CRD takes any string, so a typo gets here, and Kubernetes refuses the
+//!    whole selector for it: a negative operator on a label no namespace can
+//!    carry would otherwise hold for all of them. Such a selector is
+//!    unevaluable too.
 //!
 //! An operator this build does not know — `operator` is a bare string in the
 //! CRD, so a newer Gateway API can introduce one — makes the selector
@@ -74,13 +79,20 @@ impl NamespaceSelector {
         let mut terms = Vec::new();
         // A BTreeMap, so the term order is already deterministic.
         for (key, value) in selector.match_labels.iter().flatten() {
+            if let Err(reason) = check_label("matchLabels", key, [value]) {
+                return NamespaceSelector::Unevaluable(reason);
+            }
             terms.push(Term::Equals {
                 key: key.clone(),
                 value: value.clone(),
             });
         }
         for expr in selector.match_expressions.iter().flatten() {
-            match parse_expression(expr) {
+            let parsed = parse_expression(expr).and_then(|term| {
+                check_label("matchExpressions", &expr.key, expr.values.iter().flatten())?;
+                Ok(term)
+            });
+            match parsed {
                 Ok(term) => terms.push(term),
                 Err(reason) => return NamespaceSelector::Unevaluable(reason),
             }
@@ -140,13 +152,66 @@ impl NamespaceSelector {
     }
 }
 
-/// The most a quoted key or operator takes in a reason. Both are unbounded
-/// strings in the CRD, and the reason ends up in condition messages and Event
-/// notes, which the apiserver refuses past 32768 characters and 1024 bytes.
+/// The most a quoted key, value or operator takes in a reason. All are
+/// unbounded strings in the CRD, and the reason ends up in condition messages
+/// and Event notes, which the apiserver refuses past 32768 characters and 1024
+/// bytes.
 const SELECTOR_PIECE_MAX: usize = 128;
 /// The most a whole reason takes, in bytes: quoting a piece can escape it
 /// longer than its clip, and the bound must hold whatever the input.
 const SELECTOR_REASON_MAX: usize = 512;
+
+/// Refuse a key or a value no label can have, naming it and the `field` of the
+/// selector that holds it.
+fn check_label<'a>(
+    field: &str,
+    key: &str,
+    values: impl IntoIterator<Item = &'a String>,
+) -> Result<(), String> {
+    let shown_key = crate::clip(key, SELECTOR_PIECE_MAX);
+    let refusal = |reason: String| Err(crate::clip(&reason, SELECTOR_REASON_MAX).into_owned());
+    if !is_label_key(key) {
+        return refusal(format!(
+            "{field} key {shown_key:?} is not a valid label key: an optional lowercase DNS name \
+             (at most 253 characters) and '/', then 1 to 63 letters, digits, '-', '_' or '.', \
+             starting and ending with a letter or digit"
+        ));
+    }
+    match values.into_iter().find(|v| !is_label_value(v)) {
+        Some(value) => refusal(format!(
+            "{field}[{shown_key}] value {:?} is not a valid label value: at most 63 letters, \
+             digits, '-', '_' or '.', starting and ending with a letter or digit",
+            crate::clip(value, SELECTOR_PIECE_MAX)
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Kubernetes' `IsQualifiedName`: a name, after an optional DNS-1123 subdomain
+/// and a `/`.
+fn is_label_key(key: &str) -> bool {
+    let name = match key.split_once('/') {
+        // A second `/` ends up in the name, which cannot hold one.
+        Some((prefix, name)) if crate::gateway::is_precise_hostname(prefix) => name,
+        Some(_) => return false,
+        None => key,
+    };
+    !name.is_empty() && is_label_value(name)
+}
+
+/// Kubernetes' `IsValidLabelValue`: empty, or the same grammar as a key's name.
+fn is_label_value(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let (Some(first), Some(last)) = (bytes.first(), bytes.last()) else {
+        return true;
+    };
+    bytes.len() <= 63
+        && first.is_ascii_alphanumeric()
+        && last.is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
 
 fn parse_expression(expr: &ApiExpression) -> Result<Term, String> {
     let values: BTreeSet<String> = expr.values.iter().flatten().cloned().collect();
@@ -302,6 +367,126 @@ mod tests {
         assert!(!missing.matches(&labels(&[])));
     }
 
+    /// Kubernetes refuses the whole selector when a key or a value is not one a
+    /// label can have. Evaluated instead, a negative operator on it would hold
+    /// for every namespace, so each case must admit nothing and name the
+    /// offending piece.
+    #[test]
+    fn a_key_or_value_no_label_can_have_fails_closed() {
+        let long_name = "k".repeat(64);
+        let long_prefix = format!("{}.io/team", "p".repeat(251));
+        let long_value = "v".repeat(64);
+        let bad_keys = [
+            "",
+            "tenant tier",
+            "team\n",
+            "équipe",
+            "-team",
+            "team.",
+            "/team",
+            "example.com/",
+            "example.com/a/b",
+            "Example.com/team",
+            "example..com/team",
+            "-example.com/team",
+            "example_com/team",
+            &long_name,
+            &long_prefix,
+        ];
+        let bad_values = [
+            "yes!",
+            "a b",
+            " yes",
+            "yes\n",
+            "é",
+            "-yes",
+            "yes_",
+            &long_value,
+        ];
+        // Every namespace shape a term could be wrongly satisfied by.
+        let namespaces = [labels(&[]), labels(&[("restricted", "yes")])];
+
+        let mut cases = Vec::new();
+        for key in bad_keys {
+            for case in [
+                json!({ "matchLabels": { key: "yes" } }),
+                json!({ "matchExpressions": [{ "key": key, "operator": "In", "values": ["yes"] }] }),
+                json!({ "matchExpressions": [{ "key": key, "operator": "NotIn", "values": ["yes"] }] }),
+                json!({ "matchExpressions": [{ "key": key, "operator": "Exists" }] }),
+                json!({ "matchExpressions": [{ "key": key, "operator": "DoesNotExist" }] }),
+            ] {
+                cases.push((case, key));
+            }
+        }
+        for value in bad_values {
+            for case in [
+                json!({ "matchLabels": { "restricted": value } }),
+                // Beside a valid value: one bad value refuses the selector,
+                // whichever way the set reads.
+                json!({ "matchExpressions": [
+                    { "key": "restricted", "operator": "In", "values": ["yes", value] }] }),
+                json!({ "matchExpressions": [
+                    { "key": "restricted", "operator": "NotIn", "values": ["no", value] }] }),
+                // Beside a term that holds.
+                json!({ "matchExpressions": [
+                    { "key": "other", "operator": "DoesNotExist" },
+                    { "key": "restricted", "operator": "NotIn", "values": [value] }] }),
+            ] {
+                cases.push((case, value));
+            }
+        }
+        for (case, piece) in cases {
+            let s = NamespaceSelector::parse(Some(&selector(case.clone())));
+            for ns in &namespaces {
+                assert!(!s.matches(ns), "{case} must admit nothing");
+            }
+            let reason = s.unevaluable().expect("unevaluable");
+            let shown = format!("{:?}", crate::clip(piece, SELECTOR_PIECE_MAX));
+            assert!(reason.contains(&shown), "{case}: {reason}");
+        }
+    }
+
+    /// The bounds of the grammar, from the inside: what Kubernetes accepts must
+    /// keep being evaluated.
+    #[test]
+    fn every_key_and_value_a_label_can_have_is_evaluated() {
+        let long_name = "k".repeat(63);
+        // 253 characters of prefix. The apiserver bounds the whole prefix, not
+        // each of its labels.
+        let long_prefix = format!("{}.io/{long_name}", "p".repeat(250));
+        let long_value = "v".repeat(63);
+        for key in [
+            "a",
+            "0",
+            "Team_a.b-c",
+            "kubernetes.io/metadata.name",
+            "a-b.0/Team",
+            &long_name,
+            &long_prefix,
+        ] {
+            for value in ["", "0", "Yes", "a_b.c-d", &long_value] {
+                let ns = labels(&[(key, value)]);
+                for (case, holds) in [
+                    (json!({ "matchLabels": { key: value } }), true),
+                    (
+                        json!({ "matchExpressions": [
+                            { "key": key, "operator": "In", "values": [value] }] }),
+                        true,
+                    ),
+                    (
+                        json!({ "matchExpressions": [
+                            { "key": key, "operator": "NotIn", "values": [value] }] }),
+                        false,
+                    ),
+                ] {
+                    let s = NamespaceSelector::parse(Some(&selector(case.clone())));
+                    assert_eq!(s.unevaluable(), None, "{case}");
+                    assert_eq!(s.matches(&ns), holds, "{case}");
+                }
+            }
+        }
+    }
+
     /// Key and operator are unbounded strings in the CRD: the reason quotes
     /// them clipped on a character boundary, and stays bounded even when
     /// quoting escapes them longer than their clip.
@@ -325,6 +510,26 @@ mod tests {
             assert!(reason.contains('…'), "the cut is marked: {reason}");
             assert!(!s.matches(&labels(&[("team", "web")])));
         }
+
+        // Keys and values refused for their syntax are quoted under the same
+        // bounds, `matchLabels` included.
+        let long = "\u{1}".repeat(40_000);
+        for case in [
+            json!({ "matchLabels": { &long: "web" } }),
+            json!({ "matchLabels": { "team": &long } }),
+            json!({ "matchExpressions": [{ "key": &long, "operator": "DoesNotExist" }] }),
+            json!({ "matchExpressions": [
+                { "key": "team", "operator": "NotIn", "values": [&long] }] }),
+        ] {
+            let s = NamespaceSelector::parse(Some(&selector(case)));
+            let reason = s.unevaluable().expect("unevaluable");
+            assert!(
+                reason.len() <= SELECTOR_REASON_MAX,
+                "{} bytes",
+                reason.len()
+            );
+            assert!(reason.contains('…'), "the cut is marked: {reason}");
+        }
     }
 
     /// `allowedListeners` carries the same label selector under a type of its
@@ -340,6 +545,14 @@ mod tests {
         let theirs = NamespaceSelector::parse_allowed_listeners(Some(&listeners));
         assert_eq!(theirs, NamespaceSelector::parse(Some(&selector(shape))));
         assert!(theirs.matches(&labels(&[("tier", "web"), ("env", "prod")])));
+
+        let malformed: ListenersSelector = serde_json::from_value(json!({
+            "matchExpressions": [{ "key": "tenant tier", "operator": "DoesNotExist" }]
+        }))
+        .unwrap();
+        let refused = NamespaceSelector::parse_allowed_listeners(Some(&malformed));
+        assert!(refused.unevaluable().is_some());
+        assert!(!refused.matches(&labels(&[])));
 
         let missing = NamespaceSelector::parse_allowed_listeners(None);
         assert!(missing
