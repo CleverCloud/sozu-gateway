@@ -15,7 +15,10 @@ metadata:
     {{- include "sozu-gateway.labels" . | nindent 4 }}
 rules:
   # Infrastructure ownership needs Gateway identity and class membership.
-  # Routing objects and TLS Secrets remain available only to route controllers.
+  # Routing objects and Secrets are not granted here, but this is no isolation
+  # from them: the Role below creates Deployments, and a Pod may run under any
+  # ServiceAccount of the release namespace, the controller's included, which
+  # reads every Secret of the cluster.
   - apiGroups: ["gateway.networking.k8s.io"]
     resources: ["gatewayclasses", "gateways"]
     verbs: ["get", "list", "watch"]
@@ -45,6 +48,10 @@ metadata:
 rules:
   # All generated workloads live beside the installation anchor. Gateway
   # namespaces never acquire workloads or write grants from this provisioner.
+  # RBAC cannot limit `create` to those workloads, nor the other verbs to names
+  # unknown in advance, so these rules reach every Deployment, Service and
+  # ConfigMap of the namespace, and through a Pod its Secrets: keep the release
+  # in a namespace of its own.
   - apiGroups: ["apps"]
     resources: ["deployments"]
     verbs: ["get", "list", "create", "patch", "delete"]

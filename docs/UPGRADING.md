@@ -2661,7 +2661,10 @@ The Gateway API CRDs must already be installed. Remove any manually scoped
 Gateway deployments before enabling provisioning to avoid duplicate workers for
 the same Gateway. Creating a Gateway on this class allocates workloads and,
 with the default Service type, a LoadBalancer in the release namespace; grant
-Gateway creation rights with that infrastructure cost in mind.
+Gateway creation rights with that infrastructure cost in mind. The tenant's own
+ResourceQuota does not count them and nothing caps their number: an object-count
+quota on Gateways in each tenant namespace
+([example](features.md#what-the-serviceaccounts-can-reach)) does.
 
 Provisioning is disabled by default to preserve existing addresses and routing
 on upgrade. Enabling it moves all owned Gateways to new Services; disabling it
@@ -2674,6 +2677,9 @@ external address. NodePort address publication is not implemented.
 The provisioner runs separately with one replica and a `Recreate` update strategy.
 Its write permissions cover infrastructure only in the release namespace;
 workers retain their existing routing permissions and cannot create workloads.
+The right to create Deployments is still a right to run Pods under any
+ServiceAccount of that namespace and with any of its Secrets, so give the
+release a namespace that holds nothing else.
 Each worker still keeps its own Kubernetes caches and programs its co-located
 Sōzu through the local command socket. This change automates infrastructure; a
 shared routing controller and remote configuration transport are separate work.

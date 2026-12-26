@@ -39,8 +39,9 @@ still contribute to convergence time.
 
 **Ingress** and **Gateway API** (`GatewayClass` / `Gateway` / `HTTPRoute` / `GRPCRoute` / `TCPRoute` / `UDPRoute` /
 `ReferenceGrant`, with `Accepted` / `Programmed` / `ResolvedRefs` / `PartiallyInvalid` status) routing through one shared
-IR; exact + wildcard hosts; `Prefix` / `Exact` / regex paths; TLS termination from Secrets with SNI
-and zero-gap rotation; pod-IP backends from `EndpointSlice`s; HTTPRoute filters (header edits,
+IR; exact + wildcard hosts; `Prefix` / `Exact` / regex paths (overlapping paths of one host must go to
+one Service, see [known limits](docs/features.md#overlapping-paths-on-one-host)); TLS termination from
+Secrets with SNI and zero-gap rotation; pod-IP backends from `EndpointSlice`s; HTTPRoute filters (header edits,
 redirects, and host and full-path rewrites); raw TCP / UDP (L4) forwarding; Prometheus `/metrics`; and idempotent
 hot reload with no proxy restart.
 
@@ -85,7 +86,7 @@ The controller is configured entirely through the Helm chart
 | Value | Default | Description |
 | ----- | ------- | ----------- |
 | `replicaCount` | `2` | Data-plane replicas. `topologySpreadConstraints` prefers one per node, and per zone where nodes are labelled |
-| `gatewayProvisioning.enabled` | `false` | Automatically create dedicated Deployments and Services for owned Gateways; keep the default instance for Ingress. [Configuration and migration](docs/UPGRADING.md#automatic-gateway-instances) |
+| `gatewayProvisioning.enabled` | `false` | Automatically create dedicated Deployments and Services for owned Gateways; keep the default instance for Ingress. Install the release in a namespace of its own, and bound who creates Gateways with a quota ([why](docs/features.md#what-the-serviceaccounts-can-reach)). [Configuration and migration](docs/UPGRADING.md#automatic-gateway-instances) |
 | `image.sozu.tag` | the Sōzu release the controller is built against | Must name Sōzu 2.3.4 or later, or the render fails: `helm upgrade --reuse-values` from a chart up to v0.5.0 keeps its 2.1/2.2 tag, so upgrade with `--reset-then-reuse-values` instead (Helm ignores it beside `--reuse-values`). Read before an `@sha256:` digest; a tag naming no version (`latest`, a commit SHA) is not checked. [Details](docs/UPGRADING.md#the-chart-refuses-a-sōzu-image-older-than-234) |
 | `ingressClass.name` | `sozu` | Name of the created `IngressClass`. The chart creates no `GatewayClass`: create one whose `controllerName` is `ingressClass.controllerValue` (`sozu.io/gateway-controller`) |
 | `ingressClass.default` | `false` | Make it the cluster's default `IngressClass` |
@@ -115,6 +116,7 @@ A few behaviours worth knowing:
 ## Docs
 
 - [Feature matrix](docs/features.md) — supported / planned / not supported, with Sōzu's hard limits.
+- [Trust model and known limits](docs/features.md#trust-model-and-known-limits) — read it before sharing a gateway between teams.
 - [Installation guide](docs/getting-started/installation.md) — install, verify, Gateway API, source, upgrade, uninstall.
 - [End-to-end results](docs/E2E-RESULTS.md) — what was validated on a live cluster, and how to reproduce it.
 - [Upgrading](docs/UPGRADING.md) — breaking changes and how to migrate.
