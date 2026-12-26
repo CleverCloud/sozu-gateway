@@ -33,6 +33,13 @@ pub struct Shadow {
     /// non-empty `ir` is reset on the first successful probe.
     #[serde(default)]
     pub generation: Option<SozuGeneration>,
+    /// Whether a whole reconcile has succeeded against that Sōzu, which is
+    /// what `/readyz` latches on. `ir` cannot tell: a first apply that failed
+    /// part-way records what landed, and a reset persists an empty IR under
+    /// the new Sōzu's generation. A file from before the field reads `false`,
+    /// so its Pod waits for the first reconcile, as it did then.
+    #[serde(default)]
+    pub programmed: bool,
     /// The last successfully applied IR (private keys redacted on disk).
     #[serde(default)]
     pub ir: Ir,
@@ -42,6 +49,7 @@ impl Shadow {
     pub fn empty(generation: Option<SozuGeneration>) -> Self {
         Self {
             generation,
+            programmed: false,
             ir: Ir::default(),
         }
     }
@@ -85,6 +93,7 @@ pub fn load_initial(shadow_file: &str, current: Option<&SozuGeneration>) -> Shad
             info!(file = %shadow_file, "resumed shadow from persisted state (same Sōzu socket)");
             Shadow {
                 generation: Some(current.clone()),
+                programmed: persisted.programmed,
                 ir: persisted.ir,
             }
         }
@@ -113,8 +122,9 @@ pub enum GenerationCheck {
     /// The probe succeeded and the generation matches the baseline (or there
     /// was nothing applied to lose); the shadow stands.
     Unchanged,
-    /// The probe succeeded, the socket changed under a non-empty shadow,
-    /// and the shadow was reset — a full re-apply is due.
+    /// The probe succeeded, the socket changed under a shadow that claims
+    /// something of Sōzu (see [`should_reset`]), and the shadow was reset — a
+    /// full re-apply is due.
     Reset,
     /// The probe failed; nothing was decided. The caller must retry: never
     /// reset (a blind full re-apply) and never conclude "no restart" from an
@@ -145,9 +155,9 @@ pub enum GenerationCheck {
 ///
 /// On success the baseline advances to the observed generation. A missing
 /// baseline (the startup capture failed) resets too when the shadow is
-/// non-empty: with no established generation there is no proof Sōzu still
-/// holds what the shadow claims, and one extra full re-apply is the safe way
-/// out.
+/// non-empty or marked programmed: with no established generation there is no
+/// proof Sōzu still holds what the shadow claims, and one extra full re-apply
+/// is the safe way out.
 pub async fn check_restart_generation(
     agent: &SozuAgentHandle,
     shadow: &mut Shadow,
@@ -157,13 +167,19 @@ pub async fn check_restart_generation(
         warn!(error = %e, "could not query Sōzu's generation; keeping the shadow and retrying");
         return GenerationCheck::ProbeFailed;
     }
-    let outcome = if should_reset(&probe, shadow.generation.as_ref(), &shadow.ir) {
+    let outcome = if should_reset(
+        &probe,
+        shadow.generation.as_ref(),
+        &shadow.ir,
+        shadow.programmed,
+    ) {
         warn!(
             baseline = ?shadow.generation,
             current = ?probe.as_ref().ok(),
             "Sōzu's command socket changed (restarted?); resetting the shadow to re-apply the full state"
         );
         shadow.ir = Ir::default();
+        shadow.programmed = false;
         GenerationCheck::Reset
     } else {
         GenerationCheck::Unchanged
@@ -187,20 +203,23 @@ pub async fn check_restart_generation(
 /// Pure reset decision, keyed on (probe result, socket change, shadow
 /// emptiness). A probe *error* never resets (a transient failure must not
 /// trigger a full blind re-apply — the caller retries), and an empty shadow
-/// never resets (nothing applied, nothing to lose). On a successful probe the
-/// shadow is reset when the command socket differs from the baseline's — a
-/// worker bounce on the same socket does not count — or when no baseline was
-/// ever established (an unproven generation under a claimed-applied shadow is
-/// not trustworthy).
+/// that is not `programmed` never resets (nothing applied, nothing to lose).
+/// An empty one that is `programmed` does: a gateway without routes is ready,
+/// and that claim must not pass to a Sōzu no whole reconcile has reached. On a
+/// successful probe the shadow is reset when the command socket differs from
+/// the baseline's — a worker bounce on the same socket does not count — or
+/// when no baseline was ever established (an unproven generation under a
+/// claimed-applied shadow is not trustworthy).
 fn should_reset(
     probe: &Result<SozuGeneration, SozuError>,
     baseline: Option<&SozuGeneration>,
     shadow: &Ir,
+    programmed: bool,
 ) -> bool {
     let Ok(generation) = probe else {
         return false;
     };
-    if *shadow == Ir::default() {
+    if *shadow == Ir::default() && !programmed {
         return false;
     }
     match baseline {
@@ -270,6 +289,16 @@ pub fn replay_acknowledged(
     true
 }
 
+/// Record, once per Sōzu, that a whole reconcile succeeded against it, so a
+/// controller restarted alone knows this data plane is serving before it has
+/// rebuilt anything (see [`Shadow::programmed`]).
+pub fn record_programmed(shadow_file: &str, shadow: &mut Shadow) {
+    if !shadow.programmed {
+        shadow.programmed = true;
+        persist(shadow_file, shadow);
+    }
+}
+
 /// Persist the shadow. Best-effort: a write failure must never fail a reconcile.
 ///
 /// Written atomically — temp file in the same directory, `sync_all`, then
@@ -290,6 +319,7 @@ pub fn persist(shadow_file: &str, shadow: &Shadow) {
     }
     let redacted = Shadow {
         generation: shadow.generation.clone(),
+        programmed: shadow.programmed,
         ir: redact_private_keys(&shadow.ir),
     };
     let bytes = match serde_json::to_vec(&redacted) {
@@ -369,14 +399,20 @@ mod tests {
         let mut restarted = generation([201, 202]);
         restarted.socket.inode += 7;
         restarted.socket.changed_secs += 1;
-        assert!(should_reset(&Ok(restarted), Some(&baseline), &applied));
+        assert!(should_reset(
+            &Ok(restarted),
+            Some(&baseline),
+            &applied,
+            false
+        ));
         // The same PID set can never mask that: only the socket is compared.
         let mut same_pids_new_socket = baseline.clone();
         same_pids_new_socket.socket.changed_secs += 1;
         assert!(should_reset(
             &Ok(same_pids_new_socket),
             Some(&baseline),
-            &applied
+            &applied,
+            false
         ));
         // A worker bounce on the same socket (`worker_automatic_restart`) does
         // NOT reset: the main process re-feeds its state to the new worker, so
@@ -385,7 +421,8 @@ mod tests {
         assert!(!should_reset(
             &Ok(generation([101, 103])),
             Some(&baseline),
-            &applied
+            &applied,
+            false
         ));
         // Container restarts can reuse every PID; a new socket still resets.
         let mut replaced_socket = baseline.clone();
@@ -393,34 +430,60 @@ mod tests {
         assert!(should_reset(
             &Ok(replaced_socket),
             Some(&baseline),
-            &applied
+            &applied,
+            false
         ));
         // Even if the filesystem reuses the inode, a later ctime distinguishes it.
         let mut reused_inode = baseline.clone();
         reused_inode.socket.changed_nanos += 1;
-        assert!(should_reset(&Ok(reused_inode), Some(&baseline), &applied));
+        assert!(should_reset(
+            &Ok(reused_inode),
+            Some(&baseline),
+            &applied,
+            false
+        ));
         // Same socket and worker set: a transient reconnect preserves the shadow.
         assert!(!should_reset(
             &Ok(baseline.clone()),
             Some(&baseline),
-            &applied
+            &applied,
+            false
         ));
         // Nothing was ever applied: nothing a restarted Sōzu could have lost.
         let mut restarted_again = generation([201, 202]);
         restarted_again.socket.inode += 1;
-        assert!(!should_reset(&Ok(restarted_again), Some(&baseline), &empty));
+        assert!(!should_reset(
+            &Ok(restarted_again.clone()),
+            Some(&baseline),
+            &empty,
+            false
+        ));
+        // ... unless an empty state was wholly applied: that Sōzu is gone.
+        assert!(should_reset(
+            &Ok(restarted_again),
+            Some(&baseline),
+            &empty,
+            true
+        ));
+        assert!(!should_reset(
+            &Ok(baseline.clone()),
+            Some(&baseline),
+            &empty,
+            true
+        ));
         // A probe error must never trigger a full blind re-apply — the caller
         // keeps the reconnect pending and retries.
         assert!(!should_reset(
             &Err(sozu_gw_agent::SozuError::WorkerGone),
             Some(&baseline),
-            &applied
+            &applied,
+            false
         ));
         // No baseline was ever captured while the shadow claims applied state:
         // the generation is unproven, so reset (one extra full re-apply).
-        assert!(should_reset(&Ok(baseline.clone()), None, &applied));
+        assert!(should_reset(&Ok(baseline.clone()), None, &applied, false));
         // ... but an empty shadow with no baseline is just a fresh start.
-        assert!(!should_reset(&Ok(baseline), None, &empty));
+        assert!(!should_reset(&Ok(baseline), None, &empty, false));
     }
 
     #[tokio::test]
@@ -451,6 +514,7 @@ mod tests {
         };
         let mut state = Shadow {
             generation: baseline.take(),
+            programmed: true,
             ir: shadow.clone(),
         };
         let before = state.clone();
@@ -493,6 +557,7 @@ mod tests {
         };
         let shadow = Shadow {
             generation: Some(generation_fixture([7, 8])),
+            programmed: true,
             ir,
         };
         persist(path, &shadow);
@@ -535,6 +600,7 @@ mod tests {
             path,
             &Shadow {
                 generation: Some(generation_fixture([7, 8])),
+                programmed: true,
                 ir: ir_with_certificate(),
             },
         );
@@ -721,6 +787,7 @@ mod tests {
             &path,
             &Shadow {
                 generation: Some(written.clone()),
+                programmed: true,
                 ir: applied_ir(),
             },
         );
@@ -741,6 +808,7 @@ mod tests {
             &path,
             &Shadow {
                 generation: Some(generation_fixture([7, 8])),
+                programmed: true,
                 ir: applied_ir(),
             },
         );
@@ -762,6 +830,7 @@ mod tests {
             &path,
             &Shadow {
                 generation: Some(generation_fixture([7, 8])),
+                programmed: true,
                 ir: applied_ir(),
             },
         );
@@ -807,6 +876,7 @@ mod tests {
         let generation = Some(generation_fixture([7, 8]));
         let fresh = || Shadow {
             generation: generation.clone(),
+            programmed: true,
             ir: applied.clone(),
         };
 
@@ -840,6 +910,44 @@ mod tests {
         let mut shadow = fresh();
         assert!(replay_acknowledged(&path, &mut shadow, &desired, &batch, 2));
         assert_eq!(shadow.ir, desired);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The first apply on a Sōzu can land in part: the file then holds a
+    /// baseline to diff from, not a programmed data plane. A whole reconcile
+    /// makes it one, and a batch that fails later does not undo that, as it
+    /// does not unset readiness.
+    #[test]
+    fn only_a_whole_reconcile_records_a_programmed_sozu() {
+        let path = temp_shadow_path("programmed");
+        let _ = std::fs::remove_file(&path);
+        let current = generation_fixture([7, 8]);
+        let mut desired = applied_ir();
+        desired.clusters.push(sozu_gw_ir::Cluster {
+            id: "demo.api.80".into(),
+            ..desired.clusters[0].clone()
+        });
+        let mut shadow = Shadow::empty(Some(current.clone()));
+        let batch = sozu_gw_translator::reconcile(&shadow.ir, &desired).expect("translate");
+        assert!(replay_acknowledged(&path, &mut shadow, &desired, &batch, 1));
+        let resumed = load_initial(&path, Some(&current));
+        assert_eq!(resumed, shadow);
+        assert!(!resumed.programmed);
+
+        shadow.ir = desired.clone();
+        record_programmed(&path, &mut shadow);
+        assert_eq!(load_initial(&path, Some(&current)), shadow);
+        assert!(shadow.programmed);
+
+        let batch = sozu_gw_translator::reconcile(&desired, &applied_ir()).expect("translate");
+        assert!(replay_acknowledged(
+            &path,
+            &mut shadow,
+            &applied_ir(),
+            &batch,
+            batch.len()
+        ));
+        assert!(load_initial(&path, Some(&current)).programmed);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -878,6 +986,7 @@ mod tests {
         let generation = Some(generation_fixture([7, 8]));
         let fresh = || Shadow {
             generation: generation.clone(),
+            programmed: true,
             ir: legacy.clone(),
         };
         let reload = || -> Shadow {
@@ -931,6 +1040,7 @@ mod tests {
         let batch = sozu_gw_translator::reconcile(&applied, &desired).expect("translate");
         let fresh = Shadow {
             generation: Some(generation_fixture([7, 8])),
+            programmed: true,
             ir: applied.clone(),
         };
 

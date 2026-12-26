@@ -68,7 +68,8 @@ Why it held: the rolling update keeps the old, already-programmed Pod serving un
 the time the LoadBalancer routes to it, the routes exist.
 
 > **Program gap — now gated.** The controller container exposes `/readyz`, which turns green only
-> after its first successful reconcile (Sōzu programmed). A fresh Pod is therefore `Ready` — and
+> after its first successful reconcile (Sōzu programmed), or at once when its container restarted
+> alone beside a Sōzu that a previous one had programmed. A fresh Pod is therefore `Ready` — and
 > joins the Service — only once its routes exist, closing the cold-start "program gap" the plain
 > Sōzu TCP probe left open. A robust data-plane upgrade wants `replicaCount >= 2` and
 > `maxUnavailable=0`, both of which the chart now defaults to. Keep the controller's
@@ -591,7 +592,7 @@ not identically, and only one of the two is gap-free.
 
 | Case | Behaviour |
 | ---- | --------- |
-| Controller restarts, Sōzu stays up | Gap-free. The persisted shadow is reloaded (`resumed shadow from persisted state`) and **zero** requests are re-applied — the baseline is real, so orphans are still pruned. |
+| Controller restarts, Sōzu stays up | Gap-free in the data plane: Sōzu keeps serving every route. The Pod itself is NotReady while the controller container is down and until its next readiness probe, but `/readyz` does not wait for the caches to sync again. The persisted shadow is reloaded (`resumed shadow from persisted state`) and **zero** requests are re-applied — the baseline is real, so orphans are still pruned. |
 | Sōzu restarts, controller stays up | Detected and repaired, but **not instantly**. Sōzu comes back holding no routes while the in-memory shadow still claims everything is applied, so the diff stays empty and requests 404 until the controller notices. |
 
 Detection of the second case is **polled, not pushed**: the worker-generation

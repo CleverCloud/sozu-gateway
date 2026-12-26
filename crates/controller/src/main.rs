@@ -683,14 +683,22 @@ fn class_is_default(stores: &Stores, class_name: &str) -> bool {
     })
 }
 
-/// Latch readiness on a successful reconcile (logging the transition). A later
-/// transient failure never unsets it — that would pull a still-programmed Pod
-/// out of the Service's endpoints. Only [`unmark_ready`] does, when Sōzu is
-/// known to hold nothing.
+/// Latch readiness on a successful reconcile, or on a shadow resumed from one
+/// ([`resume_shadow`]), logging the transition. A later transient failure never
+/// unsets it — that would pull a still-programmed Pod out of the Service's
+/// endpoints. Only [`unmark_ready`] does, when Sōzu is known to hold nothing.
 fn mark_ready(ready: &AtomicBool) {
     if !ready.swap(true, Ordering::Relaxed) {
         info!("controller ready: Sōzu is programmed");
     }
+}
+
+/// What a whole successful reconcile establishes: this Sōzu is programmed. It
+/// is recorded in the shadow file and latches readiness, always together: the
+/// record is what lets a controller restarted alone latch it again at once.
+fn mark_programmed(shadow_file: &str, shadow: &mut shadow::Shadow, ready: &AtomicBool) {
+    shadow::record_programmed(shadow_file, shadow);
+    mark_ready(ready);
 }
 
 /// Drop readiness (logging the transition): Sōzu restarted with empty state,
@@ -1024,6 +1032,133 @@ async fn probe_sozu_generation(
     }
     readiness_after_check(ready, outcome);
     outcome
+}
+
+/// The liveness tick's first question while Sōzu was last seen unreachable: a
+/// plain `Status`, so a data plane that is still down costs one debug line per
+/// tick rather than the generation check's warning. The authoritative check
+/// runs once the socket answers again.
+async fn sozu_answers_again(agent: &SozuAgentHandle) -> bool {
+    match agent.generation().await {
+        Ok(_) => {
+            info!("Sōzu is answering the command socket again");
+            true
+        }
+        Err(e) => {
+            debug!(error = %e, "Sōzu still unreachable; retrying on the next liveness tick");
+            false
+        }
+    }
+}
+
+/// Load the persisted shadow against the Sōzu answering now, and latch
+/// readiness when it records a whole reconcile that Sōzu still holds: a
+/// controller that restarted alone has nothing to re-apply before its Pod can
+/// serve. Returns the shadow with the reconnect epoch it was checked at, or
+/// `None` when Sōzu's generation could not be established: that is no proof,
+/// so nothing is resumed.
+async fn resume_shadow(
+    agent: &SozuAgentHandle,
+    shadow_file: &str,
+    self_metrics: &metrics::SelfMetrics,
+    ready: &AtomicBool,
+) -> Option<(shadow::Shadow, u64)> {
+    // Read the reconnect epoch *before* asking for the generation: a reconnect
+    // landing during that await must leave the epoch ahead of this baseline so
+    // the conditional probe below fires, instead of acknowledging it unseen and
+    // trusting a generation from a socket that has since gone.
+    let mut acked_reconnects = agent.reconnect_epoch();
+    // Capture the generation, then resume the persisted shadow only if it was
+    // written against the same command socket: a Sōzu that restarted while the
+    // controller was down recreated its socket and holds nothing the file
+    // describes.
+    let generation = match agent.generation().await {
+        Ok(generation) => generation,
+        Err(e) => {
+            debug!(error = %e, "could not capture Sōzu's generation baseline");
+            return None;
+        }
+    };
+    let mut shadow = shadow::load_initial(shadow_file, Some(&generation));
+    if agent.reconnect_epoch() != acked_reconnects
+        && probe_sozu_generation(
+            agent,
+            &mut acked_reconnects,
+            &mut shadow,
+            shadow_file,
+            self_metrics,
+            ready,
+        )
+        .await
+            == shadow::GenerationCheck::ProbeFailed
+    {
+        return None;
+    }
+    if shadow.programmed {
+        mark_ready(ready);
+    }
+    Some((shadow, acked_reconnects))
+}
+
+/// Resume the persisted shadow, then wait for `sync` (the informer caches).
+/// The shadow comes first because the Pod it describes is already serving,
+/// and the caches can take up to their timeout to fill. Readiness latched
+/// that early has to be watched as it is later on: every `sozu_probe` tick
+/// checks the generation, so a Sōzu that restarts during the wait still takes
+/// the Pod out of the Service. A Sōzu that did not answer yet (both
+/// containers starting) is asked again on the same ticks, and a last time
+/// once the caches are in. Returns the reconnect epoch acknowledged so far
+/// beside the shadow and the outcome of `sync`.
+async fn sync_with_resumed_shadow<T>(
+    sync: impl std::future::Future<Output = T>,
+    agent: &SozuAgentHandle,
+    shadow_file: &str,
+    self_metrics: &metrics::SelfMetrics,
+    ready: &AtomicBool,
+    mut sozu_probe: Option<&mut tokio::time::Interval>,
+) -> (T, shadow::Shadow, u64) {
+    tokio::pin!(sync);
+    let mut resumed = resume_shadow(agent, shadow_file, self_metrics, ready).await;
+    let mut synced = None;
+    let mut sozu_unreachable = false;
+    loop {
+        // The pass after `sync` completes is the last one: the first reconcile
+        // diffs from this shadow, so it is checked right before it.
+        if synced.is_none() {
+            tokio::select! {
+                output = &mut sync => synced = Some(output),
+                _ = maybe_tick(sozu_probe.as_deref_mut()) => {
+                    if sozu_unreachable && !sozu_answers_again(agent).await {
+                        continue;
+                    }
+                }
+            }
+        }
+        match &mut resumed {
+            // A failed probe decides nothing, here as in the run loop: the
+            // reconnect stays pending and the next check settles it.
+            Some((shadow, acked_reconnects)) => {
+                let outcome = probe_sozu_generation(
+                    agent,
+                    acked_reconnects,
+                    shadow,
+                    shadow_file,
+                    self_metrics,
+                    ready,
+                )
+                .await;
+                sozu_unreachable = outcome == shadow::GenerationCheck::ProbeFailed;
+            }
+            None => resumed = resume_shadow(agent, shadow_file, self_metrics, ready).await,
+        }
+        if let Some(output) = synced {
+            let (shadow, acked_reconnects) = resumed.unwrap_or_else(|| {
+                warn!("could not establish Sōzu's generation; ignoring any persisted shadow, will re-apply");
+                (shadow::Shadow::empty(None), agent.reconnect_epoch())
+            });
+            return (output, shadow, acked_reconnects);
+        }
+    }
 }
 
 fn parse_publish_service(value: &str) -> Option<(&str, &str)> {
@@ -1434,7 +1569,8 @@ async fn main() -> Result<()> {
 
     // Health endpoints come up immediately: /healthz (liveness) is green now,
     // while /readyz (readiness) stays 503 until the first reconcile has
-    // programmed Sōzu, so the Pod takes no traffic during the cold-start gap.
+    // programmed Sōzu, so the Pod takes no traffic during the cold-start gap —
+    // or until a persisted shadow shows that this Sōzu already is.
     let ready = Arc::new(AtomicBool::new(false));
     health::spawn(args.health_listen, ready.clone());
 
@@ -1764,53 +1900,6 @@ async fn main() -> Result<()> {
             // or `/readyz`. Policy status waits for them instead.
         )
     };
-    tokio::time::timeout(Duration::from_secs(120), sync)
-        .await
-        .context(
-            "timed out waiting for informer caches to sync \
-             (check RBAC, and that every watched CRD is installed and served)",
-        )?
-        .context("informer cache writer dropped before becoming ready")?;
-    info!("caches synced");
-
-    // Read the reconnect epoch *before* asking for the generation: a reconnect
-    // landing during that await must leave the epoch ahead of this baseline so
-    // the conditional probe below fires, instead of acknowledging it unseen and
-    // trusting a generation from a socket that has since gone.
-    let mut acked_reconnects = agent.reconnect_epoch();
-    // Capture the generation, then resume the persisted shadow only if it was
-    // written against the same command socket: a Sōzu that restarted while the
-    // controller was down recreated its socket and holds nothing the file
-    // describes. A failed capture is no proof, so nothing is resumed.
-    let generation = match agent.generation().await {
-        Ok(generation) => Some(generation),
-        Err(e) => {
-            warn!(error = %e, "could not capture Sōzu's generation baseline; ignoring any persisted shadow, will re-apply");
-            None
-        }
-    };
-    let mut shadow = shadow::load_initial(&args.shadow_file, generation.as_ref());
-    if agent.reconnect_epoch() != acked_reconnects
-        && probe_sozu_generation(
-            &agent,
-            &mut acked_reconnects,
-            &mut shadow,
-            &args.shadow_file,
-            &self_metrics,
-            &ready,
-        )
-        .await
-            == shadow::GenerationCheck::ProbeFailed
-    {
-        warn!("could not verify Sōzu's generation after loading the shadow; will re-apply");
-        shadow = shadow::Shadow::empty(None);
-    }
-
-    let debounce = Duration::from_millis(args.debounce_ms);
-    let mut resync = optional_period(args.resync_secs).map(delayed_interval);
-    if resync.is_none() {
-        info!("periodic resync disabled (resync-secs = 0)");
-    }
     // The Sōzu liveness tick: a `Status` round-trip per period, nothing more
     // unless it finds a restart. Without it an idle socket never reconnects and
     // a restarted-empty Sōzu waits for the next event or resync tick.
@@ -1818,6 +1907,28 @@ async fn main() -> Result<()> {
     let has_probe_tick = sozu_probe.is_some();
     if !has_probe_tick {
         info!("Sōzu liveness probe disabled (sozu-probe-secs = 0)");
+    }
+    let (synced, mut shadow, mut acked_reconnects) = sync_with_resumed_shadow(
+        tokio::time::timeout(Duration::from_secs(120), sync),
+        &agent,
+        &args.shadow_file,
+        &self_metrics,
+        &ready,
+        sozu_probe.as_mut(),
+    )
+    .await;
+    synced
+        .context(
+            "timed out waiting for informer caches to sync \
+             (check RBAC, and that every watched CRD is installed and served)",
+        )?
+        .context("informer cache writer dropped before becoming ready")?;
+    info!("caches synced");
+
+    let debounce = Duration::from_millis(args.debounce_ms);
+    let mut resync = optional_period(args.resync_secs).map(delayed_interval);
+    if resync.is_none() {
+        info!("periodic resync disabled (resync-secs = 0)");
     }
     // With neither tick, a failed reconcile schedules its own delayed retry;
     // otherwise the ticks retry it and a timer would only double them.
@@ -1840,7 +1951,8 @@ async fn main() -> Result<()> {
     // Event publisher for reported problems, with its diff baseline.
     let mut problem_events = events::ProblemEvents::new(ops_client.clone());
 
-    // Initial reconcile (full apply). Readiness latches once this succeeds.
+    // Initial reconcile: a full apply, or the delta from a resumed shadow.
+    // Readiness latches once this succeeds, unless that shadow already did.
     let started = std::time::Instant::now();
     match reconcile(
         &args,
@@ -1856,7 +1968,7 @@ async fn main() -> Result<()> {
     {
         Ok(()) => {
             self_metrics.record_reconcile(started.elapsed(), true);
-            mark_ready(&ready);
+            mark_programmed(&args.shadow_file, &mut shadow, &ready);
         }
         Err(e) => {
             self_metrics.record_reconcile(started.elapsed(), false);
@@ -1954,18 +2066,8 @@ async fn main() -> Result<()> {
             _ = sigint.recv() => { info!("SIGINT received; shutting down"); break; }
         };
 
-        // A liveness tick while Sōzu was last seen unreachable: a plain
-        // `Status` first, so a data plane that is still down costs one debug
-        // line per tick rather than the generation check's warning. The
-        // authoritative check below runs once the socket answers again.
-        if wakeup == Wakeup::SozuProbe && sozu_unreachable {
-            match agent.generation().await {
-                Ok(_) => info!("Sōzu is answering the command socket again"),
-                Err(e) => {
-                    debug!(error = %e, "Sōzu still unreachable; retrying on the next liveness tick");
-                    continue;
-                }
-            }
+        if wakeup == Wakeup::SozuProbe && sozu_unreachable && !sozu_answers_again(&agent).await {
+            continue;
         }
 
         // If Sōzu restarted under us, the agent reconnects transparently and
@@ -2017,7 +2119,7 @@ async fn main() -> Result<()> {
         {
             Ok(()) => {
                 self_metrics.record_reconcile(started.elapsed(), true);
-                mark_ready(&ready);
+                mark_programmed(&args.shadow_file, &mut shadow, &ready);
                 pending_reconcile = false;
                 // A watch event that reconciled successfully inside the retry
                 // window has done the retry's work: disarm it, or it would run
@@ -2946,6 +3048,308 @@ mod tests {
         // ... which is the next successful reconcile.
         mark_ready(&ready);
         assert!(ready.load(Ordering::Relaxed));
+    }
+
+    /// A Sōzu that only answers `Status`, on a socket of its own. Dropping it
+    /// closes the live connection, as a container that stops does.
+    struct FakeSozu {
+        stop: Arc<AtomicBool>,
+        /// Hang up on every request instead of answering it.
+        mute: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl FakeSozu {
+        fn start(path: &std::path::Path) -> Self {
+            use sozu_command_lib::channel::{Channel, ChannelError};
+            use sozu_command_lib::proto::command::{
+                response_content::ContentType, Request, Response, ResponseContent, ResponseStatus,
+                WorkerInfos,
+            };
+
+            let _ = std::fs::remove_file(path);
+            let listener = std::os::unix::net::UnixListener::bind(path).expect("bind fake sozu");
+            listener.set_nonblocking(true).expect("set nonblocking");
+            let stop = Arc::new(AtomicBool::new(false));
+            let mute = Arc::new(AtomicBool::new(false));
+            let (stopped, muted) = (stop.clone(), mute.clone());
+            let thread = std::thread::spawn(move || {
+                while !stopped.load(Ordering::Relaxed) {
+                    let Ok((stream, _)) = listener.accept() else {
+                        std::thread::sleep(Duration::from_millis(2));
+                        continue;
+                    };
+                    stream.set_nonblocking(true).expect("set nonblocking");
+                    let mut channel: Channel<Response, Request> =
+                        Channel::new(mio::net::UnixStream::from_std(stream), 16_384, 65_536);
+                    channel.blocking().expect("set blocking");
+                    while !stopped.load(Ordering::Relaxed) {
+                        match channel.read_message_blocking_timeout(Some(Duration::from_millis(5)))
+                        {
+                            Ok(_) if muted.load(Ordering::Relaxed) => break,
+                            Ok(_) => {
+                                let workers = ContentType::Workers(WorkerInfos { vec: vec![] });
+                                let _ = channel.write_message(&Response {
+                                    status: ResponseStatus::Ok as i32,
+                                    message: String::new(),
+                                    content: Some(ResponseContent {
+                                        content_type: Some(workers),
+                                    }),
+                                });
+                            }
+                            Err(ChannelError::TimeoutReached(_)) => {}
+                            Err(_) => break,
+                        }
+                    }
+                }
+            });
+            Self {
+                stop,
+                mute,
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for FakeSozu {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// A private directory for one test's command socket and shadow file.
+    fn startup_dir(name: &str) -> (std::path::PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!("sozu-gw-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).expect("create test dir");
+        let shadow_file = dir.join("shadow.json").to_str().expect("utf-8").to_string();
+        (dir, shadow_file)
+    }
+
+    fn applied_ir() -> sozu_gw_ir::Ir {
+        serde_json::from_str(include_str!("../tests/fixtures/shadow-v0.2.json"))
+            .expect("fixture parses")
+    }
+
+    /// What a previous controller process left behind: a shadow written
+    /// against the Sōzu listening on `socket`.
+    async fn leave_shadow(socket: &str, shadow_file: &str, programmed: bool) {
+        let agent = SozuAgentHandle::spawn(socket).expect("spawn agent");
+        let generation = agent.generation().await.expect("fake sozu answers");
+        shadow::persist(
+            shadow_file,
+            &shadow::Shadow {
+                generation: Some(generation),
+                programmed,
+                ir: applied_ir(),
+            },
+        );
+    }
+
+    async fn becomes(ready: &AtomicBool, expected: bool) -> bool {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while ready.load(Ordering::Relaxed) != expected {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// Only the controller restarted: the Pod is ready while the caches are
+    /// still filling. Readiness given that early is still taken back when
+    /// Sōzu restarts during the wait, on disk as in memory.
+    #[tokio::test]
+    async fn a_resumed_shadow_is_ready_before_the_caches_sync_until_sozu_restarts() {
+        let (dir, shadow_file) = startup_dir("ready-resumed");
+        let socket = dir.join("sozu.sock");
+        let sozu = FakeSozu::start(&socket);
+        let path = socket.to_str().expect("utf-8");
+        leave_shadow(path, &shadow_file, true).await;
+
+        let agent = SozuAgentHandle::spawn(path).expect("spawn agent");
+        let self_metrics = metrics::SelfMetrics::default();
+        let ready = AtomicBool::new(false);
+        let mut tick = delayed_interval(Duration::from_millis(10));
+        let (caches_synced, sync) = tokio::sync::oneshot::channel::<()>();
+        let startup = sync_with_resumed_shadow(
+            sync,
+            &agent,
+            &shadow_file,
+            &self_metrics,
+            &ready,
+            Some(&mut tick),
+        );
+        let scenario = async {
+            assert!(becomes(&ready, true).await, "ready with no cache synced");
+            // A data plane that does not answer decides nothing.
+            sozu.mute.store(true, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(ready.load(Ordering::Relaxed));
+            drop(sozu);
+            let restarted = FakeSozu::start(&socket);
+            assert!(becomes(&ready, false).await, "the new Sōzu holds nothing");
+            caches_synced.send(()).expect("startup still waiting");
+            restarted
+        };
+        let ((synced, shadow, _), _restarted) = tokio::join!(startup, scenario);
+        synced.expect("sync completed");
+        assert_eq!(shadow.ir, sozu_gw_ir::Ir::default());
+        assert!(!shadow.programmed);
+        assert!(!ready.load(Ordering::Relaxed));
+
+        // A controller restarting now finds a file about this very Sōzu, and
+        // must not read it as a programmed one.
+        drop(agent);
+        let agent = SozuAgentHandle::spawn(path).expect("spawn agent");
+        let resumed = resume_shadow(&agent, &shadow_file, &self_metrics, &ready).await;
+        let (resumed, _) = resumed.expect("the Sōzu answers");
+        assert_eq!(resumed.generation, shadow.generation);
+        assert!(!ready.load(Ordering::Relaxed));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Everything short of proof that this Sōzu is programmed waits for the
+    /// first reconcile: a first apply that only partly landed, a file from
+    /// before the flag, one written against another Sōzu, none at all.
+    #[tokio::test]
+    async fn an_unproven_shadow_is_not_ready_before_the_first_reconcile() {
+        let (dir, shadow_file) = startup_dir("ready-unproven");
+        let socket = dir.join("sozu.sock");
+        let mut sozu = FakeSozu::start(&socket);
+        let path = socket.to_str().expect("utf-8").to_string();
+        let self_metrics = metrics::SelfMetrics::default();
+        let ready = AtomicBool::new(false);
+        let start = || async {
+            let agent = SozuAgentHandle::spawn(path.as_str()).expect("spawn agent");
+            let sync = std::future::ready(());
+            let (_, shadow, _) =
+                sync_with_resumed_shadow(sync, &agent, &shadow_file, &self_metrics, &ready, None)
+                    .await;
+            assert!(!ready.load(Ordering::Relaxed));
+            shadow
+        };
+
+        assert_eq!(start().await.ir, sozu_gw_ir::Ir::default(), "no file");
+
+        leave_shadow(&path, &shadow_file, false).await;
+        assert_eq!(start().await.ir, applied_ir(), "resumed as a baseline");
+
+        leave_shadow(&path, &shadow_file, true).await;
+        let raw = std::fs::read_to_string(&shadow_file).expect("shadow file");
+        let mut legacy: serde_json::Value = serde_json::from_str(&raw).expect("json");
+        assert_eq!(
+            legacy.as_object_mut().expect("object").remove("programmed"),
+            Some(true.into())
+        );
+        std::fs::write(&shadow_file, legacy.to_string()).expect("write legacy shadow");
+        assert_eq!(start().await.ir, applied_ir(), "resumed as a baseline");
+
+        leave_shadow(&path, &shadow_file, true).await;
+        drop(std::mem::replace(&mut sozu, FakeSozu::start(&socket)));
+        assert_eq!(start().await.ir, sozu_gw_ir::Ir::default(), "another Sōzu");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Sōzu slow to answer the first question is asked again while the
+    /// caches fill, instead of losing the baseline or the readiness.
+    #[tokio::test]
+    async fn a_sozu_that_answers_late_still_resumes_the_shadow() {
+        let (dir, shadow_file) = startup_dir("ready-late");
+        let socket = dir.join("sozu.sock");
+        let sozu = FakeSozu::start(&socket);
+        let path = socket.to_str().expect("utf-8");
+        leave_shadow(path, &shadow_file, true).await;
+        sozu.mute.store(true, Ordering::Relaxed);
+
+        let agent = SozuAgentHandle::spawn(path).expect("spawn agent");
+        let self_metrics = metrics::SelfMetrics::default();
+        let ready = AtomicBool::new(false);
+        assert!(resume_shadow(&agent, &shadow_file, &self_metrics, &ready)
+            .await
+            .is_none());
+        assert!(!ready.load(Ordering::Relaxed));
+
+        let mut tick = delayed_interval(Duration::from_millis(10));
+        let (caches_synced, sync) = tokio::sync::oneshot::channel::<()>();
+        let startup = sync_with_resumed_shadow(
+            sync,
+            &agent,
+            &shadow_file,
+            &self_metrics,
+            &ready,
+            Some(&mut tick),
+        );
+        let scenario = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(!ready.load(Ordering::Relaxed));
+            sozu.mute.store(false, Ordering::Relaxed);
+            assert!(becomes(&ready, true).await);
+            caches_synced.send(()).expect("startup still waiting");
+        };
+        let ((_, shadow, _), ()) = tokio::join!(startup, scenario);
+        assert_eq!(shadow.ir, applied_ir());
+        assert!(shadow.programmed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A gateway without a single route is programmed too, but only on the Sōzu
+    /// its reconcile ran against: once that one restarted, neither readiness
+    /// nor the file may claim it for the new one, which a first apply can
+    /// still leave half programmed.
+    #[tokio::test]
+    async fn a_programmed_sozu_without_routes_is_forgotten_when_it_restarts() {
+        let (dir, shadow_file) = startup_dir("ready-no-routes");
+        let socket = dir.join("sozu.sock");
+        let sozu = FakeSozu::start(&socket);
+        let path = socket.to_str().expect("utf-8");
+        let agent = SozuAgentHandle::spawn(path).expect("spawn agent");
+        let self_metrics = metrics::SelfMetrics::default();
+        let ready = AtomicBool::new(false);
+        let generation = agent.generation().await.expect("fake sozu answers");
+        let mut shadow = shadow::Shadow::empty(Some(generation));
+        mark_programmed(&shadow_file, &mut shadow, &ready);
+
+        // The controller restarts alone, then Sōzu while the caches fill.
+        ready.store(false, Ordering::Relaxed);
+        let resumed = resume_shadow(&agent, &shadow_file, &self_metrics, &ready).await;
+        let (mut shadow, mut acked_reconnects) = resumed.expect("the Sōzu answers");
+        assert!(ready.load(Ordering::Relaxed));
+        drop(sozu);
+        let _restarted = FakeSozu::start(&socket);
+        let outcome = probe_sozu_generation(
+            &agent,
+            &mut acked_reconnects,
+            &mut shadow,
+            &shadow_file,
+            &self_metrics,
+            &ready,
+        )
+        .await;
+        assert_eq!(outcome, shadow::GenerationCheck::Reset);
+        assert!(!ready.load(Ordering::Relaxed));
+        let on_disk = shadow::load_initial(&shadow_file, shadow.generation.as_ref());
+        assert_eq!(on_disk, shadow);
+        assert!(!on_disk.programmed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A whole reconcile latches readiness and leaves the record that lets the
+    /// next controller process latch it at once.
+    #[test]
+    fn a_whole_reconcile_is_recorded_with_readiness() {
+        let (dir, shadow_file) = startup_dir("ready-recorded");
+        let ready = AtomicBool::new(false);
+        let mut shadow = shadow::Shadow::empty(None);
+        mark_programmed(&shadow_file, &mut shadow, &ready);
+        assert!(ready.load(Ordering::Relaxed));
+        let raw = std::fs::read_to_string(&shadow_file).expect("shadow file");
+        let on_disk: shadow::Shadow = serde_json::from_str(&raw).expect("json");
+        assert!(on_disk.programmed);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
