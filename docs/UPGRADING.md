@@ -4,6 +4,44 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## A failed `certificateRef` shows on its listener
+
+What Sōzu serves does not change; the status of HTTPS Gateway listeners does,
+on the first reconcile after the upgrade:
+
+- **A listener with one certificate loaded and another reference failing now
+  reads `ResolvedRefs: False`**, as the Gateway API asks: `RefNotPermitted`
+  when a reference to another namespace has no ReferenceGrant,
+  `InvalidCertificateRef` otherwise (a missing Secret, unusable material, a
+  kind other than Secret). It used to read `ResolvedRefs: True`, although a
+  name only the failed certificate covers is served another one. It stays
+  `Programmed: True` and its routes are served as before; the status and
+  reason of the Gateway's own conditions do not move. A listener whose
+  `allowedRoutes.kinds` names an unsupported kind too keeps the reason
+  `InvalidRouteKinds`, its message telling both.
+- **The condition names the Secret and why.** `ResolvedRefs: False`, and
+  `Programmed: False` when no certificate loaded, used to say only that
+  references could not be resolved. A Secret in another namespace is now
+  written `namespace/name`, in the `SecretNotFound` and `InvalidCertificate`
+  Warning Events too.
+- **A listener without any `certificateRefs`** (`tls.options` alone, or no
+  `tls`) gets a `ListenerWithoutCertificateRef` Warning Event. The first used
+  to get none, the second a `TlsEntryWithoutSecret` one written for Ingresses.
+
+An alert or a rollout check that waits for `ResolvedRefs: True` on every
+listener can start failing on a Gateway that was already missing a
+certificate. To list those listeners after the upgrade:
+
+```sh
+kubectl get gateways -A -o json | jq -r '.items[]
+  | (.metadata.namespace + "/" + .metadata.name) as $gw
+  | .status.listeners[]? | .name as $listener | .conditions[]
+  | select(.type == "ResolvedRefs" and .status == "False")
+  | "\($gw) \($listener): \(.reason): \(.message)"'
+```
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The

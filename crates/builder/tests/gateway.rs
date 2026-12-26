@@ -3399,6 +3399,169 @@ fn cross_namespace_cert_without_grant_is_ref_not_permitted() {
     assert_eq!(l.resolved_refs_reason, "RefNotPermitted");
 }
 
+/// The first Gateway of a build where `app-tls` loads and nothing else does,
+/// its one HTTPS listener declaring `tls`.
+fn gateway_with_listener_tls(tls: serde_json::Value) -> sozu_gw_builder::BuildOutput {
+    let gw: Gateway = from_json(json!({
+        "metadata": { "name": "gw", "namespace": "demo" },
+        "spec": { "gatewayClassName": "sozu", "listeners": [{
+            "name": "https", "protocol": "HTTPS", "port": 443,
+            "hostname": "app.example.com", "tls": tls
+        }]}
+    }));
+    let inputs = Inputs {
+        gateway_classes: arcs(vec![gateway_class("sozu.io/gateway-controller")]),
+        gateways: arcs(vec![gw]),
+        secrets: arcs(vec![tls_secret()]),
+        ..Default::default()
+    };
+    build(&BuildConfig::default(), &inputs)
+}
+
+#[test]
+fn one_failed_certificate_ref_fails_resolved_refs_but_not_programmed() {
+    let good = json!({ "name": "app-tls" });
+    let missing = json!({ "name": "nope" });
+    let ungranted = json!({ "name": "other-tls", "namespace": "other" });
+    let wrong_kind = json!({ "name": "app-cm", "kind": "ConfigMap" });
+    let not_found = Problem::SecretNotFound {
+        secret: "nope".into(),
+    };
+    let not_permitted = Problem::BackendRefNotPermitted {
+        reference: "Secret other/other-tls".into(),
+    };
+    let not_a_secret = Problem::InvalidCertificate {
+        secret: "app-cm".into(),
+        reason: "unsupported certificateRef kind \"ConfigMap\"".into(),
+    };
+    let foreign = json!({ "name": "app-tls", "group": "example.com" });
+    let not_a_core_secret = Problem::InvalidCertificate {
+        secret: "app-tls".into(),
+        reason: "unsupported certificateRef kind \"example.com/Secret\"".into(),
+    };
+    // A reference no ReferenceGrant allows is the headline reason, in
+    // whatever order the references fail.
+    for (refs, reason, problems) in [
+        (vec![&good], "ResolvedRefs", vec![]),
+        (
+            vec![&good, &missing],
+            "InvalidCertificateRef",
+            vec![&not_found],
+        ),
+        (
+            vec![&missing, &good],
+            "InvalidCertificateRef",
+            vec![&not_found],
+        ),
+        (
+            vec![&good, &wrong_kind],
+            "InvalidCertificateRef",
+            vec![&not_a_secret],
+        ),
+        (
+            vec![&good, &foreign],
+            "InvalidCertificateRef",
+            vec![&not_a_core_secret],
+        ),
+        (
+            vec![&good, &ungranted],
+            "RefNotPermitted",
+            vec![&not_permitted],
+        ),
+        (
+            vec![&ungranted, &good, &missing],
+            "RefNotPermitted",
+            vec![&not_permitted, &not_found],
+        ),
+        (
+            vec![&missing, &good, &ungranted],
+            "RefNotPermitted",
+            vec![&not_found, &not_permitted],
+        ),
+    ] {
+        let out = gateway_with_listener_tls(json!({ "certificateRefs": refs }));
+        let gateway = &out.gateways[0];
+        let listener = &gateway.listeners[0];
+        assert_eq!(listener.resolved_refs, problems.is_empty(), "{refs:?}");
+        assert_eq!(listener.resolved_refs_reason, reason, "{refs:?}");
+        // The certificate that loaded is served: nothing else moves.
+        assert!(listener.accepted && listener.programmed, "{refs:?}");
+        assert_eq!(listener.programmed_reason, "Programmed", "{refs:?}");
+        assert!(gateway.accepted && gateway.programmed, "{refs:?}");
+        assert_eq!(gateway.accepted_reason, "Accepted", "{refs:?}");
+        assert_eq!(out.ir.certificates.len(), 1, "{refs:?}");
+        // Told on the listener, and on the Gateway, whose Events carry them.
+        assert_eq!(
+            listener.certificate_problems.iter().collect::<Vec<_>>(),
+            problems,
+            "{refs:?}"
+        );
+        assert_eq!(gateway.problems, listener.certificate_problems, "{refs:?}");
+    }
+}
+
+#[test]
+fn a_listener_naming_no_certificate_says_so() {
+    for tls in [
+        json!(null),
+        json!({ "options": { "example.com/a": "b" } }),
+        json!({ "certificateRefs": [], "options": { "example.com/a": "b" } }),
+    ] {
+        let out = gateway_with_listener_tls(tls.clone());
+        let listener = &out.gateways[0].listeners[0];
+        assert!(!listener.programmed && !listener.resolved_refs, "{tls}");
+        assert_eq!(
+            listener.resolved_refs_reason, "InvalidCertificateRef",
+            "{tls}"
+        );
+        assert_eq!(
+            listener.certificate_problems,
+            [Problem::ListenerWithoutCertificateRef {
+                listener: "https".into()
+            }],
+            "{tls}"
+        );
+        assert_eq!(out.gateways[0].problems, listener.certificate_problems);
+    }
+}
+
+#[test]
+fn a_certificate_in_another_namespace_is_named_with_it() {
+    // `certs/app-tls` is granted and missing, beside a working `app-tls`: the
+    // bare name would blame the Secret that works.
+    let gw: Gateway = from_json(json!({
+        "metadata": { "name": "gw", "namespace": "demo" },
+        "spec": { "gatewayClassName": "sozu", "listeners": [{
+            "name": "https", "protocol": "HTTPS", "port": 443, "hostname": "app.example.com",
+            "tls": { "certificateRefs": [
+                { "name": "app-tls" }, { "name": "app-tls", "namespace": "certs" }] }
+        }]}
+    }));
+    let inputs = Inputs {
+        gateway_classes: arcs(vec![gateway_class("sozu.io/gateway-controller")]),
+        gateways: arcs(vec![gw]),
+        secrets: arcs(vec![tls_secret()]),
+        reference_grants: arcs(vec![from_json(json!({
+            "metadata": { "name": "g", "namespace": "certs" },
+            "spec": {
+                "from": [{ "group": "gateway.networking.k8s.io", "kind": "Gateway",
+                    "namespace": "demo" }],
+                "to": [{ "group": "", "kind": "Secret" }]
+            }
+        }))]),
+        ..Default::default()
+    };
+    let out = build(&BuildConfig::default(), &inputs);
+    let listener = &out.gateways[0].listeners[0];
+    assert_eq!(listener.resolved_refs_reason, "InvalidCertificateRef");
+    assert_eq!(
+        listener.certificate_problems,
+        [Problem::SecretNotFound {
+            secret: "certs/app-tls".into()
+        }]
+    );
+}
+
 #[test]
 fn cert_grant_with_wrong_from_group_is_not_permitted() {
     // A ReferenceGrant in the right namespace but with a non-matching `from.group`
