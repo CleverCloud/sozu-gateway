@@ -78,6 +78,21 @@ pub struct GatewayScope {
     pub exclude_gateway: Vec<GatewayId>,
 }
 
+/// The Gateway (namespace, name) a route's `parentRef` or a policy's
+/// `ancestorRef` names once the API's defaults fill what it leaves out: the
+/// Gateway group and kind, and the namespace of the object holding it. `None`
+/// for a reference to anything else.
+pub fn named_gateway<'a>(
+    own_namespace: &'a str,
+    group: Option<&str>,
+    kind: Option<&str>,
+    namespace: Option<&'a str>,
+    name: &'a str,
+) -> Option<(&'a str, &'a str)> {
+    (group.unwrap_or(GW_GROUP) == GW_GROUP && kind.unwrap_or("Gateway") == "Gateway")
+        .then(|| (namespace.unwrap_or(own_namespace), name))
+}
+
 impl GatewayScope {
     pub fn validate(&self) -> Result<(), String> {
         let mut seen = BTreeSet::new();
@@ -121,9 +136,8 @@ impl GatewayScope {
         namespace: Option<&str>,
         name: &str,
     ) -> bool {
-        group.unwrap_or(GW_GROUP) == GW_GROUP
-            && kind.unwrap_or("Gateway") == "Gateway"
-            && self.owns_gateway(namespace.unwrap_or(route_namespace), name)
+        named_gateway(route_namespace, group, kind, namespace, name)
+            .is_some_and(|(namespace, name)| self.owns_gateway(namespace, name))
     }
 
     pub fn filter_inputs(&self, inputs: &mut Inputs) {

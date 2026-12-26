@@ -584,8 +584,9 @@ affinity: {}
 # original Deployment and Service continue serving Ingresses, and that
 # Deployment still writes the GatewayClass status and the status of every
 # ListenerSet naming any of these Gateways (the generated instances write
-# neither). With it disabled, both Ingress and Gateway routes retain the
-# existing shared deployment model.
+# neither), and removes the status entries that routes and BackendTLSPolicies
+# keep about a Gateway once it is deleted. With it disabled, both Ingress and
+# Gateway routes retain the existing shared deployment model.
 gatewayProvisioning:
   enabled: false
   # Null inherits replicaCount. Every instance also inherits images, resources,

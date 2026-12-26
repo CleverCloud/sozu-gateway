@@ -545,7 +545,9 @@ a policy with an ancestor, each parsed once per build — a tenant sets how many
 references there are — and only status reads them, so neither startup nor `/readyz` waits for the
 cluster-wide ConfigMap list; policy status is written once it is in. The policy writer edits
 `status.ancestors` **in place** — never moves an entry, keeps every entry of another controller
-or instance exactly as read, matches its own on the defaulted ancestorRef, keeps in it every
+or instance exactly as read (but for a Gateway gone or no longer of our class, whose entries, a
+route's `status.parents` included, the default instance alone removes, after a live read of the
+Gateway: `status::departed_gateways`), matches its own on the defaulted ancestorRef, keeps in it every
 condition type outside `POLICY_ANCESTOR_CONDITIONS` as read, and leaves a condition of ours
 observed at a later generation alone — so scoped instances sharing a policy, or another
 controller with its own order, never undo each other's writes. Status

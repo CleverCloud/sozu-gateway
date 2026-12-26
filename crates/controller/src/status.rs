@@ -10,7 +10,9 @@
 //! the default instance alone, for every Gateway of our class
 //! ([`answer_listener_sets_then_scope`]). And Accepted/ResolvedRefs on each
 //! BackendTLSPolicy, per ancestor Gateway (`status.ancestors`, see
-//! [`policy_ancestors`]).
+//! [`policy_ancestors`]). The default instance also removes our route parent
+//! and policy ancestor entries about Gateways that are gone, which the
+//! instance that wrote them may not have outlived ([`departed_gateways`]).
 //!
 //! **Loop-safe:** it reads the current status, reuses `lastTransitionTime` for
 //! conditions whose (status, reason, message) are unchanged, and skips the PATCH
@@ -42,7 +44,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::scope::GatewayScope;
+use crate::scope::{named_gateway, GatewayId, GatewayScope};
 use k8s_openapi::api::core::v1::Service;
 use k8s_openapi::api::networking::v1::{Ingress, IngressLoadBalancerIngress};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
@@ -221,6 +223,15 @@ pub async fn write_status(
             warn!(namespace = %gw.namespace, name = %gw.name, error = %e, "failed to write Gateway status");
         }
     }
+    write_routes(client, controller_name, routes, scope).await;
+}
+
+async fn write_routes(
+    client: &Client,
+    controller_name: &str,
+    routes: &[RouteStatusUpdate],
+    scope: &GatewayScope,
+) {
     for update in routes {
         let route = &update.route;
         // One arm per route kind: the writer is generic, but `Api<K>` needs a
@@ -1375,9 +1386,9 @@ impl RouteParentRef {
 /// A Gateway API route kind that reports per-parent status.
 ///
 /// The writer reads the route it patches untyped (see [`RawCondition`]), so
-/// the one thing a *cached* route object must offer is whether it holds an
-/// entry of ours: a route whose last parent left still needs that entry
-/// pruned. Everything else (condition building, the loop-safety comparison,
+/// the one thing a *cached* route object must offer is which entries of ours
+/// it holds: a route whose last parent left still needs that entry pruned.
+/// Everything else (condition building, the loop-safety comparison,
 /// the patch) is kind-independent.
 pub trait RouteParents {
     /// Whether any existing entry is ours. Most cached routes belong to
@@ -1388,6 +1399,14 @@ pub trait RouteParents {
         scope: &GatewayScope,
         namespace: &str,
     ) -> bool;
+
+    /// The Gateways (namespace, name) the entries under our controller name
+    /// are about, whichever instance wrote them.
+    fn reported_gateways<'a>(
+        &'a self,
+        controller_name: &str,
+        namespace: &'a str,
+    ) -> Vec<(&'a str, &'a str)>;
 }
 
 /// Implement [`RouteParents`] for one kopium-generated route kind. The bodies
@@ -1412,6 +1431,27 @@ macro_rules! impl_route_parents {
                             &p.parent_ref.name,
                         )
                 })
+            }
+
+            fn reported_gateways<'a>(
+                &'a self,
+                controller_name: &str,
+                namespace: &'a str,
+            ) -> Vec<(&'a str, &'a str)> {
+                self.status
+                    .iter()
+                    .flat_map(|s| s.parents.iter())
+                    .filter(|p| p.controller_name == controller_name)
+                    .filter_map(|p| {
+                        named_gateway(
+                            namespace,
+                            p.parent_ref.group.as_deref(),
+                            p.parent_ref.kind.as_deref(),
+                            p.parent_ref.namespace.as_deref(),
+                            &p.parent_ref.name,
+                        )
+                    })
+                    .collect()
             }
         }
     };
@@ -1757,14 +1797,19 @@ pub struct ListenerSetAnswers {
 /// instances could not do it either: none owns the name a `parentRef` is
 /// moved to, and a provisioned one stops reconciling the moment its Gateway
 /// is deleted. Scoped instances answer nothing.
+///
+/// The Gateways to hand to [`prune_departed_gateways`] come with it, for the
+/// same reason: of narrowed inputs, every live Gateway would look gone (see
+/// [`departed_gateways`]).
 pub fn answer_listener_sets_then_scope(
     cfg: &BuildConfig,
     inputs: &mut Inputs,
     scope: &GatewayScope,
-) -> ListenerSetAnswers {
+) -> (ListenerSetAnswers, BTreeSet<GatewayId>) {
     let answers = listener_set_answers(cfg, inputs, scope);
+    let departed = departed_gateways(inputs, &cfg.controller_name, scope);
     scope.filter_inputs(inputs);
-    answers
+    (answers, departed)
 }
 
 /// What `scope` answers of ListenerSet status, from `inputs` not yet narrowed
@@ -2417,6 +2462,147 @@ async fn write_policy(
                 return Ok(());
             }
         }
+    }
+}
+
+// ---- Entries about Gateways that are gone ----------------------------------
+
+/// The Gateways our route parent and policy ancestor entries still name, that
+/// are gone from `inputs` or no longer of our class, and that `scope` does not
+/// own (its own are pruned with every other write of [`write_status`] and
+/// [`write_policy_status`]).
+///
+/// Such an entry was written by the instance dedicated to its Gateway. That
+/// instance stops with the Gateway, before it could remove the entry, and no
+/// other scoped instance owns the name, so the removal goes to the default
+/// instance, which survives every Gateway, as a ListenerSet's release does. A
+/// Gateway of our class that still exists is never listed: its own instance
+/// answers for it.
+///
+/// `inputs` must not be narrowed by [`GatewayScope::filter_inputs`] yet: an
+/// Ingress-only instance keeps no Gateway, and every one would look gone.
+/// [`answer_listener_sets_then_scope`] sees to it, and is the only way in.
+fn departed_gateways(
+    inputs: &Inputs,
+    controller_name: &str,
+    scope: &GatewayScope,
+) -> BTreeSet<GatewayId> {
+    fn collect<'a, K: RouteParents + Resource>(
+        objects: &'a [Arc<K>],
+        controller_name: &str,
+        named: &mut HashSet<(&'a str, &'a str)>,
+    ) {
+        for object in objects {
+            let namespace = object.meta().namespace.as_deref().unwrap_or("default");
+            named.extend(object.reported_gateways(controller_name, namespace));
+        }
+    }
+    if !scope.is_default() {
+        return BTreeSet::new();
+    }
+    let mut named = HashSet::new();
+    collect(&inputs.http_routes, controller_name, &mut named);
+    collect(&inputs.tcp_routes, controller_name, &mut named);
+    collect(&inputs.udp_routes, controller_name, &mut named);
+    collect(&inputs.grpc_routes, controller_name, &mut named);
+    for policy in &inputs.backend_tls_policies {
+        let namespace = policy.metadata.namespace.as_deref().unwrap_or("default");
+        named.extend(
+            policy
+                .status
+                .iter()
+                .flat_map(|s| s.ancestors.iter())
+                .filter(|a| a.controller_name == controller_name)
+                .filter_map(|a| {
+                    named_gateway(
+                        namespace,
+                        a.ancestor_ref.group.as_deref(),
+                        a.ancestor_ref.kind.as_deref(),
+                        a.ancestor_ref.namespace.as_deref(),
+                        &a.ancestor_ref.name,
+                    )
+                }),
+        );
+    }
+    let classes: HashSet<&str> = inputs
+        .gateway_classes
+        .iter()
+        .filter(|gc| gc.spec.controller_name == controller_name)
+        .filter_map(|gc| gc.metadata.name.as_deref())
+        .collect();
+    for gateway in &inputs.gateways {
+        if classes.contains(gateway.spec.gateway_class_name.as_str()) {
+            let meta = &gateway.metadata;
+            named.remove(&(
+                meta.namespace.as_deref().unwrap_or("default"),
+                meta.name.as_deref().unwrap_or_default(),
+            ));
+        }
+    }
+    named
+        .into_iter()
+        .filter(|(namespace, name)| !scope.owns_gateway(namespace, name))
+        .map(|(namespace, name)| GatewayId {
+            namespace: namespace.to_string(),
+            name: name.to_string(),
+        })
+        .collect()
+}
+
+/// Whether a Gateway exists and is of our class, as the apiserver holds both.
+async fn is_ours_live(
+    client: &Client,
+    controller_name: &str,
+    id: &GatewayId,
+) -> Result<bool, kube::Error> {
+    let gateways = Api::<Gateway>::namespaced(client.clone(), &id.namespace);
+    let Some(gateway) = gateways.get_opt(&id.name).await? else {
+        return Ok(false);
+    };
+    let class = Api::<GatewayClass>::all(client.clone())
+        .get_opt(&gateway.spec.gateway_class_name)
+        .await?;
+    Ok(class.is_some_and(|class| class.spec.controller_name == controller_name))
+}
+
+/// Remove our entries about each of `departed` from every route and policy.
+/// Best-effort and loop-safe, as [`write_status`]: an entry removed is no
+/// longer listed by [`departed_gateways`], and nothing writes it back.
+///
+/// Each Gateway is read live first. Every kind has its own watch, so the cache
+/// can show the entry of a new Gateway before the Gateway itself, or miss it
+/// for as long as its watch is silent, and the instance serving it would write
+/// back every entry removed meanwhile. A read that fails proves nothing: the
+/// entries stay, for the next pass.
+pub async fn prune_departed_gateways(
+    client: &Client,
+    controller_name: &str,
+    departed: BTreeSet<GatewayId>,
+    inputs: &Inputs,
+) {
+    for gateway in departed {
+        match is_ours_live(client, controller_name, &gateway).await {
+            Ok(false) => {}
+            Ok(true) => {
+                debug!(%gateway, "Gateway missing from the cache but live; its status entries stay");
+                continue;
+            }
+            Err(e) => {
+                warn!(%gateway, error = %e, "failed to check whether a Gateway is gone; its status entries stay");
+                continue;
+            }
+        }
+        // What the Gateway's own instance would write now: owning that Gateway
+        // alone and finding nothing attached to it, the writers remove its
+        // entries and keep every other one.
+        let scope = GatewayScope {
+            gateway_scope: Some(gateway),
+            ..Default::default()
+        };
+        let routes = route_updates(&[], inputs, controller_name, &scope);
+        write_routes(client, controller_name, &routes, &scope).await;
+        let policies = policy_updates(&[], inputs, controller_name, &scope);
+        write_policy_status(client, controller_name, &policies, &scope).await;
     }
 }
 
@@ -6944,7 +7130,7 @@ mod tests {
                 listener_sets: inputs.listener_sets.clone(),
                 ..Default::default()
             };
-            let answers = answer_listener_sets_then_scope(&cfg, &mut inputs, scope);
+            let (answers, _) = answer_listener_sets_then_scope(&cfg, &mut inputs, scope);
             let refusals: Vec<String> = answers
                 .refusals
                 .iter()
@@ -7769,6 +7955,316 @@ mod tests {
                 state.last_patch.as_ref().unwrap()["status"]["ancestors"],
                 expected
             );
+        }
+    }
+
+    // ---- Entries about Gateways that are gone ------------------------------
+
+    /// An apiserver holding several objects by path. A path it does not hold
+    /// answers 404, and `broken` answers 500 to every read of a Gateway.
+    #[derive(Default)]
+    struct ObjectApi {
+        objects: HashMap<String, Value>,
+        broken: bool,
+        requests: usize,
+        patched: Vec<String>,
+    }
+
+    fn object_client(api: ObjectApi) -> (Client, Arc<std::sync::Mutex<ObjectApi>>) {
+        use http_body_util::BodyExt;
+        use kube::client::Body;
+        let state = Arc::new(std::sync::Mutex::new(api));
+        let shared = state.clone();
+        let service = tower::service_fn(move |request: http::Request<Body>| {
+            let shared = shared.clone();
+            async move {
+                let path = request.uri().path().to_string();
+                let path = path.trim_start_matches("/apis/gateway.networking.k8s.io/v1/");
+                let patch = request.method() == http::Method::PATCH;
+                let body = request.into_body().collect().await.unwrap().to_bytes();
+                let mut state = shared.lock().unwrap();
+                state.requests += 1;
+                let failure = |code: u16, reason: &str| {
+                    (
+                        code,
+                        json!({"apiVersion":"v1","kind":"Status","status":"Failure",
+                            "reason":reason,"message":"test","code":code}),
+                    )
+                };
+                let key = path.trim_end_matches("/status").to_string();
+                let (code, body) = if state.broken && key.contains("/gateways/") {
+                    failure(500, "InternalError")
+                } else if !state.objects.contains_key(&key) {
+                    failure(404, "NotFound")
+                } else {
+                    if patch {
+                        let patch: Value = serde_json::from_slice(&body).unwrap();
+                        let object = state.objects.get_mut(&key).unwrap();
+                        assert_eq!(
+                            patch["metadata"]["resourceVersion"],
+                            object["metadata"]["resourceVersion"]
+                        );
+                        for (field, value) in patch["status"].as_object().unwrap() {
+                            object["status"][field] = value.clone();
+                        }
+                        state.patched.push(key.clone());
+                    }
+                    (200, state.objects[&key].clone())
+                };
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(code)
+                        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                        .unwrap(),
+                )
+            }
+        });
+        (Client::new(service, "demo"), state)
+    }
+
+    const OURS: &str = "sozu.io/gateway-controller";
+
+    fn accepted() -> Value {
+        json!([{ "type": "Accepted", "status": "True", "reason": "Accepted", "message": "",
+            "lastTransitionTime": "2026-01-01T00:00:00Z", "observedGeneration": 1 }])
+    }
+
+    /// A route `demo/web` of any kind, its status naming `parents`
+    /// (controller, parentRef).
+    fn reported_route(kind: &str, parents: &[(&str, Value)]) -> Value {
+        let parents: Vec<Value> = parents
+            .iter()
+            .map(|(controller, parent)| {
+                json!({ "controllerName": controller, "parentRef": parent,
+                    "conditions": accepted() })
+            })
+            .collect();
+        json!({
+            "apiVersion": "gateway.networking.k8s.io/v1", "kind": kind,
+            "metadata": { "namespace": "demo", "name": "web", "uid": "u", "generation": 1,
+                "resourceVersion": "1" },
+            "spec": { "rules": [] },
+            "status": { "parents": parents },
+        })
+    }
+
+    fn reported_policy(ancestors: Vec<Value>) -> Value {
+        let mut policy = serde_json::to_value(&*cached_policy(json!(ancestors))).unwrap();
+        policy["apiVersion"] = json!("gateway.networking.k8s.io/v1");
+        policy["kind"] = json!("BackendTLSPolicy");
+        policy
+    }
+
+    fn typed_object<T: serde::de::DeserializeOwned>(object: &Value) -> Arc<T> {
+        Arc::new(serde_json::from_value(object.clone()).unwrap())
+    }
+
+    fn ingress_only() -> GatewayScope {
+        GatewayScope {
+            ingress_only: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_the_default_instance_lists_gateways_gone_from_our_entries() {
+        let named = |name: &str| json!({ "namespace": "infra", "name": name });
+        let inputs = Inputs {
+            gateway_classes: vec![
+                class_object("sozu", OURS),
+                class_object("other", "example.net/controller"),
+            ],
+            gateways: vec![
+                gateway_object("infra", "live", "sozu"),
+                gateway_object("infra", "moved", "other"),
+                gateway_object("infra", "classless", "deleted-class"),
+            ],
+            http_routes: vec![typed_object(&reported_route(
+                "HTTPRoute",
+                &[
+                    (OURS, named("live")),
+                    (OURS, named("http")),
+                    (OURS, named("moved")),
+                    (OURS, named("classless")),
+                    // The namespace defaults to the route's own.
+                    (OURS, json!({ "name": "live" })),
+                    // Not a Gateway, and not ours.
+                    (
+                        OURS,
+                        json!({ "group": "", "kind": "Service", "name": "svc" }),
+                    ),
+                    ("example.net/controller", named("foreign")),
+                ],
+            ))],
+            tcp_routes: vec![typed_object(&reported_route(
+                "TCPRoute",
+                &[(OURS, named("tcp"))],
+            ))],
+            udp_routes: vec![typed_object(&reported_route(
+                "UDPRoute",
+                &[(OURS, named("udp"))],
+            ))],
+            grpc_routes: vec![typed_object(&reported_route(
+                "GRPCRoute",
+                &[(OURS, named("grpc"))],
+            ))],
+            backend_tls_policies: vec![cached_policy(json!([
+                ancestor(OURS, "policy", vec![]),
+                ancestor("example.net/controller", "foreign", vec![]),
+            ]))],
+            ..Default::default()
+        };
+        let departed = |scope: &GatewayScope| -> Vec<String> {
+            departed_gateways(&inputs, OURS, scope)
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        assert_eq!(
+            departed(&ingress_only()),
+            [
+                "demo/live",
+                "demo/policy",
+                "infra/classless",
+                "infra/grpc",
+                "infra/http",
+                "infra/moved",
+                "infra/tcp",
+                "infra/udp",
+            ]
+        );
+        // What an instance owns, its own status writes prune already.
+        assert!(departed(&GatewayScope::default()).is_empty());
+        let excluding = GatewayScope {
+            exclude_gateway: vec!["infra/live".parse().unwrap(), "infra/http".parse().unwrap()],
+            ..Default::default()
+        };
+        assert_eq!(departed(&excluding), ["infra/http"]);
+        // A dedicated instance never prunes for another Gateway.
+        let worker = GatewayScope {
+            gateway_scope: Some("infra/live".parse().unwrap()),
+            ..Default::default()
+        };
+        assert!(departed(&worker).is_empty());
+    }
+
+    #[tokio::test]
+    async fn entries_about_a_deleted_gateway_are_removed_once() {
+        const FOREIGN: &str = "example.net/controller";
+        const ROUTES: [(&str, &str); 4] = [
+            ("HTTPRoute", "namespaces/demo/httproutes/web"),
+            ("TCPRoute", "namespaces/demo/tcproutes/web"),
+            ("UDPRoute", "namespaces/demo/udproutes/web"),
+            ("GRPCRoute", "namespaces/demo/grpcroutes/web"),
+        ];
+        const POLICY: &str = "namespaces/demo/backendtlspolicies/btls";
+        let gone = json!({ "group": GW_GROUP, "kind": "Gateway", "namespace": "demo",
+            "name": "gone", "sectionName": "http" });
+        let live = json!({ "group": GW_GROUP, "kind": "Gateway", "namespace": "demo",
+            "name": "live" });
+        let entries = [(FOREIGN, gone.clone()), (OURS, gone), (OURS, live)];
+        let parents_before = reported_route("HTTPRoute", &entries)["status"]["parents"].clone();
+        let policy = reported_policy(vec![
+            ancestor(OURS, "gone", vec![]),
+            ancestor(FOREIGN, "gone", vec![]),
+            ancestor(OURS, "live", vec![]),
+        ]);
+        let gateway = |class: &str| {
+            json!({ "apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway",
+                "metadata": { "namespace": "demo", "name": "gone" },
+                "spec": { "gatewayClassName": class, "listeners": [] } })
+        };
+        let class = |name: &str, controller: &str| {
+            (
+                format!("gatewayclasses/{name}"),
+                json!({ "apiVersion": "gateway.networking.k8s.io/v1", "kind": "GatewayClass",
+                    "metadata": { "name": name }, "spec": { "controllerName": controller } }),
+            )
+        };
+        let cfg = BuildConfig {
+            controller_name: OURS.into(),
+            ..Default::default()
+        };
+        // The Gateway as the apiserver holds it, whether it can be read, and
+        // whether our entries about it then go.
+        for (gateway, broken, pruned) in [
+            (None, false, true),
+            (Some(gateway("other")), false, true),
+            (Some(gateway("deleted-class")), false, true),
+            // Live and ours, only missing from the cache; or not known.
+            (Some(gateway("sozu")), false, false),
+            (None, true, false),
+        ] {
+            let mut objects = HashMap::from([
+                (POLICY.to_string(), policy.clone()),
+                class("sozu", OURS),
+                class("other", FOREIGN),
+            ]);
+            for (kind, path) in ROUTES {
+                objects.insert(path.into(), reported_route(kind, &entries));
+            }
+            if let Some(gateway) = &gateway {
+                objects.insert("namespaces/demo/gateways/gone".into(), gateway.clone());
+            }
+            let (client, state) = object_client(ObjectApi {
+                objects,
+                broken,
+                ..Default::default()
+            });
+            // One pass of the Ingress-only default, from caches that hold
+            // `live` but not `gone`, taken the way `reconcile` takes it: listed
+            // from narrowed inputs, `live` would look gone too.
+            let pass = || async {
+                let mut inputs = {
+                    let state = state.lock().unwrap();
+                    Inputs {
+                        gateway_classes: vec![class_object("sozu", OURS)],
+                        gateways: vec![gateway_object("demo", "live", "sozu")],
+                        http_routes: vec![typed_object(&state.objects[ROUTES[0].1])],
+                        tcp_routes: vec![typed_object(&state.objects[ROUTES[1].1])],
+                        udp_routes: vec![typed_object(&state.objects[ROUTES[2].1])],
+                        grpc_routes: vec![typed_object(&state.objects[ROUTES[3].1])],
+                        backend_tls_policies: vec![typed_object(&state.objects[POLICY])],
+                        ..Default::default()
+                    }
+                };
+                let (_, departed) =
+                    answer_listener_sets_then_scope(&cfg, &mut inputs, &ingress_only());
+                prune_departed_gateways(&client, OURS, departed, &inputs).await;
+            };
+            pass().await;
+            let case = format!("{gateway:?}, broken: {broken}");
+            {
+                let state = state.lock().unwrap();
+                // The other controller's entry and the live Gateway's stay
+                // exactly as they were.
+                let kept = if pruned {
+                    json!([parents_before[0], parents_before[2]])
+                } else {
+                    parents_before.clone()
+                };
+                for (kind, path) in ROUTES {
+                    let parents = &state.objects[path]["status"]["parents"];
+                    assert_eq!(parents, &kept, "{kind}, {case}");
+                }
+                let ancestors = &state.objects[POLICY]["status"]["ancestors"];
+                if pruned {
+                    let before = &policy["status"]["ancestors"];
+                    assert_eq!(ancestors, &json!([before[1], before[2]]), "{case}");
+                    let mut written = ROUTES.map(|(_, path)| path).to_vec();
+                    written.push(POLICY);
+                    assert_eq!(state.patched, written, "{case}");
+                } else {
+                    assert_eq!(ancestors, &policy["status"]["ancestors"], "{case}");
+                    assert!(state.patched.is_empty(), "{case}");
+                }
+            }
+            if pruned {
+                // Loop-safe: the pass our own write wakes asks for nothing.
+                let requests = state.lock().unwrap().requests;
+                pass().await;
+                assert_eq!(state.lock().unwrap().requests, requests, "{case}");
+            }
         }
     }
 }
