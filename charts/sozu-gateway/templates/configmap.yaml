@@ -37,6 +37,12 @@ data:
     [[listeners]]
     protocol = {{ lower .protocol | quote }}
     address = "0.0.0.0:{{ .bind }}"
+    {{- /* Sōzu sends this port to backends as X-Forwarded-Port, and without
+         the key it sends the bind, which no client can dial. The IP stays the
+         bind's: the one the client dialled is not known here, and Sōzu names
+         it only in the `by=` of Forwarded, unchanged that way. Sōzu refuses
+         the key beside `expect_proxy`, which the chart never renders. */}}
+    public_address = "0.0.0.0:{{ .port }}"
     {{- if eq .protocol "HTTPS" }}
     tls_versions = ["TLS_V12", "TLS_V13"]
     {{- if not (kindIs "invalid" $.Values.sozu.hardening.strictSniBinding) }}

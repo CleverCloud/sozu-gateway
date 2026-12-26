@@ -391,6 +391,13 @@ listener selects its advertised `(protocol, port)` and gets the corresponding
 bind; HTTPS certificate stores remain separate per bind. The first entry of each
 protocol serves Ingress routes. Keep these entries first when adding ports.
 
+Backends receive the entry's advertised `port` in `X-Forwarded-Port` (`80` and
+`443` with the defaults), never the bind inside the Pod: the chart sets it as the
+listener's `public_address` (measured on Sōzu 2.3.7, over HTTP/1.1 and HTTP/2).
+An `X-Forwarded-Port` the client, or a proxy in front of the gateway, already
+sent is passed on as it came. The IP a client dialled is not known to Sōzu here,
+so the `by=` of `Forwarded` stays `0.0.0.0`.
+
 Sōzu creates these listeners at boot. Updating the table rolls the gateway Pods
 and interrupts connections that do not finish draining before termination.
 
