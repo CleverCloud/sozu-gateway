@@ -88,7 +88,7 @@ produces the same image with `crane` and prints an `IMAGE`/`DIGEST` pair; export
 `ensure_image` skip the docker path and deploy by digest:
 
 ```bash
-cargo build --release -p sozu-gw-controller
+cargo build --locked --release -p sozu-gw-controller
 eval "$(bash scripts/build-image-nodocker.sh | tail -2)"
 bash scripts/e2e.sh
 ```
@@ -101,8 +101,8 @@ step, and stops with a message without one.
 The core loop:
 
 ```bash
-just build          # cargo build --workspace
-just test           # cargo test --workspace (unit + golden/snapshot tests)
+just build          # cargo build --locked --workspace
+just test           # cargo test --locked --workspace (unit + golden/snapshot tests)
 just lint           # fmt-check + clippy -D warnings (the CI gate)
 just fmt            # cargo fmt (write)
 just image          # docker build the controller image
@@ -110,6 +110,11 @@ just chart-lint     # helm lint + template renders of the chart
 ```
 
 Override variables before the recipe, e.g. `just IMAGE=my/repo TAG=v0.2.0 image`.
+
+The build, test and clippy recipes and the Docker image build pass `--locked`: `Cargo.lock` holds
+the crate versions Sōzu validates input with, so a lock that no longer matches the manifests is an
+error, never re-resolved on the way. After editing a `Cargo.toml`, run `cargo check` and commit the
+updated `Cargo.lock` in the same change.
 
 ## Debugging the data plane
 
@@ -139,8 +144,8 @@ it's green end to end:
 
 ```bash
 just fmt-check      # cargo fmt --check
-just clippy         # cargo clippy --workspace --all-targets -- -D warnings
-just test           # cargo test --workspace
+just clippy         # cargo clippy --locked --workspace --all-targets -- -D warnings
+just test           # cargo test --locked --workspace
 just chart-lint     # helm lint + template (the Helm gate)
 ```
 
