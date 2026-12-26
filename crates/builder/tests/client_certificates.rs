@@ -686,7 +686,14 @@ fn an_ingress_on_the_same_https_listener_is_untouched() {
     assert_eq!(tls_hosts(&out), ["ing.example.com"]);
     assert_eq!(out.ir.certificates.len(), 1);
     assert_eq!(out.ir.certificates[0].names, ["ing.example.com"]);
-    assert!(out.results[0].problems.is_empty());
+    // The fixture certificate names app.example.com; nothing else is told.
+    assert_eq!(
+        out.results[0].problems,
+        [Problem::CertificateHostMismatch {
+            secret: "app-tls".into(),
+            hosts: vec!["ing.example.com".into()],
+        }]
+    );
 }
 
 #[test]

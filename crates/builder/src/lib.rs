@@ -469,6 +469,21 @@ pub enum Problem {
         /// Sorted by name; the rendered message shows the first few.
         names: Vec<ClaimedName>,
     },
+    /// The certificate an Ingress `tls` entry names does not cover some of the
+    /// hosts the entry lists, by its own DNS names ([`uncovered_hosts`]). The
+    /// hosts are what Sōzu selects a certificate by, whatever the certificate
+    /// says, so it is loaded for them all the same: HTTPS, and the redirect to
+    /// it, work only for a client that does not check the name. Told and not
+    /// refused, because some setups rely on exactly that (a self-signed
+    /// certificate, a proxy in front that skips the check).
+    ///
+    /// One report per Secret of an Ingress, however many of its entries name
+    /// it: a tenant controls that count.
+    CertificateHostMismatch {
+        secret: String,
+        /// Sorted; the rendered message shows the first few.
+        hosts: Vec<String>,
+    },
     NonServiceBackend,
     /// `spec.defaultBackend` is not mapped onto Sōzu routing: mapping it onto
     /// Sōzu's catch-all semantics is unverified, so per the honesty rule it
@@ -1076,6 +1091,7 @@ impl Problem {
             Problem::TlsEntryWithoutHosts { .. } => "TlsEntryWithoutHosts",
             Problem::InvalidCertificate { .. } => "InvalidCertificate",
             Problem::CertificateNameClaimed { .. } => "CertificateNameClaimed",
+            Problem::CertificateHostMismatch { .. } => "CertificateHostMismatch",
             Problem::NonServiceBackend => "NonServiceBackend",
             Problem::DefaultBackendUnsupported => "DefaultBackendUnsupported",
             Problem::ServiceNotFound { .. } => "ServiceNotFound",
@@ -1306,6 +1322,32 @@ fn claimed_names_message(secret: &str, names: &[ClaimedName]) -> String {
     clip(&message, CLAIMED_NAMES_MESSAGE_BUDGET).into_owned()
 }
 
+/// The [`Problem::CertificateHostMismatch`] message, within
+/// [`EVENT_NOTE_BUDGET`]: a few hosts are listed, each clipped so that they
+/// always fit, and the others are counted.
+fn host_mismatch_message(secret: &str, hosts: &[String]) -> String {
+    /// The Secret name or a host, each: with the fixed text and the count,
+    /// [`SHOWN`] hosts fit the budget at their longest.
+    const PIECE: usize = 150;
+    /// Hosts listed at most, the others counted.
+    const SHOWN: usize = 3;
+    let listed: Vec<String> = hosts
+        .iter()
+        .take(SHOWN)
+        .map(|h| format!("{:?}", clip(h, PIECE)))
+        .collect();
+    let mut message = format!(
+        "the certificate in Secret {:?} does not cover every TLS host it is declared for: \
+         clients that check the name refuse it for {}",
+        clip(secret, PIECE),
+        listed.join(", ")
+    );
+    if hosts.len() > SHOWN {
+        message.push_str(&format!(" and {} more", hosts.len() - SHOWN));
+    }
+    message
+}
+
 /// The most any [`Problem`] message takes, in bytes. Every message is an
 /// Event note, refused past 1 kB and then never retried (see
 /// [`CLAIMED_NAMES_MESSAGE_BUDGET`], the same budget), and many carry
@@ -1347,6 +1389,9 @@ impl std::fmt::Display for Unbounded<'_> {
             }
             Problem::CertificateNameClaimed { secret, names, .. } => {
                 f.write_str(&claimed_names_message(secret, names))
+            }
+            Problem::CertificateHostMismatch { secret, hosts } => {
+                f.write_str(&host_mismatch_message(secret, hosts))
             }
             Problem::NonServiceBackend => write!(f, "only Service backends are supported"),
             Problem::DefaultBackendUnsupported => {
@@ -2188,6 +2233,19 @@ fn tls_covers(tls_hosts: &BTreeSet<String>, host: &str) -> bool {
         })
 }
 
+/// The declared `hosts` that none of a certificate's own `names` covers, by
+/// the one-label wildcard rule of [`tls_covers`], which is also how a client
+/// checks the name. ASCII case is ignored: a certificate may spell its names
+/// in any.
+fn uncovered_hosts(names: &[String], hosts: &[String]) -> Vec<String> {
+    let names: BTreeSet<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+    hosts
+        .iter()
+        .filter(|h| !tls_covers(&names, &h.to_ascii_lowercase()))
+        .cloned()
+        .collect()
+}
+
 /// The `(namespace, service)` an EndpointSlice feeds, per its
 /// `kubernetes.io/service-name` label — the only linkage the build uses.
 /// `None` when the label is absent: such a slice is invisible to the build.
@@ -2302,10 +2360,14 @@ pub(crate) fn extract_cert(
         .map_err(|e| format!("invalid certificate in tls.crt: {e}"))?;
     let x509 = sozu_command_lib::certificate::parse_x509(&leaf_pem.contents)
         .map_err(|e| format!("invalid certificate in tls.crt: {e}"))?;
-    if names.is_empty() {
-        let inferred = sozu_command_lib::certificate::get_cn_and_san_attributes(&x509);
-        names = validate_inferred_certificate_names(&inferred)?;
-    }
+    // The DNS SANs, or the CN of a certificate without any.
+    let own_names = sozu_command_lib::certificate::get_cn_and_san_attributes(&x509);
+    let uncovered = if names.is_empty() {
+        names = validate_inferred_certificate_names(&own_names)?;
+        Vec::new()
+    } else {
+        uncovered_hosts(&own_names, &names)
+    };
     let fingerprint =
         sozu_command_lib::certificate::calculate_fingerprint_from_der(&leaf_pem.contents);
     // The intermediates ride in the same AddCertificate, so a corrupt one
@@ -2355,6 +2417,7 @@ pub(crate) fn extract_cert(
 
     Ok(FingerprintedCert {
         fingerprint,
+        uncovered,
         cert: ir::Certificate {
             listener,
             certificate: leaf,
@@ -4737,6 +4800,9 @@ fn prefix_covers(prefix: &str, target: &str) -> bool {
 /// not on PEM bytes.
 pub(crate) struct FingerprintedCert {
     pub(crate) fingerprint: Vec<u8>,
+    /// The names the certificate was asked for that it does not cover itself
+    /// ([`uncovered_hosts`]); reported on an Ingress, never acted on.
+    pub(crate) uncovered: Vec<String>,
     pub(crate) cert: ir::Certificate,
 }
 
@@ -4945,7 +5011,10 @@ fn arbitrate_certificate_names(
 fn merge_certificates(certs: Vec<FingerprintedCert>) -> Vec<ir::Certificate> {
     let mut merged: BTreeMap<(SocketAddr, Vec<u8>), (ir::Certificate, BTreeSet<String>)> =
         BTreeMap::new();
-    for FingerprintedCert { fingerprint, cert } in certs {
+    for FingerprintedCert {
+        fingerprint, cert, ..
+    } in certs
+    {
         match merged.entry((cert.listener, fingerprint)) {
             std::collections::btree_map::Entry::Occupied(mut entry) => {
                 let (served, names) = entry.get_mut();
@@ -5038,6 +5107,9 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
         // ---- TLS: load certs; only hosts with a *successfully loaded* cert
         // become HTTPS-enabled (a frontend without a cert can't handshake) ----
         let mut tls_ready_hosts: BTreeSet<String> = BTreeSet::new();
+        // Secret -> the hosts its certificate is declared for and does not
+        // cover, over every entry naming it: one report per Secret.
+        let mut mismatched: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
         for tls in spec.tls.iter().flatten() {
             let hosts: Vec<String> = tls.hosts.clone().unwrap_or_default();
             let Some(secret_name) = &tls.secret_name else {
@@ -5064,7 +5136,11 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
                         .expect("HTTPS is always exposed"),
                     hosts.clone(),
                 ) {
-                    Ok(cert) => {
+                    Ok(mut cert) => {
+                        let uncovered = std::mem::take(&mut cert.uncovered);
+                        if !uncovered.is_empty() {
+                            mismatched.entry(secret_name).or_default().extend(uncovered);
+                        }
                         // A host whose name goes to an older claimant's
                         // certificate stays HTTPS: the name is served, by
                         // that certificate.
@@ -5087,6 +5163,13 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
                 },
             }
         }
+
+        problems.extend(mismatched.into_iter().map(|(secret, hosts)| {
+            Problem::CertificateHostMismatch {
+                secret: secret.to_string(),
+                hosts: hosts.into_iter().collect(),
+            }
+        }));
 
         // ---- Rules: clusters + backends + frontends ----
         for rule in spec.rules.iter().flatten() {

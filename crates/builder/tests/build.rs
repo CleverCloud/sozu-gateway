@@ -10,7 +10,9 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use k8s_openapi::ByteString;
 use serde_json::json;
 
-use sozu_gw_builder::{build, BuildConfig, ExposedPort, ExposedProtocol, Inputs, Problem};
+use sozu_gw_builder::{
+    build, BuildConfig, BuildOutput, ExposedPort, ExposedProtocol, Inputs, Problem,
+};
 use sozu_gw_ir as ir;
 
 const CERT_A: &str = include_str!("fixtures/cert_a.pem");
@@ -20,6 +22,10 @@ const KEY_A: &str = include_str!("fixtures/key_a.pem");
 // parses but belongs to another certificate.
 const CERT_B: &str = include_str!("fixtures/cert_b.pem");
 const KEY_B: &str = include_str!("fixtures/key_b.pem");
+/// SANs `*`, `*.org` and `*.wildcard.org`, and no SAN at all (CN
+/// `cn-only.example.org`), both on `key_a`.
+const CERT_WILDCARDS: &str = include_str!("fixtures/cert_gateway.pem");
+const CERT_CN_ONLY: &str = include_str!("fixtures/cert_cn_only.pem");
 /// An X509**v1** self-signed certificate (no extensions), its key and,
 /// separately, a key that does not match it. webpki refuses to parse a v1
 /// leaf, and Sōzu 2.3.2 pairs through webpki, so it refuses both pairs.
@@ -1055,6 +1061,176 @@ fn tls_ingress_redirects_http_to_https_by_default() {
     );
 }
 
+/// One Ingress in `demo` with these `(hosts, secret)` TLS entries and one `/`
+/// rule per host, built with `secrets`.
+fn build_tls_entries(entries: &[(&[&str], &str)], secrets: Vec<Secret>) -> BuildOutput {
+    let tls: Vec<_> = entries
+        .iter()
+        .map(|(hosts, secret)| json!({ "hosts": hosts, "secretName": secret }))
+        .collect();
+    let rules: Vec<_> = entries
+        .iter()
+        .flat_map(|(hosts, _)| hosts.iter())
+        .map(|host| {
+            json!({ "host": host, "http": { "paths": [
+                { "path": "/", "pathType": "Prefix",
+                  "backend": { "service": { "name": "web", "port": { "number": 80 } } } }
+            ] } })
+        })
+        .collect();
+    let ingress: Ingress = from_json(json!({
+        "apiVersion": "networking.k8s.io/v1", "kind": "Ingress",
+        "metadata": { "name": "web", "namespace": "demo" },
+        "spec": { "ingressClassName": "sozu", "tls": tls, "rules": rules }
+    }));
+    build(
+        &BuildConfig::default(),
+        &Inputs {
+            ingresses: arcs(vec![ingress]),
+            services: arcs(vec![web_service()]),
+            endpointslices: arcs(vec![web_slice()]),
+            secrets: arcs(secrets),
+            ..Default::default()
+        },
+    )
+}
+
+fn host_mismatch(secret: &str, hosts: &[&str]) -> Problem {
+    Problem::CertificateHostMismatch {
+        secret: secret.to_string(),
+        hosts: hosts.iter().map(|h| h.to_string()).collect(),
+    }
+}
+
+/// The wrong Secret behind a host: served as declared, HTTPS and redirect
+/// included, since self-signed and proxied setups rely on it, and told.
+#[test]
+fn a_certificate_for_another_host_is_served_and_reported() {
+    // `cert_b` names only other.example.com.
+    let out = build_tls_entries(
+        &[(&["app.example.com", "other.example.com"], "app-tls")],
+        vec![tls_secret("demo", "app-tls", CERT_B, KEY_B)],
+    );
+    assert_eq!(
+        out.results[0].problems,
+        [host_mismatch("app-tls", &["app.example.com"])]
+    );
+    assert_eq!(
+        out.results[0].problems[0].reason(),
+        "CertificateHostMismatch"
+    );
+    assert_eq!(
+        out.results[0].problems[0].to_string(),
+        "the certificate in Secret \"app-tls\" does not cover every TLS host it is declared for: \
+         clients that check the name refuse it for \"app.example.com\""
+    );
+
+    assert_eq!(out.ir.certificates.len(), 1);
+    assert_eq!(
+        out.ir.certificates[0].names,
+        ["app.example.com", "other.example.com"]
+    );
+    for host in ["app.example.com", "other.example.com"] {
+        let of_host = |tls: bool| {
+            out.ir
+                .frontends
+                .iter()
+                .find(|f| f.hostname == host && f.tls == tls)
+                .expect("a frontend on both listeners")
+        };
+        assert!(of_host(true).filters.redirect.is_none());
+        assert!(of_host(false).filters.redirect.is_some());
+    }
+}
+
+/// `cert_gateway` names `*`, `*.org` and `*.wildcard.org`, and carries a CN
+/// that its SANs make irrelevant.
+#[test]
+fn a_wildcard_certificate_covers_one_label_of_the_declared_hosts() {
+    let out = build_tls_entries(
+        &[(
+            &[
+                "example.org",
+                "*.org",
+                "a.wildcard.org",
+                "a.b.wildcard.org",
+                "ignored-cn.example.net",
+            ],
+            "app-tls",
+        )],
+        vec![tls_secret("demo", "app-tls", CERT_WILDCARDS, KEY_A)],
+    );
+    assert_eq!(
+        out.results[0].problems,
+        [host_mismatch(
+            "app-tls",
+            &["a.b.wildcard.org", "ignored-cn.example.net"]
+        )]
+    );
+}
+
+/// Without a DNS SAN the certificate is known by its CN, as Sōzu reads it.
+#[test]
+fn a_certificate_without_sans_covers_its_common_name() {
+    let out = build_tls_entries(
+        &[(&["cn-only.example.org", "app.example.com"], "app-tls")],
+        vec![tls_secret("demo", "app-tls", CERT_CN_ONLY, KEY_A)],
+    );
+    assert_eq!(
+        out.results[0].problems,
+        [host_mismatch("app-tls", &["app.example.com"])]
+    );
+}
+
+#[test]
+fn a_mismatched_certificate_is_reported_once_per_secret() {
+    let out = build_tls_entries(
+        &[
+            (&["two.example.com"], "b-tls"),
+            (&["other.example.com"], "b-tls"),
+            (&["one.example.com", "two.example.com"], "b-tls"),
+            (&["app.example.com"], "a-tls"),
+            (&["three.example.com"], "a-tls"),
+        ],
+        vec![
+            tls_secret("demo", "a-tls", CERT_A, KEY_A),
+            tls_secret("demo", "b-tls", CERT_B, KEY_B),
+        ],
+    );
+    assert_eq!(
+        out.results[0].problems,
+        [
+            host_mismatch("a-tls", &["three.example.com"]),
+            host_mismatch("b-tls", &["one.example.com", "two.example.com"]),
+        ]
+    );
+}
+
+#[test]
+fn a_host_mismatch_report_fits_an_event_note_however_many_hosts() {
+    // The longest hostname and Secret name Kubernetes admits.
+    let label = "h".repeat(61);
+    let host = |i: usize| format!("{i:04}{}.{label}.{label}.{label}", "h".repeat(57));
+    for count in [1, 3, 4, 9_999] {
+        let hosts: Vec<String> = (0..count).map(host).collect();
+        let message = Problem::CertificateHostMismatch {
+            secret: "s".repeat(253),
+            hosts,
+        }
+        .to_string();
+        // An Event note is refused past 1 kB, and a refused one is never
+        // retried; the builder keeps to 900 bytes, and the count survives.
+        assert!(message.len() <= 900, "{} bytes: {message}", message.len());
+        assert_eq!(message.matches("\"0").count(), count.min(3));
+        if count > 3 {
+            assert!(
+                message.ends_with(&format!(" and {} more", count - 3)),
+                "{message}"
+            );
+        }
+    }
+}
+
 #[test]
 fn ssl_redirect_can_be_opted_out() {
     let mut ing = ingress_tls();
@@ -1263,9 +1439,15 @@ fn rsa_and_ecdsa_pairs_both_load() {
     // The loader must accept every key type Sōzu accepts: key_a is ECDSA
     // P-256, key_b is RSA-2048. A pairing check that only knew one of them
     // would refuse working material.
-    for (crt, key) in [(CERT_A, KEY_A), (CERT_B, KEY_B)] {
+    for (host, crt, key) in [
+        ("app.example.com", CERT_A, KEY_A),
+        ("other.example.com", CERT_B, KEY_B),
+    ] {
+        let mut ingress = ingress_tls();
+        let tls = ingress.spec.as_mut().and_then(|s| s.tls.as_mut());
+        tls.expect("a TLS entry")[0].hosts = Some(vec![host.to_string()]);
         let inputs = Inputs {
-            ingresses: arcs(vec![ingress_tls()]),
+            ingresses: arcs(vec![ingress]),
             services: arcs(vec![web_service()]),
             endpointslices: arcs(vec![web_slice()]),
             secrets: arcs(vec![tls_secret("demo", "app-tls", crt, key)]),
