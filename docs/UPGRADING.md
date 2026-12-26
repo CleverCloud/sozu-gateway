@@ -4,6 +4,55 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## `/metrics` answers `200` when Sōzu cannot be queried
+
+A scrape used to answer `503` whenever Sōzu's metrics could not be had: Sōzu
+gone, a hung worker, a long apply holding the command socket, another scrape in
+flight. The controller's own series went with them, and with them the staleness
+alert, just when they were needed. A scrape now always answers `200` with every
+`sozu_gw_controller_*` series, and a new gauge tells whether Sōzu's are there:
+
+- `sozu_gw_controller_sozu_metrics_up` is `1` when Sōzu answered the query and
+  its series follow, `0` when they are left out. It does not say that every
+  worker answered: a per-cluster answer dropped by one worker still reads `1`
+  ([below](#metrics-exports-proxy-wide-sōzu-series-only)).
+
+**What to change.** An alert that relied on the scrape failing (`up == 0` on
+this target) no longer fires for a Sōzu that does not answer; it now means that
+the controller itself cannot be scraped. Add one on the gauge, with a `for:` of
+a few scrapes, since a long apply or two scrapers asking at the same moment read
+`0` once in a while:
+
+```yaml
+- alert: SozuMetricsMissing
+  expr: sozu_gw_controller_sozu_metrics_up == 0
+  for: 5m
+- alert: SozuGatewayReconcileStale
+  expr: time() - sozu_gw_controller_last_successful_reconcile_timestamp_seconds > 600
+  for: 5m
+```
+
+The second one now keeps its data while Sōzu is stuck. The timestamp is `0`
+until the first successful reconcile, and that is now scraped during startup
+too, hence its `for:`. It moves at least every `controller.resyncSecs` (60 s by
+default); with the resync off, a quiet cluster lets it age and the rule needs
+another threshold. Sōzu's own series have gaps where the scrape used to fail,
+as before.
+
+**The query gets 8 s instead of 10.** Prometheus gives a scrape 10 s by default,
+so an answer at 10 s came too late. A Sōzu that needs between 8 and 10 s to
+answer now reads `0`; a scraper with a `scrape_timeout` under 8 s still loses
+the whole scrape to a stuck Sōzu, so leave it at 10 s or more.
+
+**Scrapes are no longer cut short.** The response could end in a connection
+reset, from about 14 KB when scraped from another node, because the controller
+closed the connection without reading the whole of Prometheus's request. The
+health and metrics endpoints now read a request to its end (16 KiB at most,
+`431` beyond), serve 64 connections each, a new one taking the place of the
+oldest that is not being answered, and close any connection after 20 s.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The
@@ -2354,8 +2403,9 @@ in the 2.3.7 changelog and source, measured once on a local binary with the
 2.3.6 record's settings, not recorded under [probes](probes/)). The per-cluster
 scrape still breaks as the gateway grows, in two steps. First the merged answer
 of every worker outgrows the buffer: the main process refuses to send it and
-the scrape answers `503` (the refusal measured, the `503` read in the
-controller). Then a worker's own answer does: the main process answers without
+the scrape has no Sōzu series, which `sozu_gw_controller_sozu_metrics_up` at `0`
+[tells](#metrics-answers-200-when-sōzu-cannot-be-queried) (the refusal measured,
+its effect on the scrape read in the controller). Then a worker's own answer does: the main process answers without
 that worker and the scrape answers `200` without its series. Measured with
 every worker past the limit, only the controller's own series and the main
 process's configuration gauges remain, every Sōzu proxy and per-cluster series
@@ -2915,11 +2965,12 @@ carries routing applies, and that socket is served by a single worker in order.
 A slow scrape can therefore delay — and in the worst case fail — a reconcile.
 Two known limits, neither of which the chart can fix on its own:
 
-- the scraper stops waiting after 10s and returns `503`, but the query it started
-  keeps the socket busy for longer than that;
+- the scrape stops waiting for Sōzu after 8s and answers
+  [without its series](#metrics-answers-200-when-sōzu-cannot-be-queried), but the
+  query it started keeps the socket busy for longer than that;
 - an `AggregatedMetrics` payload larger than `max_command_buffer_size`
   (1 638 400 bytes) is rejected by Sōzu, which closes the connection instead of
-  answering. Large clusters will see scrapes fail deterministically. (Worse,
+  answering. Large clusters will see scrapes lose Sōzu's series deterministically. (Worse,
   through Sōzu 2.3.6 a single worker's share over that limit wedged the worker;
   on 2.3.7 the worker drops it and the scrape silently lacks that worker's
   series — see [the entry above](#metrics-exports-proxy-wide-sōzu-series-only),
