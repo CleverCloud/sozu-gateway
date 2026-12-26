@@ -80,7 +80,8 @@ the [examples/](examples/README.md) catalog.
 ## Configuration
 
 The controller is configured entirely through the Helm chart
-([values.yaml](charts/sozu-gateway/values.yaml)). The most useful values:
+([values.yaml](charts/sozu-gateway/values.yaml)). An unknown key or a value of the wrong type fails the
+render ([values.schema.json](charts/sozu-gateway/values.schema.json)). The most useful values:
 
 | Value | Default | Description |
 | ----- | ------- | ----------- |
