@@ -5,9 +5,15 @@
 # listener hostname and writes it into that Secret, which this controller loads
 # and serves (SNI). Requires:
 #   - the Gateway API CRDs,
-#   - cert-manager with Gateway API support
-#     (`--feature-gates=ExperimentalGatewayAPISupport=true`),
-#   - a ClusterIssuer named `letsencrypt-prod` (adjust to yours).
+#   - cert-manager 1.22 or later with its Gateway API support turned on: it needs
+#     no feature gate, but stays off until the Helm value
+#     `config.gatewayAPI.enabled=true` is set
+#     (https://cert-manager.io/docs/usage/gateway/; an older release may name the
+#     setting differently, see its own documentation). cert-manager looks for the
+#     Gateway API CRDs when it starts: install them first, or restart it after,
+#   - a ClusterIssuer named `letsencrypt-prod` (adjust to yours). It cannot solve
+#     HTTP-01 through this Gateway, which has no HTTP listener: use DNS-01, or add
+#     an HTTP listener on port 80.
 #
 # Verify (after issuance):
 #   kubectl -n sozu-demo get secret shop-gw-tls         # populated by cert-manager

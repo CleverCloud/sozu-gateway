@@ -13,17 +13,17 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: shop-gw
+  name: shop-gw-dns
   namespace: sozu-demo
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: shop-gw
+      app: shop-gw-dns
   template:
     metadata:
       labels:
-        app: shop-gw
+        app: shop-gw-dns
     spec:
       containers:
         - name: whoami
@@ -39,11 +39,11 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: shop-gw
+  name: shop-gw-dns
   namespace: sozu-demo
 spec:
   selector:
-    app: shop-gw
+    app: shop-gw-dns
   ports:
     - name: http
       port: 80
@@ -74,17 +74,17 @@ spec:
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
-  name: shop-gw
+  name: shop-gw-dns
   namespace: sozu-demo
 spec:
   parentRefs:
     - name: gw-edns
-  hostnames: ["shop-gw.example.com"]
+  hostnames: ["shop-gw-dns.example.com"]
   rules:
     - matches:
         - path:
             type: PathPrefix
             value: /
       backendRefs:
-        - name: shop-gw
+        - name: shop-gw-dns
           port: 80
