@@ -243,9 +243,6 @@ chart-lint:
     helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/service.yaml --set service.type=NodePort --set service.externalTrafficPolicy=Local | grep -qx '  externalTrafficPolicy: Local'
     helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/service.yaml --set service.type=NodePort --set service.externalTrafficPolicy=Cluster | grep -qx '  externalTrafficPolicy: Cluster'
     out="$(helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/service.yaml --set service.type=ClusterIP --set service.externalTrafficPolicy=Local)" && ! printf '%s\n' "$out" | grep -q externalTrafficPolicy
-    # The Pod's own ports are not up for grabs by an exposure entry.
-    ! helm template {{HELM_RELEASE}} {{CHART}} --set-json 'exposure=[{"name":"http","port":80,"bind":8080,"protocol":"HTTP","transport":"TCP"},{"name":"https","port":443,"bind":8443,"protocol":"HTTPS","transport":"TCP"},{"name":"pg","port":9100,"bind":9100,"protocol":"TCP","transport":"TCP"}]' > /dev/null 2>&1
-    ! helm template {{HELM_RELEASE}} {{CHART}} --set-json 'exposure=[{"name":"metrics","port":9999,"bind":9999,"protocol":"TCP","transport":"TCP"},{"name":"http","port":80,"bind":8080,"protocol":"HTTP","transport":"TCP"},{"name":"https","port":443,"bind":8443,"protocol":"HTTPS","transport":"TCP"}]' > /dev/null 2>&1
     helm template {{HELM_RELEASE}} {{CHART}} --set replicaCount=2 > /dev/null
     helm template {{HELM_RELEASE}} {{CHART}} --set replicaCount=3 > /dev/null
     helm template {{HELM_RELEASE}} {{CHART}} --set rbac.allowGatewayStatusWrites=false > /dev/null
@@ -291,19 +288,15 @@ chart-lint:
     helm template {{HELM_RELEASE}} {{CHART}} --set minReadySeconds=-1 2>&1 | grep -q 'minReadySeconds must be a whole number of seconds from 0 to 599'
     helm template {{HELM_RELEASE}} {{CHART}} --set minReadySeconds=30s 2>&1 | grep -q 'minReadySeconds must be a whole number of seconds from 0 to 599'
     helm template {{HELM_RELEASE}} {{CHART}} --set-json minReadySeconds=1.5 2>&1 | grep -q 'minReadySeconds must be a whole number of seconds from 0 to 599'
-    # An exposure table that cannot work must fail the render, not the apiserver.
-    ! helm template {{HELM_RELEASE}} {{CHART}} --set-json 'exposure=[{"name":"https","port":443,"bind":8443,"protocol":"HTTPS","transport":"TCP"},{"name":"pass","port":443,"bind":9443,"protocol":"TCP","transport":"TCP"}]' > /dev/null 2>&1
-    ! helm template {{HELM_RELEASE}} {{CHART}} --set-json 'exposure=[{"name":"http","port":80,"bind":8080,"protocol":"HTTP","transport":"TCP"},{"name":"pg","port":5432,"bind":8080,"protocol":"TCP","transport":"TCP"}]' > /dev/null 2>&1
-    ! helm template {{HELM_RELEASE}} {{CHART}} --set-json 'exposure=[{"name":"http","port":80,"bind":80,"protocol":"HTTP","transport":"TCP"}]' > /dev/null 2>&1
-    ! helm template {{HELM_RELEASE}} {{CHART}} --set-json 'exposure=[{"name":"https","port":443,"bind":8443,"protocol":"HTTPS","transport":"TCP"}]' > /dev/null 2>&1
-    ! helm template {{HELM_RELEASE}} {{CHART}} --set-json 'exposure=[{"name":"http","port":80,"bind":8080,"protocol":"HTTP","transport":"TCP"}]' > /dev/null 2>&1
     helm template {{HELM_RELEASE}} {{CHART}} -f {{CHART}}/ci/multiple-listeners.yaml --show-only templates/configmap.yaml | python3 scripts/check-listener-config.py
     helm template {{HELM_RELEASE}} {{CHART}} --set image.controller.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000 > /dev/null
 
     # Provisioning renders, their inheritance and every rejected option (with
     # the message the user sees) are asserted here rather than as bare renders,
     # and so is what each combination of the two rbac status switches publishes
-    # against what the ClusterRole grants.
+    # against what the ClusterRole grants. An exposure table that cannot work
+    # must fail the render, not the apiserver: each of those cases is there
+    # too, holding one fault only and checked against that fault's message.
     python3 scripts/test_gateway_instances.py
 
 # Package the Helm chart into dist/ (use TAG=v<semver>).
