@@ -112,8 +112,20 @@ Rust variant names (PascalCase; proto field names are snake_case):
   removed an HTTP route by its key alone). Naming another cluster answers "Did not find …" and
   leaves the route serving. Measured on 2.3.2: add K→a, add K→b (`Exists`), remove K naming b
   ("Did not find"), re-add K→b (`Exists` again). `sozu-agent` therefore looks the stored owner up
-  with `ListFrontends` (it returns `cluster_id` for http, https, tcp and udp frontends) and
-  removes that entry.
+  and names it in the removal. The lookup is a removal of K naming a cluster that never exists
+  (`sozu-gateway/key-lookup`): the main process answers `Ok`, "nothing to remove: cluster … does
+  not exist …", and says who holds the key — "; this key belongs to cluster X, left in place",
+  "; this key belongs to a route with no cluster, left in place", or nothing when nobody does. It
+  changes nothing, reaches no worker, and logs one `*_frontend_removed` line. It is the
+  only lookup exact on the whole key, and its answer is one line (measured on 2.3.7,
+  [docs/probes/](docs/probes/) `owner-eviction_sozu-2.3.7_*`). `ListFrontends` filters `domain` as
+  a substring, so an apex is answered with every name under it: past `max_command_buffer_size`
+  Sōzu closes the connection instead of answering. `QueryClustersByDomain` compares the hostname
+  exactly but returns each matched cluster whole, from the main process and every worker (a
+  `Failure` past that same size), and nothing for a route with no cluster. `ListFrontends` stays
+  the fallback for an answer worded otherwise, and names the entry to remove for UDP, filtered on
+  the holder's `cluster_id`: a UDP removal must also repeat the stored frontend's `tags`, or it
+  removes nothing (`remove_udp_frontend`), and the lookup's answer does not give them.
 - **`AddBackend` upserts only inside an existing cluster** (2.3.2, upstream 8953343f): naming a
   cluster the state does not hold — never added, or already removed — fails with
   `ClusterNotFound` ("Backend names a cluster that does not exist …; add the cluster first",
