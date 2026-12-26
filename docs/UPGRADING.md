@@ -4,6 +4,45 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## Header edits naming one header twice keep the first entry
+
+Header names are case-insensitive, and when several entries of a
+`RequestHeaderModifier` or `ResponseHeaderModifier` `set` or `add` name one
+header, the Gateway API uses the first and ignores the others. The CRD compares
+the names as written, so it admits `X-User` beside `x-user`, and the controller
+used to program both: the backend, or the client for a response edit, received
+every value. From the first reconcile after the upgrade it receives the first
+entry's only, on a rule and on its only `backendRef` alike; for `Host`, of
+which Sōzu forwards one value, that is the first where it was the last. A
+later entry is ignored whole and without a report, so a rule that was dropped
+only for what such an entry carries (an empty value, for example) is served
+again. An `add` of a header the same filter `set`s still appends to it.
+
+To list the HTTPRoutes this affects (run it on `grpcroute` too where that CRD
+is installed):
+
+```sh
+kubectl get httproute -A -o json | jq -r '
+  def repeats: [.[]? | (.name? // .) | ascii_downcase]
+    | length > (unique | length);
+  .items[]
+  | select(any(.spec.rules[]? | (.filters[]?, .backendRefs[]?.filters[]?)
+      | (.requestHeaderModifier, .responseHeaderModifier) | .set?, .add?;
+      repeats))
+  | "\(.metadata.namespace)/\(.metadata.name)"'
+```
+
+To send several values, put them in one entry, separated by commas, where the
+header is a list. A header that cannot be joined, such as `Set-Cookie`, still
+gets two lines from an `add` in the rule's filter and another in the filter of
+its only `backendRef`, or from a `set` and an `add` in one filter; the `set`
+also drops the lines the backend itself sent.
+
+The IR and the shadow format are unchanged: a downgraded controller programs
+every entry again on its first reconcile.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The

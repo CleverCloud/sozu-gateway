@@ -3319,6 +3319,26 @@ fn as_rule_filters<F: Serialize>(filters: &[F]) -> Option<Vec<HttpRouteRulesFilt
         .collect()
 }
 
+/// The entries of one header modifier list (`set`, `add` or `remove`) that
+/// count, `name` giving the header each names. Names are case-insensitive, and
+/// of several `set` or `add` entries naming one header the API says the first
+/// MUST be used and the later ones ignored, whatever they carry, as
+/// [`effective_headers`] reads a match. The CRD keys those lists on the name
+/// as written, so it admits `X-User` beside `x-user`, and Sōzu, which deletes
+/// before it appends, would send both values. A repeated `remove` asks for
+/// nothing more. Each list is read on its own: an `add` of a header the same
+/// filter `set`s, or another filter adds, still appends to it.
+fn effective_header_edits<'a, T>(
+    entries: Option<&'a [T]>,
+    name: impl Fn(&T) -> &str + 'a,
+) -> impl Iterator<Item = &'a T> {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    entries
+        .into_iter()
+        .flatten()
+        .filter(move |entry| seen.insert(name(entry).to_ascii_lowercase()))
+}
+
 /// Drop the values earlier filters append to a header that a later filter on
 /// the same side deletes (its `set` and `remove` names), before that filter's
 /// own edits go in. Filters run in order, the rule's then its backendRef's, so
@@ -3501,7 +3521,7 @@ fn parse_filters(
                                 .filter(|name| !is_host(name)),
                         ),
                     );
-                    for s in m.set.iter().flatten() {
+                    for s in effective_header_edits(m.set.as_deref(), |s| &s.name) {
                         unprogrammable |= !push_header_value(
                             &mut ff.header_mods,
                             ir::HeaderTarget::Request,
@@ -3511,7 +3531,7 @@ fn parse_filters(
                             problems,
                         );
                     }
-                    for a in m.add.iter().flatten() {
+                    for a in effective_header_edits(m.add.as_deref(), |a| &a.name) {
                         unprogrammable |= !push_header_value(
                             &mut ff.header_mods,
                             ir::HeaderTarget::Request,
@@ -3521,7 +3541,7 @@ fn parse_filters(
                             problems,
                         );
                     }
-                    for r in m.remove.iter().flatten() {
+                    for r in effective_header_edits(m.remove.as_deref(), |r| r) {
                         unprogrammable |= !push_header_removal(
                             &mut ff.header_mods,
                             ir::HeaderTarget::Request,
@@ -3542,7 +3562,7 @@ fn parse_filters(
                             .map(|s| s.name.as_str())
                             .chain(m.remove.iter().flatten().map(String::as_str)),
                     );
-                    for s in m.set.iter().flatten() {
+                    for s in effective_header_edits(m.set.as_deref(), |s| &s.name) {
                         unprogrammable |= !push_header_value(
                             &mut ff.header_mods,
                             ir::HeaderTarget::Response,
@@ -3552,7 +3572,7 @@ fn parse_filters(
                             problems,
                         );
                     }
-                    for a in m.add.iter().flatten() {
+                    for a in effective_header_edits(m.add.as_deref(), |a| &a.name) {
                         unprogrammable |= !push_header_value(
                             &mut ff.header_mods,
                             ir::HeaderTarget::Response,
@@ -3562,7 +3582,7 @@ fn parse_filters(
                             problems,
                         );
                     }
-                    for r in m.remove.iter().flatten() {
+                    for r in effective_header_edits(m.remove.as_deref(), |r| r) {
                         unprogrammable |= !push_header_removal(
                             &mut ff.header_mods,
                             ir::HeaderTarget::Response,
