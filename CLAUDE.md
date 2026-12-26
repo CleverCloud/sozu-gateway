@@ -595,9 +595,11 @@ diffed against what was already published so resyncs never flood etcd, each note
 apiserver's 1 KiB). A pass only **hands its problems over**, before the apply and whatever becomes
 of it: a task of its own publishes them, the latest pass superseding one not yet published, on a
 client without kube's retry layer (minutes of backoff on a 429/503/504) and under a deadline per
-publication. Never await an Event in the reconcile loop: a tenant sets their number. Every `Problem`
-message is held to 900 bytes in `Display` already (`EVENT_NOTE_BUDGET`, on a character boundary),
-and the messages carrying long tenant pieces clip each piece first.
+publication. An Event counts as published only once the apiserver took it: a failed one is retried
+by a later pass, a few failures per namespace and per pass at most, with one `warn` per streak.
+Never await an Event in the reconcile loop: a tenant sets their number. Every `Problem` message is
+held to 900 bytes in `Display` already (`EVENT_NOTE_BUDGET`, on a character boundary), and the
+messages carrying long tenant pieces clip each piece first.
 
 **Conformance is documented, not claimed.** Every profile result the run log records is
 `failure` — not "partial", which upstream reserves for skipped tests or unexpected setup steps with

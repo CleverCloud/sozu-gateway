@@ -23,8 +23,12 @@
 //! newer pass takes the place of one not yet published. At shutdown the task
 //! stops where it is; the next start publishes every standing problem again.
 //!
-//! **Best-effort:** like status writes, a publish failure is logged and
-//! swallowed — events can never break routing.
+//! **Best-effort, not fire-and-forget:** a publish failure never reaches
+//! routing, but a problem counts as shown only once the apiserver took its
+//! Event. One it refused, or left unanswered, waits for a later pass (the
+//! resync brings one on a quiet cluster), and what one pass spends on refusals
+//! is bounded: a missing RBAC grant costs a few requests per pass, not one per
+//! problem.
 //!
 //! Every problem an *object* owns is published on that object, whatever its
 //! kind: the route kinds carry theirs on the route, which is why the owner's
@@ -41,7 +45,7 @@ use kube::runtime::events::{Event, EventType, Recorder, Reporter};
 use kube::Client;
 use sozu_gw_builder::{BuildOutput, ListenerSetResult, Problem};
 use tokio::sync::watch;
-use tracing::debug;
+use tracing::{debug, info, warn};
 
 const GW_API_VERSION: &str = "gateway.networking.k8s.io/v1";
 
@@ -78,14 +82,23 @@ impl Owner {
 type Rendered = (String, String);
 
 /// The most an Event note may hold, in bytes. The apiserver refuses a longer
-/// one, and a refused publication is remembered as seen like any other, so it
-/// is never retried: a problem quoting a tenant-chosen string whole would be
-/// lost for good. Notes are clipped on a character boundary instead.
+/// one, on every retry alike: a problem quoting a tenant-chosen string whole
+/// would never be shown. Notes are clipped on a character boundary instead.
 const EVENT_NOTE_MAX: usize = 1024;
 
 /// The longest one publication may take, connecting included. An apiserver
 /// slower than this gives the turn to the next Event.
 const PUBLICATION_DEADLINE: Duration = Duration::from_secs(5);
+
+/// After this many failures in one namespace, the rest of its Events wait for
+/// a later pass: a quota or a deletion refuses them all, and other namespaces
+/// have theirs to publish.
+const FAILURES_PER_NAMESPACE: usize = 3;
+
+/// After this many failures with no success in between, the whole pass ends.
+/// More than [`FAILURES_PER_NAMESPACE`] allows a few namespaces together, so
+/// that it takes an apiserver failing across namespaces, not one namespace.
+const FAILURES_IN_A_ROW: usize = 10;
 
 /// One problem on its owner: what one Event tells.
 type Told = (Owner, Rendered);
@@ -121,12 +134,23 @@ struct Publisher {
     recorder: Recorder,
     /// The problems standing in the last pass taken.
     wanted: BTreeSet<Told>,
-    /// Those of them already published.
+    /// Those of them the apiserver accepted an Event for.
     shown: BTreeSet<Told>,
-    /// Those of them still to publish. A newer pass adds its new problems
+    /// Those of them never tried yet. A newer pass adds its new problems
     /// behind the ones already waiting, so an object whose problems change on
     /// every pass cannot keep the others from their turn.
     waiting: VecDeque<Told>,
+    /// Those of them that failed, or that an earlier pass put off with the
+    /// failures of their namespace: tried in turn with `waiting`,
+    /// longest-waiting first, so neither the ones that never go through nor
+    /// new ones on every pass can hide the others.
+    retry: VecDeque<Told>,
+    /// The next publication is the turn of `retry`. Kept from pass to pass: one
+    /// may be cut short after a single publication.
+    retry_next: bool,
+    /// Publication is failing and has been reported: set by the first failure,
+    /// cleared once nothing is left to publish.
+    failing: bool,
 }
 
 impl Publisher {
@@ -140,6 +164,9 @@ impl Publisher {
             wanted: BTreeSet::new(),
             shown: BTreeSet::new(),
             waiting: VecDeque::new(),
+            retry: VecDeque::new(),
+            retry_next: false,
+            failing: false,
         }
     }
 
@@ -164,7 +191,8 @@ impl Publisher {
             .collect();
         self.shown.retain(|told| self.wanted.contains(told));
         self.waiting.retain(|told| self.wanted.contains(told));
-        let queued: BTreeSet<&Told> = self.waiting.iter().collect();
+        self.retry.retain(|told| self.wanted.contains(told));
+        let queued: BTreeSet<&Told> = self.waiting.iter().chain(&self.retry).collect();
         let new: Vec<Told> = self
             .wanted
             .iter()
@@ -174,25 +202,75 @@ impl Publisher {
         self.waiting.extend(new);
     }
 
-    /// Publish a Warning Event for each problem waiting, until none is left, a
+    /// Publish a Warning Event for each problem waiting and, every other time,
+    /// for one to retry, each once, until none is left, too many failed, a
     /// newer pass was handed over or the controller stops.
     async fn publish_waiting(&mut self, latest: &watch::Receiver<ProblemMap>) {
-        while !latest.has_changed().unwrap_or(true) {
-            let Some(told) = self.waiting.pop_front() else {
+        let mut retries = self.retry.len();
+        let mut failures: BTreeMap<String, usize> = BTreeMap::new();
+        let mut in_a_row = 0;
+        // Behind the ones put off when the pass ends, which got no try.
+        let mut failed = Vec::new();
+        while in_a_row < FAILURES_IN_A_ROW && !latest.has_changed().unwrap_or(true) {
+            let retrying = retries > 0 && (self.retry_next || self.waiting.is_empty());
+            let next = if retrying {
+                retries -= 1;
+                self.retry.pop_front()
+            } else {
+                self.waiting.pop_front()
+            };
+            let Some(told) = next else {
                 break;
             };
-            if let Err(error) = self.publish(&told).await {
-                let (owner, _) = &told;
-                debug!(
-                    kind = owner.kind,
-                    namespace = %owner.namespace,
-                    name = %owner.name,
-                    error,
-                    "failed to publish problem event (best-effort; needs events.k8s.io create/patch RBAC)"
-                );
+            let namespace = &told.0.namespace;
+            if failures.get(namespace).copied().unwrap_or(0) >= FAILURES_PER_NAMESPACE {
+                self.retry.push_back(told);
+                continue;
             }
-            self.shown.insert(told);
+            self.retry_next = !retrying;
+            match self.publish(&told).await {
+                Ok(()) => {
+                    in_a_row = 0;
+                    self.shown.insert(told);
+                }
+                Err(error) => {
+                    in_a_row += 1;
+                    *failures.entry(namespace.clone()).or_default() += 1;
+                    self.report_failure(&told.0, &error);
+                    failed.push(told);
+                }
+            }
         }
+        self.retry.extend(failed);
+        if self.failing && self.waiting.is_empty() && self.retry.is_empty() {
+            self.failing = false;
+            info!("no problem Event is waiting to be published any more");
+        }
+    }
+
+    /// Once per streak at `warn`: the owners of the objects are left without a
+    /// signal, but the same failure on every pass is no news.
+    fn report_failure(&mut self, owner: &Owner, error: &str) {
+        let Owner {
+            kind,
+            namespace,
+            name,
+            ..
+        } = owner;
+        if self.failing {
+            debug!(kind, %namespace, %name, error, "failed to publish a problem Event");
+            return;
+        }
+        self.failing = true;
+        warn!(
+            kind,
+            %namespace,
+            %name,
+            error,
+            "failed to publish a problem Event (needs create/patch on events.k8s.io); it is \
+             retried on later passes, and further failures are logged at debug until every Event \
+             went through"
+        );
     }
 
     async fn publish(&self, (owner, (reason, note)): &Told) -> Result<(), String> {
@@ -296,6 +374,7 @@ mod tests {
     use http_body_util::BodyExt;
     use kube::client::Body;
     use sozu_gw_builder::{ClaimedName, IngressResult};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use tokio::sync::mpsc;
 
@@ -516,9 +595,8 @@ mod tests {
         assert!(note.contains("Gateway infra/gw"), "{note}");
     }
 
-    /// A note past the apiserver's 1024 bytes would be refused and, being
-    /// remembered as seen, never published: it is clipped on a character
-    /// boundary instead, the cut marked.
+    /// A note past the apiserver's 1024 bytes would be refused on every pass:
+    /// it is clipped on a character boundary instead, the cut marked.
     #[test]
     fn an_oversized_note_is_clipped_to_what_the_apiserver_takes() {
         let mut out = out_with_ingress_problem("demo/web");
@@ -697,6 +775,185 @@ mod tests {
                 r#"a: backend Service "demo/99" not found"#,
             ]
         );
+    }
+
+    /// An Event counts as shown once the apiserver accepted it, and only then:
+    /// a refused or unanswered one is tried again by the next pass, whose
+    /// problems are the same, and by none after it went through.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_event_is_retried_by_a_later_pass() {
+        for failure in [Some(403), Some(422), Some(429), Some(500), Some(503), None] {
+            let healthy = Arc::new(AtomicBool::new(false));
+            let up = healthy.clone();
+            let (client, mut posts) = apiserver(move |_| {
+                if up.load(Ordering::SeqCst) {
+                    Some(201)
+                } else {
+                    failure
+                }
+            });
+            let events = ProblemEvents::spawn(client);
+            let mut pass = async |expected: usize| {
+                events.hand_over(&missing(&[("web", &["demo/a"])]), &[]);
+                settle().await;
+                assert_eq!(drain(&mut posts).len(), expected, "{failure:?}");
+            };
+            pass(1).await;
+            pass(1).await;
+            healthy.store(true, Ordering::SeqCst);
+            pass(1).await;
+            pass(0).await;
+        }
+    }
+
+    /// Refusals are bounded per pass, and neither the objects of the same
+    /// namespace that can be told nor those of the others stay behind the ones
+    /// that cannot.
+    #[tokio::test(start_paused = true)]
+    async fn refused_events_neither_flood_nor_hide_the_others() {
+        let (client, mut posts) = apiserver(|post| {
+            Some(if post.name.starts_with("bad") {
+                403
+            } else {
+                201
+            })
+        });
+        let events = ProblemEvents::spawn(client);
+        let names: Vec<String> = (0..20).map(|n| format!("bad-{n:02}")).collect();
+        let mut ingresses: Vec<(&str, &[&str])> = names
+            .iter()
+            .map(|name| (name.as_str(), &["demo/a"] as &[&str]))
+            .collect();
+        ingresses.push(("good", &["demo/a"]));
+        let mut out = missing(&ingresses);
+        out.results
+            .extend(missing(&[("other", &["demo/a"])]).results);
+        out.results.last_mut().unwrap().namespace = "other".into();
+
+        let mut names_of_pass = async || {
+            events.hand_over(&out, &[]);
+            settle().await;
+            std::iter::from_fn(|| posts.try_recv().ok())
+                .map(|post| post.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names_of_pass().await,
+            ["bad-00", "bad-01", "bad-02", "other"]
+        );
+        assert_eq!(names_of_pass().await, ["bad-03", "bad-04", "bad-05"]);
+        let mut later = Vec::new();
+        for _ in 0..6 {
+            later.extend(names_of_pass().await);
+        }
+        assert!(later.contains(&"good".to_string()), "{later:?}");
+    }
+
+    /// An Event that failed gets another turn however many new problems fail in
+    /// the namespaces around it, enough to end every pass.
+    #[tokio::test(start_paused = true)]
+    async fn new_problems_that_fail_do_not_starve_a_retry() {
+        let up = Arc::new(AtomicBool::new(false));
+        let healthy = up.clone();
+        let (client, mut posts) = apiserver(move |post| {
+            let taken = post.name == "victim" && healthy.load(Ordering::SeqCst);
+            Some(if taken { 201 } else { 503 })
+        });
+        let events = ProblemEvents::spawn(client);
+        let mut victim_tries = async |refusing: &[String]| {
+            let mut out = missing(&[("victim", &["demo/a"])]);
+            for namespace in 0..6 {
+                for name in refusing {
+                    let mut result = missing(&[(name, &["demo/a"])]).results.remove(0);
+                    result.namespace = format!("team-{namespace}");
+                    out.results.push(result);
+                }
+            }
+            events.hand_over(&out, &[]);
+            settle().await;
+            let posted: Vec<String> = std::iter::from_fn(|| posts.try_recv().ok())
+                .map(|post| post.name)
+                .collect();
+            assert!(posted.len() <= FAILURES_IN_A_ROW + 1, "{posted:?}");
+            posted.iter().filter(|name| *name == "victim").count()
+        };
+        assert_eq!(victim_tries(&[]).await, 1, "refused once");
+        up.store(true, Ordering::SeqCst);
+        // Every pass brings names the previous one did not have.
+        let mut tries = 0;
+        for pass in 0..5 {
+            let names: Vec<String> = (0..3).map(|n| format!("new-{pass}-{n}")).collect();
+            tries += victim_tries(&names).await;
+        }
+        assert_eq!(tries, 1, "taken at its next try");
+    }
+
+    /// Neither does a new problem on every pass, when each pass is superseded
+    /// before its second publication.
+    #[tokio::test(start_paused = true)]
+    async fn passes_cut_short_do_not_starve_a_retry() {
+        let (client, mut posts) = apiserver(|_| None);
+        let events = ProblemEvents::spawn(client);
+        let mut tried = Vec::new();
+        for pass in 0..6 {
+            // The previous publication is still held: this pass cuts its own.
+            let new = format!("new-{pass}");
+            let mut ingresses: Vec<(&str, &[&str])> = vec![("victim", &["demo/a"])];
+            if pass > 0 {
+                ingresses.push((&new, &["demo/a"]));
+            }
+            events.hand_over(&missing(&ingresses), &[]);
+            tried.push(posts.recv().await.unwrap().name);
+        }
+        assert!(
+            tried[1..].contains(&"victim".to_string()),
+            "never retried: {tried:?}"
+        );
+    }
+
+    /// An apiserver refusing everything ends the pass after a few attempts,
+    /// however many namespaces have something to tell.
+    #[tokio::test(start_paused = true)]
+    async fn an_apiserver_refusing_every_event_ends_the_pass_early() {
+        let (client, mut posts) = apiserver(|_| Some(503));
+        let events = ProblemEvents::spawn(client);
+        let mut out = missing(&[]);
+        for n in 0..50 {
+            let mut result = missing(&[("web", &["demo/a"])]).results.remove(0);
+            result.namespace = format!("team-{n:02}");
+            out.results.push(result);
+        }
+        events.hand_over(&out, &[]);
+        settle().await;
+        assert_eq!(drain(&mut posts).len(), FAILURES_IN_A_ROW);
+    }
+
+    /// The first failure opens a streak, the only one reported at `warn`; it
+    /// lasts until everything went through, not until one Event did.
+    #[tokio::test(start_paused = true)]
+    async fn a_streak_of_failures_lasts_until_everything_went_through() {
+        let up = Arc::new(std::sync::Mutex::new(Vec::<&str>::new()));
+        let taken = up.clone();
+        let (client, _posts) = apiserver(move |post| {
+            let taken = taken.lock().unwrap().contains(&post.name.as_str());
+            Some(if taken { 201 } else { 503 })
+        });
+        let (_latest, no_newer_pass) = watch::channel(ProblemMap::new());
+        let mut publisher = Publisher::new(client);
+        let mut failing_with = async |healthy: &[&'static str], out: BuildOutput| {
+            *up.lock().unwrap() = healthy.to_vec();
+            publisher.take_pass(collect_problems(&out));
+            publisher.publish_waiting(&no_newer_pass).await;
+            publisher.failing
+        };
+        let both = || missing(&[("api", &["demo/a"]), ("web", &["demo/a"])]);
+        assert!(!failing_with(&[], missing(&[])).await);
+        assert!(failing_with(&[], both()).await);
+        assert!(failing_with(&["api"], both()).await);
+        assert!(!failing_with(&["api", "web"], both()).await);
+        assert!(failing_with(&[], missing(&[("web", &["demo/b"])])).await);
+        // The problem cleared before it could be told: nothing is left.
+        assert!(!failing_with(&[], missing(&[])).await);
     }
 
     /// Dropping the handle, as the loop does at shutdown, stops the publisher

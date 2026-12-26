@@ -17,7 +17,16 @@ configure; what you may notice:
 - **An Event can appear a little after the routing change it goes with**, and a
   problem that comes and goes while the publisher is busy may get none: only
   the problems of the latest pass are published.
-- **Each publication has 5 seconds** and is not retried on the spot.
+- **Each publication has 5 seconds** and is not retried on the spot. An Event
+  the apiserver refused or did not answer is tried again on later passes, which
+  a change or the resync brings (`controller.resyncSecs`; with `0`, changes
+  only), a few refused Events at most on each. It used to be remembered as
+  published and never sent again.
+- **A failure is logged at `warn`**, once until every Event went through again
+  (`failed to publish a problem Event`), where it was only at `debug`. If it
+  shows right after the upgrade, check that the controller's role grants
+  `create` on `events.k8s.io` Events: the owners of Ingresses have no other
+  signal.
 
 ---
 

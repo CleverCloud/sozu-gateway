@@ -3071,7 +3071,7 @@ const HEADER_NAME_SHOWN: usize = 200;
 
 /// The most bytes a header-edit refusal takes. It is published as a Warning
 /// Event note, which the apiserver refuses past 1 kB (kube-runtime's
-/// `Event::note`) and the controller never retries, and as one of at most
+/// `Event::note`) however often it is retried, and as one of at most
 /// five lines of a condition message, which the apiserver refuses past
 /// 32 768 bytes, leaving the route's previous status standing. With the
 /// Event's `unsupported filter: ` prefix, this fits both.

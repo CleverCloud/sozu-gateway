@@ -691,7 +691,7 @@ fn an_ingress_on_the_same_https_listener_is_untouched() {
 
 #[test]
 fn messages_stay_within_an_event_note_whatever_the_names() {
-    // Event notes over 1 kB are refused, and a refused one is never retried.
+    // Event notes over 1 kB are refused, at every try.
     let long = |c: char, n: usize| std::iter::repeat_n(c, n).collect::<String>();
     let listener = long('l', 253);
     let problems = [
