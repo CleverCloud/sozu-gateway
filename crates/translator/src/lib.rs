@@ -1183,8 +1183,32 @@ pub fn ir_to_requests(ir: &ir::Ir) -> Vec<Request> {
 /// the `desired` IR. Idempotent: `reconcile(&ir, &ir)` is empty. The controller
 /// keeps `previous` as its shadow and swaps it to `desired` only after a
 /// successful apply.
+///
+/// Equal IRs return without being translated: a resync, or an event on an
+/// object no route uses, rebuilds the state already applied, and folding both
+/// sides to find no difference costs as much as a real diff. Translation is a
+/// pure function of the IR, so equal IRs fold to equal routing states and equal
+/// certificates, which diff to nothing. What it refuses (a clash on a route key
+/// or a layer-4 socket, an unreadable certificate) was refused before `previous`
+/// could become the baseline, and Sōzu already holds it. A baseline holding the
+/// same objects in another order, or one read back from disk (its private keys
+/// blanked) that holds certificates, is not equal and takes the full diff.
 pub fn reconcile(previous: &ir::Ir, desired: &ir::Ir) -> Result<Vec<Request>, TranslatorError> {
     check_cluster_references(desired)?;
+    if previous == desired {
+        // Debug builds still run the diff it skips, so every test that
+        // reconciles a state with itself keeps checking that diff.
+        debug_assert!(
+            !matches!(diff(previous, desired), Ok(requests) if !requests.is_empty()),
+            "a state diffs to requests against itself"
+        );
+        return Ok(Vec::new());
+    }
+    diff(previous, desired)
+}
+
+/// The full diff behind [`reconcile`], whose cluster references are checked.
+fn diff(previous: &ir::Ir, desired: &ir::Ir) -> Result<Vec<Request>, TranslatorError> {
     let previous_state = routing_state(previous)?;
     let routing = drop_superseded_backend_removes(expand_cluster_removals(
         &previous_state,
