@@ -74,8 +74,8 @@ use sozu_gw_ir as ir;
 use crate::gateway::{grpc, L4Carrier};
 use crate::{
     meta_nn, obj_uid, owner_claim, port_cluster_id, port_protocol, FrontendSource, Index,
-    IngressResult, Inputs, Problem, RouteKind, RouteParentResult, RouteResult, SourcedFrontend,
-    APP_PROTOCOL_WSS,
+    IngressResult, Inputs, Listed, Problem, RouteKind, RouteParentResult, RouteResult,
+    SourcedFrontend, APP_PROTOCOL_WSS,
 };
 
 /// The ConfigMap key a `caCertificateRefs` entry must hold, as GEP-1897 names
@@ -530,12 +530,6 @@ fn fail_resolved_refs(parent: &mut RouteParentResult) {
     parent.resolved_refs = false;
 }
 
-fn report(problems: &mut Vec<Problem>, problem: Problem) {
-    if !problems.contains(&problem) {
-        problems.push(problem);
-    }
-}
-
 /// Drop a `kubernetes.io/wss` report, which says its port is still sent
 /// cleartext (HTTP/1.1, or HTTP/2 from a GRPCRoute), where a closing report
 /// of the same port contradicts it
@@ -773,6 +767,7 @@ pub(crate) fn settle_backend_tls_policies(
     // (route, parent) -> the Service ports its frontends reach that stay
     // open, by port cluster id.
     let mut open: BTreeMap<(usize, usize), BTreeSet<&str>> = BTreeMap::new();
+    let mut listed: BTreeMap<&FrontendSource, Listed> = BTreeMap::new();
     // The kept frontends and the identical ones folded into them: Sōzu holds
     // one route for both, and its connections are each owner's. A redirect
     // opens none.
@@ -797,7 +792,10 @@ pub(crate) fn settle_backend_tls_policies(
                     continue;
                 };
                 if let Some(&i) = ingress_at.get(&(namespace.clone(), name.clone())) {
-                    report(&mut results[i].problems, problem(closed, false));
+                    listed
+                        .entry(&sf.source)
+                        .or_default()
+                        .push_once(&mut results[i].problems, problem(closed, false));
                 }
             }
             FrontendSource::Route {
@@ -829,7 +827,10 @@ pub(crate) fn settle_backend_tls_policies(
                 };
                 if let Some(closed) = closed {
                     let parent = &mut routes[i].parents[pi];
-                    report(&mut parent.problems, problem(closed, false));
+                    listed
+                        .entry(&sf.source)
+                        .or_default()
+                        .push_once(&mut parent.problems, problem(closed, false));
                     fail_resolved_refs(parent);
                 } else {
                     open.entry((i, pi)).or_default().insert(port_cluster);
@@ -841,6 +842,7 @@ pub(crate) fn settle_backend_tls_policies(
     // frontend above shut, which a single-backendRef route shares with it; a
     // weighted rule's cluster is its own, never shut, and keeps forwarding.
     // Either reports a stray target on any Service port it reaches.
+    let mut listed: BTreeMap<(usize, usize), Listed> = BTreeMap::new();
     for carrier in l4 {
         let Some(parent) = routes
             .get(carrier.route)
@@ -862,7 +864,10 @@ pub(crate) fn settle_backend_tls_policies(
                 .get_mut(carrier.route)
                 .and_then(|route| route.parents.get_mut(carrier.parent))
             {
-                report(&mut parent.problems, problem(closed, true));
+                listed
+                    .entry((carrier.route, carrier.parent))
+                    .or_default()
+                    .push_once(&mut parent.problems, problem(closed, true));
                 fail_resolved_refs(parent);
             }
         }
