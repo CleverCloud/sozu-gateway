@@ -116,13 +116,16 @@ then a no-op that still counts as a successful reconcile.
   material included: over a drift the shadow missed (that fingerprint installed with other names)
   the shadow then lists names Sōzu does not hold, as the unchanged shadow's retried add would leave
   them too. **Some states a head leaves have no IR spelling**, and from a baseline that misdescribes
-  one some desired state diffs wrongly whichever IR is picked, so those keep the previous shadow:
+  one some desired state diffs wrongly whichever IR is picked, so those are never adopted:
   a layer-4 listener held without its frontend (a frontend removal that landed before its
   `RemoveListener`, a listener added without its frontend), and a cluster upserted ahead of the
   removal of its last UDP frontend (the translator derives UDP affinity from a cluster's UDP
   frontends, so the replay would spell back an affinity Sōzu no longer holds, and a desired state
-  wanting the frontend back would never re-send it). From the kept shadow a retry of the same
-  desired state converges, but one that wants back what the head undid gets nothing for it (the
+  wanting the frontend back would never re-send it). When the head ends while a new layer-4
+  listener is being prepared (typically an activation refused because the port is taken), the head
+  before that listener is replayed instead (`before_unfinished_listener`), missing only what the
+  previous shadow misses too; otherwise the previous shadow is kept. From the kept shadow a retry
+  of the same desired state converges, but one that wants back what the head undid gets nothing for it (the
   listener stays bound, the frontend missing, the cluster without affinity): a kept shadow
   guarantees nothing about other desired states. The 2.3 `ClusterNotFound` wedge needs a
   `RemoveCluster` to have landed under a shadow that still lists the cluster; cluster removals are
@@ -235,12 +238,29 @@ get wrong:
 
 All output is reordered into **dependency-safe tiers** (`canonicalize` / `tier()`): adds go
 clusters → backends → certificates → frontends; removes in reverse, except that cluster removals
-come **last**, after the layer-4 listener teardown (nothing depends on a cluster going, and on 2.3
-its cascade then only meets what is already removed; see the reconcile-loop bullet for why).
+come **last**, after every layer-4 listener teardown (nothing depends on a cluster going, and on 2.3
+its cascade then only meets what is already removed; see the reconcile-loop bullet for why). A new
+layer-4 listener is added and activated **directly before its frontend**, late in the batch, after
+the TCP teardown: a listener without its frontend has no IR spelling, so adding it first would
+lose the failed-batch replay of everything the batch did after it. A cluster with UDP affinity and
+no UDP frontend has no spelling either, which moves two more things there (`Groups`). A cluster
+that nothing else in the batch uses but UDP frontends added this late goes with the first of them,
+backends included (even one an unchanged HTTP route already uses); one the batch also uses
+otherwise keeps its tier, and a listener refused before its UDP frontend then keeps the previous
+shadow, although routes have landed. And what takes a UDP frontend off a cluster runs **after** the
+new listeners: a UDP address moving to another cluster, then a UDP frontend that goes with its
+listener's teardown, then the backends of the removed clusters that held them, so a refused
+listener leaves the old UDP route whole. The exception is a cluster that stays without UDP: its
+upsert drops the affinity early, and its UDP frontend keeps the early tiers to end that mismatch
+before the new listeners.
 Frontend *removes* are tiered **before** frontend *adds*: Sōzu keys a route by
 `address;hostname;path[;method]` (*not* `cluster_id`), so re-pointing a host+path at a different
 cluster is a `Remove`+`Add` on the same route key, and adding first would be rejected as a
-duplicate (`StateError::Exists`) — there is still no atomic frontend replace in 2.3.6. Since 2.3.0
+duplicate (`StateError::Exists`) — there is still no atomic frontend replace in 2.3.7. **A removal
+whose key the batch adds again leaves that tier for the place directly before its add** (the same
+for a layer-4 frontend on one address, `FrontendKey` in the translator): the agent sends one
+request at a time, so removing all N re-pointed routes first would leave each absent for N
+round-trips (0.9–1.4 s at 1,500 routes, measured), where the pair leaves it absent for one. Since 2.3.0
 `RemoveCluster` cascades to the cluster's frontends and backends (c2cad338) and
 `ConfigState::diff` relies on it, emitting no removal for what the cascade takes; tiered after the
 adds, a moved route would then be added while its old frontend still held the key. `reconcile`

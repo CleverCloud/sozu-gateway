@@ -13,12 +13,18 @@
 //!    clear of a debug-assert in sozu-command-lib 2.1.0–2.2.1 that fired when
 //!    `ConfigState::diff` removed the last certificate at a listener address.
 //!
-//! Output is canonicalised into dependency-safe tiers (adds: listeners →
-//! clusters → backends → certificates → frontends; removes in reverse, except
-//! that cluster removals come last, after the listener teardown). Frontend *removes*
+//! Output is canonicalised into dependency-safe tiers (adds: clusters →
+//! backends → certificates → frontends; removes in reverse, except that cluster
+//! removals come last, after the listener teardown). A new layer-4 listener is
+//! added and activated directly before its frontend, after everything but the
+//! cluster removals: the IR cannot spell a listener without its frontend, so
+//! what a failed batch did is recorded unless it stops between the two (see
+//! `canonicalize_ranked`). Frontend *removes*
 //! are ordered before frontend *adds*: Sōzu keys a route by host+path (not by
 //! cluster_id), so re-pointing a route at another cluster is a Remove+Add on the
-//! same key, and adding first would be rejected as a duplicate. Since Sōzu 2.3.0
+//! same key, and adding first would be rejected as a duplicate. Such a pair stays
+//! together, the remove directly before its add, so a route is absent for one
+//! request whatever the size of the batch (`FrontendKey`). Since Sōzu 2.3.0
 //! a cluster removal also drops the cluster's frontends and backends, and the
 //! diff leaves those out; they are spelled out again so they tier the same way
 //! (see `expand_cluster_removals`). A new/replacement certificate lands before
@@ -47,7 +53,7 @@ use sozu_gw_ir as ir;
 use thiserror::Error;
 
 mod replay;
-pub use replay::{apply_acknowledged, replay_if_exact};
+pub use replay::{apply_acknowledged, before_unfinished_listener, replay_if_exact};
 
 #[derive(Debug, Error)]
 pub enum TranslatorError {
@@ -631,10 +637,30 @@ fn l4_listener_activations(l4: &[ir::L4Frontend]) -> Vec<Request> {
 // Dependency-safe canonical ordering
 // ----------------------------------------------------------------------------
 
+/// The tier of the frontend removals whose key the batch does not add again.
+const FRONTEND_REMOVES: u8 = 5;
+/// The tier of the frontend adds, each after the removal that frees its key.
+const FRONTEND_ADDS: u8 = 6;
+/// The tier of the layer-4 listeners a batch creates, each with its frontend.
+/// Past the rest of the batch, so that a listener Sōzu refuses holds back as
+/// little of it as it can. What takes a UDP frontend off a cluster still runs
+/// after, in the tiers below (see [`canonicalize_ranked`]).
+const NEW_L4_LISTENERS: u8 = 12;
+/// The tier of the UDP addresses that move to another cluster.
+const UDP_MOVES: u8 = 13;
+/// The tier of the UDP frontends that go, each with its listener.
+const UDP_REMOVES: u8 = 14;
+/// The tier of the backends of the removed clusters that held them.
+const UDP_BACKEND_REMOVES: u8 = 15;
+/// Last: a cluster removal must follow everything that can fail in a state the
+/// IR cannot spell (see [`tier`]).
+const CLUSTER_REMOVES: u8 = 16;
+
 fn tier(req: &Request) -> u8 {
     match &req.request_type {
         // Listeners must exist before they can be activated, and both before any
-        // cluster/frontend can attach to them.
+        // frontend can attach to them. A layer-4 one leaves these tiers for the
+        // place directly before its frontend (`canonicalize_ranked`).
         Some(RequestType::AddHttpListener(_))
         | Some(RequestType::AddHttpsListener(_))
         | Some(RequestType::AddTcpListener(_))
@@ -651,8 +677,10 @@ fn tier(req: &Request) -> u8 {
         // + Add(new) on the *same* key. Add-before-Remove would make the live
         // `add_http_frontend` hit an Occupied entry → `StateError::Exists`, and
         // the trailing Remove would then delete the route outright. Removing
-        // first leaves the entry Vacant for the re-add (a tiny, unavoidable gap
-        // since Sōzu, 2.3.6 included, has no atomic frontend replace).
+        // first leaves the entry Vacant for the re-add. Sōzu, 2.3.7 included,
+        // has no atomic frontend replace, so the route is absent in between:
+        // `canonicalize_ranked` moves such a removal out of this tier, to
+        // directly before the add on its key, and only the others stay here.
         //
         // Sōzu 2.3 carries a frontend with header predicates or a
         // `silent_close` redirect on dedicated verbs (`RequestType::add_http_frontend`
@@ -663,7 +691,7 @@ fn tier(req: &Request) -> u8 {
         | Some(RequestType::RemoveHttpFrontendWithHeaderPredicates(_))
         | Some(RequestType::RemoveHttpsFrontendWithHeaderPredicates(_))
         | Some(RequestType::RemoveTcpFrontend(_))
-        | Some(RequestType::RemoveUdpFrontend(_)) => 5,
+        | Some(RequestType::RemoveUdpFrontend(_)) => FRONTEND_REMOVES,
         Some(RequestType::AddHttpFrontend(_))
         | Some(RequestType::AddHttpsFrontend(_))
         | Some(RequestType::AddHttpFrontendWithHeaderPredicates(_))
@@ -671,7 +699,7 @@ fn tier(req: &Request) -> u8 {
         | Some(RequestType::AddHttpFrontendWithSilentClose(_))
         | Some(RequestType::AddHttpsFrontendWithSilentClose(_))
         | Some(RequestType::AddTcpFrontend(_))
-        | Some(RequestType::AddUdpFrontend(_)) => 6,
+        | Some(RequestType::AddUdpFrontend(_)) => FRONTEND_ADDS,
         Some(RequestType::RemoveBackend(_)) => 7,
         Some(RequestType::RemoveCertificate(_)) => 9,
         // Listener teardown: deactivate before remove — the order Sōzu itself
@@ -689,9 +717,266 @@ fn tier(req: &Request) -> u8 {
         // finished its layer-4 listener teardown: a failure never leaves a
         // removed cluster next to a listener the IR cannot describe, which
         // would keep the stale baseline that sends the cluster's backends
-        // without it, refused on 2.3 (`ClusterNotFound`).
-        Some(RequestType::RemoveCluster(_)) => 12,
+        // without it, refused on 2.3 (`ClusterNotFound`). The listeners a
+        // batch creates come before them for the same reason.
+        Some(RequestType::RemoveCluster(_)) => CLUSTER_REMOVES,
         _ => 100,
+    }
+}
+
+/// The key Sōzu holds a frontend under, whatever its cluster: what the removal
+/// and the add of a re-pointed (or re-filtered) frontend share.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum FrontendKey {
+    /// The payload's `Display`, on the HTTP or the HTTPS map.
+    Http(ir::SozuRouteKey),
+    /// The listen address. Sōzu also files a TCP frontend by SNI and ALPN,
+    /// which none of ours carries: one address routes to one cluster.
+    L4(ir::L4Protocol, SocketAddr),
+}
+
+/// The key of the frontend a request adds or removes, `None` for any other
+/// request.
+fn frontend_key(req: &Request) -> Option<FrontendKey> {
+    let http = |https, payload: &RequestHttpFrontend| {
+        FrontendKey::Http(ir::SozuRouteKey {
+            https,
+            key: payload.to_string(),
+        })
+    };
+    let l4 = |protocol, address: SocketAddr| FrontendKey::L4(protocol, address);
+    Some(match req.request_type.as_ref()? {
+        RequestType::AddHttpFrontend(f)
+        | RequestType::AddHttpFrontendWithHeaderPredicates(f)
+        | RequestType::AddHttpFrontendWithSilentClose(f)
+        | RequestType::RemoveHttpFrontend(f)
+        | RequestType::RemoveHttpFrontendWithHeaderPredicates(f) => http(false, f),
+        RequestType::AddHttpsFrontend(f)
+        | RequestType::AddHttpsFrontendWithHeaderPredicates(f)
+        | RequestType::AddHttpsFrontendWithSilentClose(f)
+        | RequestType::RemoveHttpsFrontend(f)
+        | RequestType::RemoveHttpsFrontendWithHeaderPredicates(f) => http(true, f),
+        RequestType::AddTcpFrontend(f) | RequestType::RemoveTcpFrontend(f) => {
+            l4(ir::L4Protocol::Tcp, f.address.into())
+        }
+        RequestType::AddUdpFrontend(f) | RequestType::RemoveUdpFrontend(f) => {
+            l4(ir::L4Protocol::Udp, f.address.into())
+        }
+        _ => return None,
+    })
+}
+
+/// Where a request goes in a batch, compared field by field.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Place {
+    tier: u8,
+    rank: CertRank,
+    /// The JSON encoding of the request this one goes with: its own, or for
+    /// one that goes with a frontend's add or removal, that one's. What runs
+    /// together shares it, and the groups of a tier keep the JSON order.
+    group: String,
+    step: Step,
+    /// The request's own JSON encoding, which orders a step.
+    json: String,
+}
+
+/// The place of a request inside its [`Place::group`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Step {
+    /// A cluster nothing else in the batch uses but the UDP frontends added
+    /// late, and its backends.
+    Cluster,
+    Backend,
+    /// The layer-4 listener the frontend attaches to, and its activation.
+    Listener,
+    Activation,
+    /// The removal of the frontend whose key the group's add takes, or of one
+    /// that goes with its listener.
+    Release,
+    /// The frontend's add, or a request that runs on its own.
+    Main,
+    /// The end of the listener whose frontend the group removes.
+    Deactivation,
+    Teardown,
+}
+
+/// The frontend whose add or removal a request may run with, and its [`Step`]
+/// there: the removal that frees the add's key, the listener the frontend
+/// attaches to. `None` for a request that names no frontend and no layer-4
+/// listener.
+fn frontend_step(req: &Request) -> Option<(FrontendKey, Step)> {
+    let l4 = |protocol, address: SocketAddr| FrontendKey::L4(protocol, address);
+    let listener = |proxy: i32, address: SocketAddr| match ListenerType::try_from(proxy) {
+        Ok(ListenerType::Tcp) => Some(l4(ir::L4Protocol::Tcp, address)),
+        Ok(ListenerType::Udp) => Some(l4(ir::L4Protocol::Udp, address)),
+        _ => None,
+    };
+    Some(match req.request_type.as_ref()? {
+        RequestType::AddTcpListener(l) => {
+            (l4(ir::L4Protocol::Tcp, l.address.into()), Step::Listener)
+        }
+        RequestType::AddUdpListener(l) => {
+            (l4(ir::L4Protocol::Udp, l.address.into()), Step::Listener)
+        }
+        RequestType::ActivateListener(l) => {
+            (listener(l.proxy, l.address.into())?, Step::Activation)
+        }
+        RequestType::DeactivateListener(l) => {
+            (listener(l.proxy, l.address.into())?, Step::Deactivation)
+        }
+        RequestType::RemoveListener(l) => (listener(l.proxy, l.address.into())?, Step::Teardown),
+        _ if tier(req) == FRONTEND_REMOVES => (frontend_key(req)?, Step::Release),
+        _ => (frontend_key(req)?, Step::Main),
+    })
+}
+
+/// A request's JSON encoding, the deterministic order inside a tier.
+fn encode(req: &Request) -> String {
+    serde_json::to_string(req).unwrap_or_default()
+}
+
+/// The requests of a batch that leave their own tier, to run with a frontend's
+/// add or removal.
+struct Groups {
+    /// The frontends the batch adds, and the UDP ones it removes late: the
+    /// tier and the encoding of that add or removal.
+    leads: BTreeMap<FrontendKey, (u8, String)>,
+    /// The clusters nothing else in the batch uses but the UDP frontends it
+    /// adds late, by id: the place of the first of those adds. An unchanged
+    /// route to one is not in the batch, and does not keep it in its tier.
+    udp_clusters: BTreeMap<String, (u8, String)>,
+    /// The removed clusters a UDP frontend is taken off late. Their backends
+    /// serve it until then.
+    departing: BTreeSet<String>,
+}
+
+impl Groups {
+    fn of(requests: &[(CertRank, Request)]) -> Self {
+        let mut created: BTreeSet<FrontendKey> = BTreeSet::new();
+        // The clusters this batch upserts with UDP affinity and without it,
+        // and those it removes.
+        let mut upserted: BTreeSet<&str> = BTreeSet::new();
+        let mut unbalanced: BTreeSet<&str> = BTreeSet::new();
+        let mut removed: BTreeSet<&str> = BTreeSet::new();
+        for (_, req) in requests {
+            match &req.request_type {
+                Some(RequestType::AddCluster(c)) if c.udp.is_some() => {
+                    upserted.insert(&c.cluster_id);
+                }
+                Some(RequestType::AddCluster(c)) => {
+                    unbalanced.insert(&c.cluster_id);
+                }
+                Some(RequestType::RemoveCluster(id)) => {
+                    removed.insert(id);
+                }
+                _ => {
+                    if let Some((key, Step::Listener)) = frontend_step(req) {
+                        created.insert(key);
+                    }
+                }
+            }
+        }
+
+        // The UDP frontends removed late, a move's removal included. Not those
+        // of a cluster whose upsert drops its affinity: Sōzu holds that one
+        // out of step with its UDP frontend until the frontend goes.
+        let mut leads: BTreeMap<FrontendKey, (u8, String)> = BTreeMap::new();
+        let mut departing: BTreeSet<String> = BTreeSet::new();
+        for (_, req) in requests {
+            let Some(RequestType::RemoveUdpFrontend(f)) = &req.request_type else {
+                continue;
+            };
+            let id = f.cluster_id.as_str();
+            if unbalanced.contains(id) {
+                continue;
+            }
+            if let Some(key) = frontend_key(req) {
+                leads.insert(key, (UDP_REMOVES, encode(req)));
+            }
+            if removed.contains(id) {
+                departing.insert(id.to_string());
+            }
+        }
+
+        let mut udp_clusters: BTreeMap<String, (u8, String)> = BTreeMap::new();
+        // The clusters the batch also uses for something other than those.
+        let mut shared: BTreeSet<&str> = BTreeSet::new();
+        for (_, req) in requests {
+            // The backends that replace this one must come before it goes.
+            if let Some(RequestType::RemoveBackend(b)) = &req.request_type {
+                shared.insert(&b.cluster_id);
+            }
+            let Some((key, Step::Main)) = frontend_step(req) else {
+                continue;
+            };
+            let tier = if created.contains(&key) {
+                NEW_L4_LISTENERS
+            } else if leads.contains_key(&key) {
+                UDP_MOVES
+            } else {
+                FRONTEND_ADDS
+            };
+            let place = (tier, encode(req));
+            if let Some(id) = routed_cluster(req) {
+                let udp = matches!(key, FrontendKey::L4(ir::L4Protocol::Udp, _));
+                if udp && tier != FRONTEND_ADDS {
+                    let first = udp_clusters
+                        .entry(id.to_string())
+                        .or_insert_with(|| place.clone());
+                    if place < *first {
+                        first.clone_from(&place);
+                    }
+                } else {
+                    shared.insert(id);
+                }
+            }
+            leads.insert(key, place);
+        }
+        udp_clusters
+            .retain(|id, _| upserted.contains(id.as_str()) && !shared.contains(id.as_str()));
+        Self {
+            leads,
+            udp_clusters,
+            departing,
+        }
+    }
+
+    /// The tier, the group and the step `req` runs at, `None` when it keeps
+    /// its own tier.
+    fn place(&self, req: &Request) -> Option<(u8, &str, Step)> {
+        let with_cluster = |id: &str, step| {
+            let (tier, add) = self.udp_clusters.get(id)?;
+            Some((*tier, add.as_str(), step))
+        };
+        match req.request_type.as_ref()? {
+            RequestType::AddCluster(c) => with_cluster(&c.cluster_id, Step::Cluster),
+            RequestType::AddBackend(b) => with_cluster(&b.cluster_id, Step::Backend),
+            RequestType::RemoveBackend(b) => self.departing.contains(&b.cluster_id).then_some((
+                UDP_BACKEND_REMOVES,
+                "",
+                Step::Main,
+            )),
+            _ => {
+                let (key, step) = frontend_step(req)?;
+                let (tier, lead) = self.leads.get(&key)?;
+                Some((*tier, lead.as_str(), step))
+            }
+        }
+    }
+}
+
+/// The cluster a frontend add routes to.
+fn routed_cluster(req: &Request) -> Option<&str> {
+    match req.request_type.as_ref()? {
+        RequestType::AddHttpFrontend(f)
+        | RequestType::AddHttpsFrontend(f)
+        | RequestType::AddHttpFrontendWithHeaderPredicates(f)
+        | RequestType::AddHttpsFrontendWithHeaderPredicates(f)
+        | RequestType::AddHttpFrontendWithSilentClose(f)
+        | RequestType::AddHttpsFrontendWithSilentClose(f) => f.cluster_id.as_deref(),
+        RequestType::AddTcpFrontend(f) => Some(&f.cluster_id),
+        RequestType::AddUdpFrontend(f) => Some(&f.cluster_id),
+        _ => None,
     }
 }
 
@@ -702,12 +987,60 @@ fn canonicalize(requests: Vec<Request>) -> Vec<Request> {
 
 /// [`canonicalize`], with a certificate request's [`CertRank`] ordering it
 /// within its tier ahead of the JSON encoding.
-fn canonicalize_ranked(mut requests: Vec<(CertRank, Request)>) -> Vec<Request> {
-    requests.sort_by_cached_key(|(rank, req)| {
-        let key = serde_json::to_string(req).unwrap_or_default();
-        (tier(req), *rank, key)
-    });
-    requests.into_iter().map(|(_, req)| req).collect()
+///
+/// Three kinds of request leave their tier:
+/// - A frontend removal whose key the batch adds again goes directly before
+///   that add. The agent sends one request at a time and waits for every
+///   worker, so with all the removals first each of N re-pointed routes would
+///   be absent for N round-trips, its requests answered by whatever else
+///   matches them; paired, each is absent for one. The adds keep the order
+///   they have among themselves, and so does what Sōzu holds after the batch.
+/// - A new layer-4 listener is added and activated directly before its
+///   frontend, late in the batch. The IR spells a listener only through a
+///   frontend on it, so a batch that stops between the two leaves a state no
+///   baseline describes, and `replay_if_exact` gives up on the whole head.
+///   Adding the listeners first would put every other request of the batch
+///   in that window, and a port that cannot be bound ahead of all of them.
+///   The same holds for a cluster with UDP affinity, which the IR derives
+///   from a UDP frontend: one that nothing else in the batch uses but UDP
+///   frontends added this late runs with the first, with its backends. One
+///   the batch also needs earlier (for an HTTP route, say) keeps its tier,
+///   and the window then runs from its upsert to its UDP frontend: a listener
+///   refused in between leaves the routes that landed off the record. Moving
+///   those routes behind the cluster would change the order Sōzu holds routes
+///   in.
+/// - What takes a UDP frontend off a cluster runs after those listeners: a
+///   UDP address that moves to another cluster, then a UDP frontend that goes,
+///   directly followed by its listener's teardown. A cluster left with its
+///   affinity and no UDP frontend has no IR spelling either, until it gets a
+///   new one or is removed, and a listener refused in between would lose the
+///   record of the whole batch. Refused before, it leaves the old UDP route
+///   whole: the backends of a cluster that is removed wait for its frontend.
+///   When the cluster stays without UDP, its upsert drops the affinity early
+///   and only the frontend's removal ends that mismatch, so there the
+///   frontend and its listener keep their tiers, ahead of the new listeners.
+fn canonicalize_ranked(requests: Vec<(CertRank, Request)>) -> Vec<Request> {
+    let groups = Groups::of(&requests);
+    let mut placed: Vec<(Place, Request)> = requests
+        .into_iter()
+        .map(|(rank, req)| {
+            let json = encode(&req);
+            let (tier, group, step) = match groups.place(&req) {
+                Some((tier, group, step)) => (tier, group.to_string(), step),
+                None => (tier(&req), json.clone(), Step::Main),
+            };
+            let place = Place {
+                tier,
+                rank,
+                group,
+                step,
+                json,
+            };
+            (place, req)
+        })
+        .collect();
+    placed.sort_by(|(a, _), (b, _)| a.cmp(b));
+    placed.into_iter().map(|(_, req)| req).collect()
 }
 
 /// Where a certificate request sits among the `AddCertificate` and
