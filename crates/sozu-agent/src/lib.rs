@@ -1336,12 +1336,14 @@ mod tests {
 
     use std::path::{Path, PathBuf};
 
+    use sozu_command_lib::certificate::calculate_fingerprint;
     use sozu_command_lib::proto::command::{
         AddBackend, CertificateAndKey, Cluster, DeactivateListener, HeaderMatchKind,
         HeaderPredicate, ListenerType, PathRule, PathRuleKind, RemoveBackend, RemoveCertificate,
-        RequestHttpFrontend, RequestTcpFrontend, RequestUdpFrontend, SocketAddress,
-        TcpListenerConfig, TlsVersion, WorkerInfo, WorkerInfos,
+        RemoveListener, RequestHttpFrontend, RequestTcpFrontend, RequestUdpFrontend, SocketAddress,
+        TcpListenerConfig, TlsVersion, UdpListenerConfig, WorkerInfo, WorkerInfos,
     };
+    use sozu_command_lib::state::{ConfigState, StateError};
 
     /// A failure message shaped like the real thing: the main process wraps
     /// `StateError::Exists`'s Display in its own prefix. This is Sōzu 2.2.0's
@@ -2272,6 +2274,322 @@ mod tests {
             !is_duplicate_add(&remove, EXISTS_MESSAGE) && is_teardown(&remove),
             "removes stay on the teardown-tolerance path"
         );
+    }
+
+    /// The state Sōzu's main process keeps once it accepted `requests`.
+    fn state_holding(requests: &[Request]) -> ConfigState {
+        let mut state = ConfigState::new();
+        for request in requests {
+            state
+                .dispatch(request)
+                .unwrap_or_else(|error| panic!("{request:?} must be accepted: {error}"));
+        }
+        state
+    }
+
+    /// The failure the main process answers when the linked library's own
+    /// `ConfigState`, holding `held`, refuses `request`, with the refusal it
+    /// comes from. The text is the library's, so a version that rewords it
+    /// turns the tests below red. The prefix is not: it belongs to the `sozu`
+    /// binary, and so do the workers' texts, which only a live Sōzu can show.
+    fn main_process_refusal(held: &[Request], request: &Request) -> (StateError, String) {
+        let mut state = state_holding(held);
+        let error = match state.dispatch(request) {
+            Err(error) => error,
+            Ok(()) => panic!("{request:?} must be refused"),
+        };
+        assert!(
+            !state.removed_with_its_cluster(request, &error),
+            "{request:?} would be answered Ok, not refused: hold its cluster"
+        );
+        let message = format!("could not apply request on the main process state: {error}");
+        (error, message)
+    }
+
+    fn cluster(id: &str) -> Request {
+        RequestType::AddCluster(Cluster {
+            cluster_id: id.to_string(),
+            ..Cluster::default()
+        })
+        .into()
+    }
+
+    fn tcp_front(cluster: &str, port: u16) -> RequestTcpFrontend {
+        RequestTcpFrontend {
+            cluster_id: cluster.to_string(),
+            address: socket_address(port),
+            ..RequestTcpFrontend::default()
+        }
+    }
+
+    fn udp_front(cluster: &str, port: u16) -> RequestUdpFrontend {
+        RequestUdpFrontend {
+            cluster_id: cluster.to_string(),
+            address: socket_address(port),
+            ..RequestUdpFrontend::default()
+        }
+    }
+
+    /// Every add verb whose duplicate is repaired or tolerated, refused by the
+    /// linked library itself. Were its wording to escape the recogniser, one
+    /// duplicate would fail every reconcile.
+    #[test]
+    fn the_linked_library_words_a_duplicate_add_as_recognised() {
+        for (held, add) in [
+            (
+                RequestType::AddHttpFrontend(http_front("stale", "/")),
+                RequestType::AddHttpFrontend(http_front("ours", "/")),
+            ),
+            (
+                RequestType::AddHttpsFrontend(http_front("stale", "/")),
+                RequestType::AddHttpsFrontend(http_front("ours", "/")),
+            ),
+            (
+                RequestType::AddHttpFrontendWithHeaderPredicates(canary_front("stale")),
+                RequestType::AddHttpFrontendWithHeaderPredicates(canary_front("ours")),
+            ),
+            (
+                RequestType::AddHttpsFrontendWithHeaderPredicates(canary_front("stale")),
+                RequestType::AddHttpsFrontendWithHeaderPredicates(canary_front("ours")),
+            ),
+            (
+                RequestType::AddTcpFrontend(tcp_front("stale", 9000)),
+                RequestType::AddTcpFrontend(tcp_front("ours", 9000)),
+            ),
+            (
+                RequestType::AddUdpFrontend(udp_front("ours", 5353)),
+                RequestType::AddUdpFrontend(udp_front("ours", 5353)),
+            ),
+            (
+                RequestType::AddTcpListener(TcpListenerConfig {
+                    address: socket_address(9000),
+                    ..TcpListenerConfig::default()
+                }),
+                RequestType::AddTcpListener(TcpListenerConfig {
+                    address: socket_address(9000),
+                    ..TcpListenerConfig::default()
+                }),
+            ),
+            (
+                RequestType::AddUdpListener(UdpListenerConfig {
+                    address: socket_address(5353),
+                    ..UdpListenerConfig::default()
+                }),
+                RequestType::AddUdpListener(UdpListenerConfig {
+                    address: socket_address(5353),
+                    ..UdpListenerConfig::default()
+                }),
+            ),
+        ] {
+            let add: Request = add.into();
+            let (error, message) = main_process_refusal(&[held.into()], &add);
+            assert!(matches!(error, StateError::Exists { .. }), "{message}");
+            assert!(is_duplicate_add(&add, &message), "{message}");
+        }
+
+        // A UDP address another cluster holds has a refusal of its own.
+        let add: Request = RequestType::AddUdpFrontend(udp_front("ours", 5353)).into();
+        let (error, message) = main_process_refusal(
+            &[RequestType::AddUdpFrontend(udp_front("stale", 5353)).into()],
+            &add,
+        );
+        assert!(
+            matches!(error, StateError::UdpFrontendAddressTaken { .. }),
+            "{message}"
+        );
+        assert!(is_duplicate_add(&add, &message), "{message}");
+
+        // An add refused for what it asks is no duplicate.
+        let malformed: Request = RequestType::AddTcpFrontend(RequestTcpFrontend {
+            alpn: vec!["h2".to_string()],
+            ..tcp_front("ours", 9000)
+        })
+        .into();
+        let (_, message) = main_process_refusal(&[], &malformed);
+        assert!(!is_duplicate_add(&malformed, &message), "{message}");
+    }
+
+    /// Every teardown verb the main process refuses for an object it does not
+    /// hold, refused by the linked library itself, in both of its wordings:
+    /// `NotFound`, and `NoChange` where it knows the cluster's other objects
+    /// or for a listener removal. `RemoveCertificate` is absent on purpose:
+    /// the main process accepts it for a certificate it does not hold.
+    #[test]
+    fn the_linked_library_words_an_absent_object_as_recognised() {
+        let remove_backend: Request = RequestType::RemoveBackend(RemoveBackend {
+            cluster_id: "c".to_string(),
+            backend_id: "gone".to_string(),
+            address: socket_address(1),
+        })
+        .into();
+        let remove_tcp: Request = RequestType::RemoveTcpFrontend(tcp_front("c", 9000)).into();
+        let remove_udp: Request = RequestType::RemoveUdpFrontend(udp_front("c", 5353)).into();
+        let deactivate = |proxy: ListenerType| -> Request {
+            RequestType::DeactivateListener(DeactivateListener {
+                address: socket_address(9000),
+                proxy: proxy as i32,
+                to_scm: false,
+                interface: None,
+            })
+            .into()
+        };
+        for remove in [
+            RequestType::RemoveCluster("gone".to_string()).into(),
+            remove_backend.clone(),
+            RequestType::RemoveHttpFrontend(http_front("c", "/")).into(),
+            RequestType::RemoveHttpsFrontend(http_front("c", "/")).into(),
+            RequestType::RemoveHttpFrontendWithHeaderPredicates(canary_front("c")).into(),
+            RequestType::RemoveHttpsFrontendWithHeaderPredicates(canary_front("c")).into(),
+            remove_tcp.clone(),
+            remove_udp.clone(),
+            deactivate(ListenerType::Tcp),
+            deactivate(ListenerType::Udp),
+        ] {
+            let (error, message) = main_process_refusal(&[cluster("c")], &remove);
+            assert!(matches!(error, StateError::NotFound { .. }), "{message}");
+            assert!(is_already_gone(&remove, &message), "{message}");
+            assert!(gone_from_main_process(&message), "{message}");
+        }
+
+        let remove_listener = |proxy: ListenerType| -> Request {
+            RequestType::RemoveListener(RemoveListener {
+                address: socket_address(9000),
+                proxy: proxy as i32,
+                interface: None,
+            })
+            .into()
+        };
+        let sibling_backend = RequestType::AddBackend(AddBackend {
+            cluster_id: "c".to_string(),
+            backend_id: "other".to_string(),
+            address: socket_address(2),
+            ..AddBackend::default()
+        });
+        for (held, remove) in [
+            (Some(sibling_backend), remove_backend),
+            (
+                Some(RequestType::AddTcpFrontend(tcp_front("c", 9001))),
+                remove_tcp,
+            ),
+            (
+                Some(RequestType::AddUdpFrontend(udp_front("c", 5354))),
+                remove_udp,
+            ),
+            (None, remove_listener(ListenerType::Tcp)),
+            (None, remove_listener(ListenerType::Udp)),
+        ] {
+            let held: Vec<Request> = std::iter::once(cluster("c"))
+                .chain(held.map(Request::from))
+                .collect();
+            let (error, message) = main_process_refusal(&held, &remove);
+            assert!(matches!(error, StateError::NoChange), "{message}");
+            assert!(is_already_gone(&remove, &message), "{message}");
+            assert!(gone_from_main_process(&message), "{message}");
+        }
+
+        // A teardown refused for what it asks proves nothing gone.
+        let undecodable: Request = RequestType::RemoveCertificate(RemoveCertificate {
+            address: socket_address(8443),
+            fingerprint: "zz".to_string(),
+        })
+        .into();
+        let (_, message) = main_process_refusal(&[], &undecodable);
+        assert!(!is_already_gone(&undecodable, &message), "{message}");
+    }
+
+    /// A rotation onto a listener whose last certificate was removed, refused
+    /// by the linked library itself, against one it refuses while the listener
+    /// still holds that certificate.
+    #[test]
+    fn the_linked_library_words_a_replace_into_an_empty_listener_as_recognised() {
+        const HELD: &str = include_str!("../../translator/tests/fixtures/cert_a.pem");
+        let fingerprint: String = calculate_fingerprint(HELD.as_bytes())
+            .expect("fixture certificate")
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let add: Request = RequestType::AddCertificate(AddCertificate {
+            address: socket_address(8443),
+            certificate: CertificateAndKey {
+                certificate: HELD.to_string(),
+                names: vec!["app.example.com".to_string()],
+                ..CertificateAndKey::default()
+            },
+            expired_at: None,
+        })
+        .into();
+        let remove: Request = RequestType::RemoveCertificate(RemoveCertificate {
+            address: socket_address(8443),
+            fingerprint: fingerprint.clone(),
+        })
+        .into();
+        let replace: Request = RequestType::ReplaceCertificate(ReplaceCertificate {
+            old_fingerprint: fingerprint,
+            ..replace_certificate()
+        })
+        .into();
+
+        let (error, message) = main_process_refusal(&[add.clone(), remove], &replace);
+        assert!(matches!(error, StateError::NotFound { .. }), "{message}");
+        assert!(
+            is_replace_into_empty_listener(&replace, &message),
+            "{message}"
+        );
+
+        // The replacement `replace_certificate` carries is no PEM: that is
+        // what is refused once the listener holds a certificate.
+        let (error, message) = main_process_refusal(&[add], &replace);
+        assert!(
+            matches!(error, StateError::ReplaceCertificate(_)),
+            "{message}"
+        );
+        assert!(
+            !is_replace_into_empty_listener(&replace, &message),
+            "{message}"
+        );
+    }
+
+    /// A frontend removal naming a cluster Sōzu does not hold is answered
+    /// `Ok`, in the linked library's own words, and those alone tell that the
+    /// key may still route for another cluster: missed, the removal would
+    /// count as done over a live route.
+    #[test]
+    fn the_linked_library_words_a_removal_with_its_cluster_gone_as_recognised() {
+        let path = temp_socket_path("orphan-library-text");
+        let stale = http_front("stale", "/");
+        let remove: Request = RequestType::RemoveHttpFrontend(http_front("ghost", "/")).into();
+        let mut state = state_holding(&[
+            cluster("stale"),
+            RequestType::AddHttpFrontend(stale.clone()).into(),
+        ]);
+        let error = state
+            .dispatch(&remove)
+            .expect_err("another cluster holds it");
+        assert!(state.removed_with_its_cluster(&remove, &error), "{error}");
+
+        let server = spawn_scripted_fake_sozu(
+            &path,
+            vec![
+                Response {
+                    message: state.removed_with_its_cluster_message(&remove),
+                    ..ok_response()
+                },
+                frontend_list_response(ListedFrontends {
+                    http_frontends: vec![stale.clone()],
+                    ..ListedFrontends::default()
+                }),
+                ok_response(),
+            ],
+        );
+        let mut agent = SozuAgent::new(path.to_str().expect("utf-8 path"));
+        agent
+            .apply(std::slice::from_ref(&remove))
+            .expect("converges");
+        drop(agent);
+        let received = server.join().expect("fake sozu thread");
+        assert_eq!(received.len(), 3, "removal, lookup, eviction");
+        assert_eq!(received[2], RequestType::RemoveHttpFrontend(stale).into());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
