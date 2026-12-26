@@ -339,7 +339,8 @@ path can spell any key, and then the header match is skipped (`HeaderMatchCopyKe
 tests replay every order through a model of Sōzu's selection, including a randomized property
 test over overlapping plain routes too. Headers
 Sōzu sets before it routes (`SozuRequestHeaders`, measured) and whatever
-`validate_header_predicate` refuses are reported, not programmed; the two config-dependent ones
+`validate_header_predicate` refuses are reported, not programmed; the config-dependent ones
+(`X-Real-IP`, the correlation header, and the forwarding family by `forwarded_headers` mode)
 reach the controller as flags the chart renders from the same values as Sōzu's config. The
 agent's settlements and evictions, and the failed-batch replay with its simulation
 (`translator::replay_if_exact`), treat verbs 66-69 as their plain siblings, under a key that
@@ -481,8 +482,8 @@ one, `:authority` to an HTTP/2 backend, and the same Go backend answers `200`; i
 a request header edit of `Host` (measured on 2.3.2 and 2.3.6, `rewrite-host-go_*`), so one that
 runs after the rewrite is refused. On a host
 rewrite Sōzu writes its own `X-Forwarded-Host`, the host the client sent, after the frontend's
-edits (read in the upstream source, under the default `forwarded_headers`), so a `set` or
-`remove` of that header beside the rewrite is refused. So are a hostname outside the CRD's
+edits (under `forwarded_headers` `both`, the default, and `x_forwarded`; measured on 2.3.7), so
+in those modes a `set` or `remove` of that header beside the rewrite is refused. So are a hostname outside the CRD's
 `PreciseHostname` grammar (Sōzu reads a `$` as a template, and copies the value unchecked into
 the forwarded authority, CR/LF included — read in the upstream source) and, whatever the filter
 order, the two shapes the CRD forbids: a `RequestRedirect` beside a `URLRewrite`, which write

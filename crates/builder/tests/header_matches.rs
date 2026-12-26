@@ -10,8 +10,8 @@ use k8s_openapi::api::networking::v1::Ingress;
 use serde_json::json;
 
 use sozu_gw_builder::{
-    build, BuildConfig, BuildOutput, Inputs, Problem, RouteParentResult, SozuRequestHeaders,
-    MAX_HEADER_MATCHES_PER_HOSTNAME, MAX_LIFTED_PER_HOSTNAME,
+    build, BuildConfig, BuildOutput, ForwardedHeadersMode, Inputs, Problem, RouteParentResult,
+    SozuRequestHeaders, MAX_HEADER_MATCHES_PER_HOSTNAME, MAX_LIFTED_PER_HOSTNAME,
 };
 use sozu_gw_gateway_api::{Gateway, GatewayClass, HttpRoute};
 use sozu_gw_ir as ir;
@@ -340,6 +340,7 @@ fn the_configured_correlation_header_and_x_real_ip_follow_sozus_options() {
         sozu_request_headers: SozuRequestHeaders {
             correlation_header: "X-Trace-Id".to_string(),
             x_real_ip: true,
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -350,6 +351,50 @@ fn the_configured_correlation_header_and_x_real_ip_follow_sozus_options() {
     ] {
         let (_, problems) = refusal_of(&config, json!({ "name": name, "value": "x" }));
         assert_eq!(!problems.is_empty(), refused, "{name}: {problems:?}");
+    }
+}
+
+/// Sōzu's `forwarded_headers` mode decides which forwarding headers it writes
+/// or strips before it routes: a match on one of those tests nothing the
+/// client sent, while one on a header the mode leaves alone is honoured.
+#[test]
+fn matches_on_forwarding_headers_follow_sozus_forwarded_headers_mode() {
+    const NAMES: [&str; 5] = [
+        "X-Forwarded-For",
+        "X-Forwarded-Proto",
+        "X-Forwarded-Port",
+        "X-Forwarded-Host",
+        "Forwarded",
+    ];
+    for (mode, refused) in [
+        // `X-Forwarded-Host` is the one header `both` never touches.
+        (ForwardedHeadersMode::Both, [true, true, true, false, true]),
+        (
+            ForwardedHeadersMode::XForwarded,
+            [true, true, true, false, false],
+        ),
+        // Stripped, so a match on one could never hold.
+        (ForwardedHeadersMode::Rfc7239, [true; 5]),
+        (ForwardedHeadersMode::None, [false; 5]),
+    ] {
+        let config = BuildConfig {
+            sozu_request_headers: SozuRequestHeaders {
+                forwarded_headers: mode,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for (name, refused) in NAMES.into_iter().zip(refused) {
+            let (_, problems) = refusal_of(&config, json!({ "name": name, "value": "x" }));
+            assert_eq!(
+                !problems.is_empty(),
+                refused,
+                "{mode:?} {name}: {problems:?}"
+            );
+        }
+        // Not a forwarding header: Sōzu adds it in every mode.
+        let (_, problems) = refusal_of(&config, json!({ "name": "X-Request-Id", "value": "x" }));
+        assert!(!problems.is_empty(), "{mode:?}");
     }
 }
 

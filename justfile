@@ -143,10 +143,18 @@ chart-lint:
     helm template {{HELM_RELEASE}} {{CHART}} --set metrics.serviceMonitor.enabled=true > /dev/null
     # The controller refuses header matches on what Sōzu sets before routing,
     # so the listener options that change it must reach the controller too.
-    ! helm template {{HELM_RELEASE}} {{CHART}} | grep -qE 'SOZU_GW_SOZU_(ID_HEADER|X_REAL_IP)'
+    ! helm template {{HELM_RELEASE}} {{CHART}} | grep -qE 'SOZU_GW_SOZU_(ID_HEADER|X_REAL_IP|FORWARDED_HEADERS)'
     helm template {{HELM_RELEASE}} {{CHART}} --set sozu.hardening.sozuIdHeader=X-Trace-Id | grep -A1 SOZU_GW_SOZU_ID_HEADER | grep -q '"X-Trace-Id"'
     helm template {{HELM_RELEASE}} {{CHART}} --set sozu.hardening.sendXRealIp=true | grep -q SOZU_GW_SOZU_X_REAL_IP
     helm template {{HELM_RELEASE}} {{CHART}} --set sozu.hardening.elideXRealIp=true | grep -q SOZU_GW_SOZU_X_REAL_IP
+    # The forwarding mode: nothing rendered unless chosen (a removed key, as
+    # --reuse-values from a pre-key release replays, included), the same value
+    # on both HTTP(S) listeners and in the controller when it is, and a mode
+    # Sōzu does not know fails the render rather than both containers' startup.
+    ! helm template {{HELM_RELEASE}} {{CHART}} | grep -q forwarded_headers
+    ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.hardening.forwardedHeaders=null | grep -qi forwarded_headers
+    for mode in both x_forwarded rfc7239 none; do out="$(helm template {{HELM_RELEASE}} {{CHART}} --set sozu.hardening.forwardedHeaders=$mode)" && test "$(printf '%s\n' "$out" | grep -cx "    forwarded_headers = \"$mode\"")" = 2 && printf '%s\n' "$out" | grep -A1 SOZU_GW_SOZU_FORWARDED_HEADERS | grep -q "\"$mode\"" || exit 1; done
+    for mode in Both x-forwarded false 7239; do helm template {{HELM_RELEASE}} {{CHART}} --set sozu.hardening.forwardedHeaders=$mode 2>&1 | grep -q 'sozu.hardening.forwardedHeaders must be one of both, x_forwarded, rfc7239, none' || exit 1; done
     # GatewayClass status claims h2c, and HTTP listeners admit GRPCRoutes, only
     # with prior knowledge on, so the controller hears the same value Sōzu's
     # listeners are rendered from.

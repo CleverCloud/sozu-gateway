@@ -317,7 +317,7 @@ pub(super) fn attach_rule(
                 unknown_value,
             },
         extension_ref,
-    } = parse_filters(rule, &typed_refs, &mut outcome.problems);
+    } = parse_filters(rule, &typed_refs, sozu_headers, &mut outcome.problems);
     // A filter we cannot honour takes the whole rule out, as on an
     // HTTPRoute: serving the rule without it answers something nobody asked
     // for. The rule is listed as dropped (`PartiallyInvalid` while another
@@ -981,6 +981,7 @@ struct GrpcFilters {
 fn parse_filters(
     rule: &GrpcRouteRules,
     refs: &[&GrpcRouteRulesBackendRefs],
+    sozu_headers: &SozuRequestHeaders,
     problems: &mut Vec<Problem>,
 ) -> GrpcFilters {
     let extension_ref = rule
@@ -1036,6 +1037,7 @@ fn parse_filters(
             .as_ref()
             .map(|(name, filters)| (*name, filters.as_slice())),
         false,
+        sozu_headers,
         problems,
     );
     parsed.unprogrammable |= unreadable;

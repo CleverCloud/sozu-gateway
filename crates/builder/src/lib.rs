@@ -17,6 +17,7 @@ use k8s_openapi::api::networking::v1::Ingress;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::PrivateKeyDer;
 use serde::Serialize;
+pub use sozu_command_lib::config::ForwardedHeadersMode;
 use sozu_gw_gateway_api::{
     BackendTlsPolicy, Gateway, GatewayClass, GrpcRoute, HttpRoute, ListenerSet, ReferenceGrant,
     TcpRoute, UdpRoute,
@@ -209,9 +210,10 @@ impl Default for HealthCheckDefault {
 /// 2.3.2 for the forwarding headers, `X-Request-Id` and the correlation header
 /// (`docs/probes/header-matches_sozu-2.3.2_2026-10-19.txt`).
 ///
-/// Two of them depend on listener options the chart renders into Sōzu's
-/// config, so the controller is told about them; the forwarding family follows
-/// Sōzu's default `forwarded_headers = "both"`, which the chart leaves alone.
+/// All but `X-Request-Id` depend on listener options the chart renders into
+/// Sōzu's config, so the controller is told about them. What each
+/// `forwarded_headers` mode writes, strips and leaves alone is measured on
+/// 2.3.7 (`docs/probes/forwarded-headers_sozu-2.3.7_2026-12-26.txt`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SozuRequestHeaders {
     /// The correlation header Sōzu appends to every request: its
@@ -221,6 +223,9 @@ pub struct SozuRequestHeaders {
     /// `elide_x_real_ip` listener option. With both off (the default) the
     /// header reaches the router as the client sent it.
     pub x_real_ip: bool,
+    /// Which forwarding headers Sōzu writes or strips: its `forwarded_headers`
+    /// listener option, `both` by default.
+    pub forwarded_headers: ForwardedHeadersMode,
 }
 
 impl Default for SozuRequestHeaders {
@@ -228,6 +233,7 @@ impl Default for SozuRequestHeaders {
         Self {
             correlation_header: "Sozu-Id".to_string(),
             x_real_ip: false,
+            forwarded_headers: ForwardedHeadersMode::Both,
         }
     }
 }
@@ -265,14 +271,22 @@ impl SozuRequestHeaders {
     /// Why Sōzu's value, not the client's, is what a predicate on `name`
     /// would test — `None` when the header reaches the router as sent.
     pub fn set_before_routing(&self, name: &str) -> Option<&'static str> {
+        use ForwardedHeadersMode::{Both, Rfc7239};
+        const APPENDED: Option<&str> =
+            Some("Sōzu appends the client address to it, or adds it, before routing");
+        const ADDED: Option<&str> = Some("Sōzu adds it before routing when the client sent none");
+        let mode = self.forwarded_headers;
         let lower = name.to_ascii_lowercase();
         match lower.as_str() {
-            "x-forwarded-for" | "forwarded" => {
-                Some("Sōzu appends the client address to it, or adds it, before routing")
+            "x-forwarded-for" if self.writes_x_forwarded() => APPENDED,
+            "forwarded" if matches!(mode, Both | Rfc7239) => APPENDED,
+            "x-forwarded-proto" | "x-forwarded-port" if self.writes_x_forwarded() => ADDED,
+            "x-forwarded-for" | "x-forwarded-proto" | "x-forwarded-port" | "x-forwarded-host"
+                if mode == Rfc7239 =>
+            {
+                Some("Sōzu strips it before routing (forwarded_headers = \"rfc7239\")")
             }
-            "x-forwarded-proto" | "x-forwarded-port" | "x-request-id" => {
-                Some("Sōzu adds it before routing when the client sent none")
-            }
+            "x-request-id" => ADDED,
             "x-real-ip" if self.x_real_ip => {
                 Some("Sōzu sets or strips it before routing (send_x_real_ip/elide_x_real_ip)")
             }
@@ -281,6 +295,16 @@ impl SozuRequestHeaders {
             }
             _ => None,
         }
+    }
+
+    /// Whether Sōzu writes the `X-Forwarded-*` family: `X-Forwarded-For`,
+    /// `-Proto` and `-Port` before it routes, and `X-Forwarded-Host` on a host
+    /// rewrite, after the frontend's request edits.
+    pub fn writes_x_forwarded(&self) -> bool {
+        matches!(
+            self.forwarded_headers,
+            ForwardedHeadersMode::Both | ForwardedHeadersMode::XForwarded
+        )
     }
 }
 

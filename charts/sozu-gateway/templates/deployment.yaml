@@ -148,7 +148,9 @@ spec:
               value: {{ toJson (.Values.exposure | default list) | quote }}
             # Headers the Sōzu config above sets or strips before routing: an
             # HTTPRoute header match on one would test Sōzu's value, so the
-            # controller refuses it. Rendered from the same values as Sōzu's.
+            # controller refuses it. The forwarding mode also decides whether
+            # Sōzu overrides a route's X-Forwarded-Host edit on a host rewrite.
+            # Rendered from the same values as Sōzu's.
             {{- with .Values.sozu.hardening.sozuIdHeader }}
             - name: SOZU_GW_SOZU_ID_HEADER
               value: {{ . | quote }}
@@ -156,6 +158,10 @@ spec:
             {{- if or .Values.sozu.hardening.sendXRealIp .Values.sozu.hardening.elideXRealIp }}
             - name: SOZU_GW_SOZU_X_REAL_IP
               value: "true"
+            {{- end }}
+            {{- with .Values.sozu.hardening.forwardedHeaders }}
+            - name: SOZU_GW_SOZU_FORWARDED_HEADERS
+              value: {{ . | quote }}
             {{- end }}
             {{- if eq (include "sozu-gateway.h2cPriorKnowledge" .) "true" }}
             # Sōzu's HTTP listeners take cleartext HTTP/2 by prior knowledge

@@ -38,7 +38,8 @@ use tracing_subscriber::EnvFilter;
 
 use sozu_gw_agent::SozuAgentHandle;
 use sozu_gw_builder::{
-    build, BuildConfig, ExposedPort, HealthCheckDefault, Inputs, SozuRequestHeaders,
+    build, BuildConfig, ExposedPort, ForwardedHeadersMode, HealthCheckDefault, Inputs,
+    SozuRequestHeaders,
 };
 use sozu_gw_gateway_api::{
     BackendTlsPolicy, Gateway, GatewayClass, GrpcRoute, HttpRoute, ListenerSet, ReferenceGrant,
@@ -293,6 +294,20 @@ struct Args {
         action = clap::ArgAction::Set
     )]
     sozu_x_real_ip: bool,
+    /// Which forwarding headers Sōzu writes before it routes: its
+    /// `forwarded_headers` listener option (`both`, `x_forwarded`, `rfc7239` or
+    /// `none`), which the chart renders from the same value
+    /// (`sozu.hardening.forwardedHeaders`). It decides which of
+    /// `X-Forwarded-*` and `Forwarded` a header match is refused on, for the
+    /// same reason as `sozu_id_header`, and whether a hostname rewrite writes
+    /// an `X-Forwarded-Host` that overrides the route's own edit of it.
+    #[arg(
+        long,
+        env = "SOZU_GW_SOZU_FORWARDED_HEADERS",
+        default_value = "both",
+        value_parser = parse_forwarded_headers
+    )]
+    sozu_forwarded_headers: ForwardedHeadersMode,
     /// Whether Sōzu's HTTP listeners serve cleartext HTTP/2 by prior
     /// knowledge: its `h2c_prior_knowledge` listener option, which the chart
     /// renders from the same value (`sozu.h2cPriorKnowledge`). Never sent over
@@ -310,6 +325,15 @@ struct Args {
         action = clap::ArgAction::Set
     )]
     sozu_h2c_prior_knowledge: bool,
+}
+
+/// `--sozu-forwarded-headers`, read as Sōzu reads the key in its config, so
+/// the two cannot disagree on a spelling.
+fn parse_forwarded_headers(
+    value: &str,
+) -> std::result::Result<ForwardedHeadersMode, serde::de::value::Error> {
+    use serde::{de::IntoDeserializer, Deserialize};
+    ForwardedHeadersMode::deserialize(value.into_deserializer())
 }
 
 /// `--default-health-check`.
@@ -1137,6 +1161,7 @@ fn sozu_request_headers(args: &Args) -> SozuRequestHeaders {
     SozuRequestHeaders {
         correlation_header: args.sozu_id_header.clone(),
         x_real_ip: args.sozu_x_real_ip,
+        forwarded_headers: args.sozu_forwarded_headers,
     }
 }
 
@@ -2151,19 +2176,39 @@ mod tests {
                     "--sozu-id-header",
                     "X-Trace-Id",
                     "--sozu-x-real-ip",
-                    "true"
+                    "true",
+                    "--sozu-forwarded-headers",
+                    "x_forwarded"
                 ])
                 .unwrap()
             ),
             SozuRequestHeaders {
                 correlation_header: "X-Trace-Id".to_string(),
                 x_real_ip: true,
+                forwarded_headers: ForwardedHeadersMode::XForwarded,
             }
         );
+        // The chart's values, spelled as Sōzu's config spells them.
+        for (value, mode) in [
+            ("both", ForwardedHeadersMode::Both),
+            ("x_forwarded", ForwardedHeadersMode::XForwarded),
+            ("rfc7239", ForwardedHeadersMode::Rfc7239),
+            ("none", ForwardedHeadersMode::None),
+        ] {
+            let args = Args::try_parse_from(["controller", "--sozu-forwarded-headers", value]);
+            assert_eq!(args.unwrap().sozu_forwarded_headers, mode, "{value}");
+        }
+        for value in ["", "x-forwarded", "Both"] {
+            assert!(
+                Args::try_parse_from(["controller", "--sozu-forwarded-headers", value]).is_err(),
+                "{value:?}"
+            );
+        }
         let command = Args::command();
         for (id, env) in [
             ("sozu_id_header", "SOZU_GW_SOZU_ID_HEADER"),
             ("sozu_x_real_ip", "SOZU_GW_SOZU_X_REAL_IP"),
+            ("sozu_forwarded_headers", "SOZU_GW_SOZU_FORWARDED_HEADERS"),
         ] {
             let arg = command
                 .get_arguments()
