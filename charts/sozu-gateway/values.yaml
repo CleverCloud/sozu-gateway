@@ -71,6 +71,13 @@ ingressClass:
 
 controller:
   logLevel: info          # RUST_LOG (e.g. "info", "info,sozu_gw_controller=debug")
+  # "text" (one human-readable line per event) or "json" (one object per line:
+  # timestamp, level, target, and the message and structured fields under
+  # `fields`), for the controller, the provisioner and every provisioned
+  # Gateway instance. Sōzu's own container logs are not affected. Two kinds of
+  # line stay plain text: an error that stops the controller, on stderr, and
+  # the Sōzu client library's about a reply it cannot read, on stdout.
+  logFormat: text
   debounceMs: 500         # coalesce ordinary watch events; referenced endpoints bypass it
   resyncSecs: 60          # periodic full resync; 0 disables it (Sōzu-restart
                           # detection is then left to sozuProbeSecs and reconnects)

@@ -226,6 +226,8 @@ spec:
             {{- end }}
             - name: RUST_LOG
               value: {{ .Values.controller.logLevel | quote }}
+            - name: SOZU_GW_LOG_FORMAT
+              value: {{ include "sozu-gateway.logFormat" . | quote }}
           ports:
             - name: health
               containerPort: {{ .Values.controller.healthPort | default 8081 }}

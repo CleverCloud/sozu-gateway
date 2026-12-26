@@ -125,8 +125,8 @@ status. This protocol is verified against a live Sōzu and documented in
   All of `.scratch/` is research scaffolding, **not part of the shipped product** — don't import
   from it.
 - For runtime logs, the controller uses `tracing`; turn up verbosity with `RUST_LOG`, e.g.
-  `RUST_LOG=sozu_gw_controller=debug,sozu_gw_agent=debug`. Sōzu's own logging is configured in its
-  [`config.toml`](deploy/sozu/config.toml).
+  `RUST_LOG=sozu_gw_controller=debug,sozu_gw_agent=debug`, and `--log-format json` writes one JSON
+  object per line. Sōzu's own logging is configured in its [`config.toml`](deploy/sozu/config.toml).
 
 Remember the deployment shape when reproducing socket issues: control plane (this repo) and data
 plane (`clevercloud/sozu:2.3.7`) run as separate containers in one Pod, sharing the command socket

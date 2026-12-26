@@ -577,6 +577,22 @@ binary's default applies. `hasKey` on nil is a template error, hence the
 {{- if and (hasKey $controller "watchTimeoutSecs") (not (kindIs "invalid" $controller.watchTimeoutSecs)) -}}true{{- else -}}false{{- end -}}
 {{- end -}}
 
+{{/*
+`controller.logFormat`, "text" when the key is absent (an old values file
+replayed by `--reuse-values`). The controller exits at startup on any other
+value than these two, so it is refused here, with a message.
+*/}}
+{{- define "sozu-gateway.logFormat" -}}
+{{- $format := (.Values.controller | default dict).logFormat -}}
+{{- if kindIs "invalid" $format -}}
+  {{- $format = "text" -}}
+{{- end -}}
+{{- if not (has $format (list "text" "json")) -}}
+  {{- fail (printf "controller.logFormat must be \"text\" or \"json\", got %v" $format) -}}
+{{- end -}}
+{{- $format -}}
+{{- end -}}
+
 {{/* Automatic provisioning is opt-in so an upgrade does not move existing
      Gateway addresses. Old unreleased static entries must not disappear silently. */}}
 {{- define "sozu-gateway.gatewayProvisioningEnabled" -}}
