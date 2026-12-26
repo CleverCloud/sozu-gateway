@@ -12,6 +12,7 @@ use serde_json::json;
 
 use sozu_gw_builder::{
     build, AddressType, BuildConfig, ExposedPort, ExposedProtocol, Inputs, Problem, RetryGap,
+    RouteHolder,
 };
 use sozu_gw_gateway_api::{Gateway, GatewayClass, HttpRoute, TcpRoute, UdpRoute};
 use sozu_gw_ir as ir;
@@ -29,6 +30,15 @@ fn from_json<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> T {
 /// its reflector-cache `Arc`s straight through).
 fn arcs<T>(items: Vec<T>) -> Vec<Arc<T>> {
     items.into_iter().map(Arc::new).collect()
+}
+
+/// The holder of a contested route key, in the loser's own namespace, `demo`.
+fn demo_holder(kind: &'static str, name: &str) -> RouteHolder {
+    RouteHolder {
+        kind,
+        object: format!("demo/{name}").into(),
+        foreign: false,
+    }
 }
 
 fn web_service() -> Service {
@@ -1383,7 +1393,7 @@ fn ingress_colliding_with_redirect_only_route_reports_the_ingress() {
         vec![Problem::RouteCollision {
             hostname: "app.example.com".to_string(),
             path: "/".to_string(),
-            winner: "<redirect>".to_string(),
+            winner: demo_holder("HTTPRoute", "redirect"),
             key_only: false,
             kind_twin: false,
         }],
@@ -1438,7 +1448,7 @@ fn losing_route_parent_is_not_accepted_with_route_collision_reason() {
     assert!(p.problems.contains(&Problem::RouteCollision {
         hostname: "app.example.com".to_string(),
         path: "/".to_string(),
-        winner: "<redirect>".to_string(),
+        winner: demo_holder("HTTPRoute", "redirect"),
         key_only: false,
         kind_twin: false,
     }));
@@ -1522,7 +1532,7 @@ fn collision_lands_on_the_parent_ref_that_produced_the_frontend() {
     assert!(parent_b.problems.contains(&Problem::RouteCollision {
         hostname: "b.example.com".to_string(),
         path: "/".to_string(),
-        winner: "<redirect>".to_string(),
+        winner: demo_holder("HTTPRoute", "redirect"),
         key_only: false,
         kind_twin: false,
     }));
@@ -6987,7 +6997,7 @@ fn oldest_http_route_wins_regardless_of_backend_and_cache_order() {
                 .contains(&Problem::RouteCollision {
                     hostname: "app.example.com".into(),
                     path: "/".into(),
-                    winner: expected,
+                    winner: demo_holder("HTTPRoute", "z-old"),
                     key_only: false,
                     kind_twin: false,
                 }));
@@ -7059,7 +7069,7 @@ fn equivalent_prefix_spellings_obey_route_precedence() {
             .contains(&Problem::RouteCollision {
                 hostname: "app.example.com".into(),
                 path: "/api".into(),
-                winner: "demo.z.80".into(),
+                winner: demo_holder("HTTPRoute", "z-old"),
                 key_only: false,
                 kind_twin: false,
             }));
@@ -7081,6 +7091,196 @@ fn equivalent_prefix_spellings_obey_route_precedence() {
     );
     assert_eq!(out.ir.frontends.len(), 2);
     assert!(out.routes.iter().all(|r| r.parents[0].problems.is_empty()));
+}
+
+/// A TLS Ingress `namespace/name` holding `app.example.com/`, older than any
+/// [`collision_route`] of these tests: its port-80 frontend is the automatic
+/// redirect to HTTPS.
+fn older_tls_ingress(namespace: &str, name: &str) -> Ingress {
+    from_json(json!({
+        "metadata": { "name": name, "namespace": namespace,
+            "creationTimestamp": "2025-01-01T00:00:00Z" },
+        "spec": {
+            "ingressClassName": "sozu",
+            "tls": [{ "hosts": ["app.example.com"], "secretName": "app-tls" }],
+            "rules": [{
+                "host": "app.example.com",
+                "http": { "paths": [{ "path": "/", "pathType": "Prefix",
+                    "backend": { "service": { "name": "a", "port": { "number": 80 } } } }] }
+            }]
+        }
+    }))
+}
+
+/// A host moved from an Ingress to an HTTPRoute, the route applied before the
+/// Ingress is deleted: what the team must find is the Ingress. In the loser's
+/// own namespace the report names it, redirect or not; in another one it says
+/// so and gives the kind, but no name of that tenant's: not the object's, nor
+/// its namespace's or its Service's.
+#[test]
+fn a_collision_names_the_object_holding_the_route_within_one_namespace_only() {
+    for (holder_namespace, holder) in [
+        ("demo", "Ingress demo/legacy-ingress"),
+        ("a-b", "another namespace's Ingress"),
+    ] {
+        let mut secret = tls_secret();
+        secret.metadata.namespace = Some(holder_namespace.into());
+        secret.metadata.name = Some("app-tls".into());
+        let mut inputs = colliding_routes(vec![collision_route(
+            "demo",
+            "app",
+            Some("2026-01-01T00:00:00Z"),
+            Some("z"),
+        )]);
+        inputs.ingresses = arcs(vec![older_tls_ingress(holder_namespace, "legacy-ingress")]);
+        inputs.secrets = arcs(vec![secret]);
+        let out = build(&BuildConfig::default(), &inputs);
+        assert!(
+            out.ir
+                .frontends
+                .iter()
+                .any(|f| f.filters.redirect.is_some()),
+            "the Ingress redirects to HTTPS: {:?}",
+            out.ir.frontends
+        );
+        let parent = &out.routes[0].parents[0];
+        assert_eq!(parent.accepted_reason, "RouteCollision");
+        let messages: Vec<String> = parent.problems.iter().map(|p| p.to_string()).collect();
+        assert_eq!(
+            messages,
+            [format!(
+                "host+path app.example.com/ is already served by {holder}; this route was dropped"
+            )]
+        );
+    }
+}
+
+/// The other two wordings (one Sōzu key for two matches, one pattern in the
+/// two regex kinds) keep another namespace's names to themselves too.
+#[test]
+fn every_collision_wording_names_the_holder_within_one_namespace_only() {
+    for (namespace, holder) in [
+        ("demo", "the frontend of HTTPRoute demo/holder"),
+        ("a-b", "the frontend of another namespace's HTTPRoute"),
+    ] {
+        let older = with_matches(
+            collision_route(namespace, "holder", Some("2025-01-01T00:00:00Z"), Some("a")),
+            json!([{ "path": { "type": "RegularExpression", "value": "/x" }, "method": "GET" }]),
+        );
+        let newer = with_matches(
+            collision_route("demo", "app", Some("2026-01-01T00:00:00Z"), Some("z")),
+            json!([{ "path": { "type": "RegularExpression", "value": "/x;GET" } }]),
+        );
+        // The same key text in the other regex kind.
+        let twin: Ingress = from_json(json!({
+            "metadata": { "name": "twin", "namespace": "demo",
+                "creationTimestamp": "2026-01-01T00:00:00Z" },
+            "spec": { "ingressClassName": "sozu", "rules": [{
+                "host": "app.example.com",
+                "http": { "paths": [{ "path": "/x;GET", "pathType": "ImplementationSpecific",
+                    "backend": { "service": { "name": "z", "port": { "number": 80 } } } }] }
+            }]}
+        }));
+        let mut inputs = colliding_routes(vec![older, newer]);
+        inputs.ingresses = arcs(vec![twin]);
+        let out = build(&BuildConfig::default(), &inputs);
+        let loser = out.routes.iter().find(|r| r.name == "app").unwrap();
+        for (problems, wording) in [
+            (&loser.parents[0].problems, "shares Sōzu's route key"),
+            (&out.results[0].problems, "in the other regex kind"),
+        ] {
+            let [problem] = &problems[..] else {
+                panic!("one report: {problems:?}");
+            };
+            let message = problem.to_string();
+            assert!(message.contains(wording), "{message}");
+            assert!(message.contains(holder), "{message}");
+            assert!(
+                namespace == "demo" || !message.contains(namespace),
+                "{message}"
+            );
+        }
+    }
+}
+
+/// The holder comes after the loser's own host and path, which a tenant can
+/// make long enough to fill an Event note: they are clipped first, so the
+/// longest legal names still leave the holder readable.
+#[test]
+fn a_long_path_does_not_push_the_holder_out_of_a_collision() {
+    let path = format!("/{}", "日".repeat(400));
+    let namespace = "n".repeat(63);
+    let holder = "h".repeat(253);
+    let ingress = |name: &str, service: &str, created: &str| -> Ingress {
+        from_json(json!({
+            "metadata": { "name": name, "namespace": namespace, "creationTimestamp": created },
+            "spec": { "ingressClassName": "sozu", "rules": [{
+                "host": "app.example.com",
+                "http": { "paths": [{ "path": path, "pathType": "Prefix",
+                    "backend": { "service": { "name": service, "port": { "number": 80 } } } }] }
+            }]}
+        }))
+    };
+    let mut inputs = colliding_routes(vec![]);
+    for object in &mut inputs.services {
+        Arc::make_mut(object).metadata.namespace = Some(namespace.clone());
+    }
+    for object in &mut inputs.endpointslices {
+        Arc::make_mut(object).metadata.namespace = Some(namespace.clone());
+    }
+    inputs.ingresses = arcs(vec![
+        ingress(&holder, "a", "2025-01-01T00:00:00Z"),
+        ingress("newer", "z", "2026-01-01T00:00:00Z"),
+    ]);
+    let out = build(&BuildConfig::default(), &inputs);
+    let loser = out.results.iter().find(|r| r.name == "newer").unwrap();
+    let message = loser.problems[0].to_string();
+    assert!(message.len() <= 900, "{} bytes", message.len());
+    assert!(
+        message.ends_with(&format!(
+            "is already served by Ingress {namespace}/{holder}; this route was dropped"
+        )),
+        "{message}"
+    );
+}
+
+/// Two contested paths that differ only late are two reports: a path is cut
+/// only for what the message has no room left for, or both would read the same
+/// and make one Event.
+#[test]
+fn long_contested_paths_are_told_apart_in_a_collision() {
+    let paths = ["a", "b"].map(|end| format!("/{}{end}", "p".repeat(400)));
+    let ingress = |name: &str, service: &str, created: &str| -> Ingress {
+        let paths: Vec<_> = paths
+            .iter()
+            .map(|path| {
+                json!({ "path": path, "pathType": "Prefix",
+                    "backend": { "service": { "name": service, "port": { "number": 80 } } } })
+            })
+            .collect();
+        from_json(json!({
+            "metadata": { "name": name, "namespace": "demo", "creationTimestamp": created },
+            "spec": { "ingressClassName": "sozu", "rules": [{
+                "host": "app.example.com", "http": { "paths": paths }
+            }]}
+        }))
+    };
+    let mut inputs = colliding_routes(vec![]);
+    inputs.ingresses = arcs(vec![
+        ingress("older", "a", "2025-01-01T00:00:00Z"),
+        ingress("newer", "z", "2026-01-01T00:00:00Z"),
+    ]);
+    let out = build(&BuildConfig::default(), &inputs);
+    let loser = out.results.iter().find(|r| r.name == "newer").unwrap();
+    let messages: Vec<String> = loser.problems.iter().map(|p| p.to_string()).collect();
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    for path in &paths {
+        let expected = format!(
+            "host+path app.example.com{path} is already served by Ingress demo/older; this \
+             route was dropped"
+        );
+        assert!(messages.contains(&expected), "{messages:?}");
+    }
 }
 
 /// Replace a route's single rule matches with `matches`.
@@ -7119,7 +7319,7 @@ fn a_semicolon_regex_and_a_method_match_on_one_sozu_key_are_arbitrated() {
             .contains(&Problem::RouteCollision {
                 hostname: "app.example.com".into(),
                 path: "/x;GET".into(),
-                winner: "demo.z.80".into(),
+                winner: demo_holder("HTTPRoute", "z-old"),
                 key_only: true,
                 kind_twin: false,
             }));
@@ -7150,7 +7350,7 @@ fn one_routes_matches_on_one_sozu_key_report_the_dropped_match() {
         .contains(&Problem::RouteCollision {
             hostname: "app.example.com".into(),
             path: "/x".into(),
-            winner: "demo.z.80".into(),
+            winner: demo_holder("HTTPRoute", "r"),
             key_only: true,
             kind_twin: false,
         }));
@@ -7160,7 +7360,7 @@ fn one_routes_matches_on_one_sozu_key_report_the_dropped_match() {
     assert_eq!(
         message,
         "the match on host+path app.example.com/x shares Sōzu's route key with the \
-         frontend of demo.z.80 and was dropped"
+         frontend of HTTPRoute demo/r and was dropped"
     );
     assert!(!message.contains("already served"), "{message}");
     sozu_gw_translator::reconcile(&ir::Ir::default(), &out.ir)
@@ -7217,7 +7417,7 @@ fn an_ingress_regex_and_a_method_route_on_one_sozu_key_are_arbitrated() {
         .contains(&Problem::RouteCollision {
             hostname: "app.example.com".into(),
             path: "/x".into(),
-            winner: "demo.a.80".into(),
+            winner: demo_holder("Ingress", "legacy"),
             key_only: true,
             kind_twin: true,
         }));
@@ -7323,13 +7523,21 @@ fn an_ingress_regex_and_an_http_route_regex_of_one_pattern_have_one_owner() {
         assert_eq!(out.ir.frontends.len(), 1, "{:?}", out.ir.frontends);
         let kept = &out.ir.frontends[0];
         assert_eq!(kept.path_only, !ingress_is_older);
-        let (winner, loser_problems) = if ingress_is_older {
+        let (winner, holder, loser_problems) = if ingress_is_older {
             assert!(out.results[0].problems.is_empty());
             assert!(!out.routes[0].parents[0].accepted);
-            ("demo.a.80", out.routes[0].parents[0].problems.clone())
+            (
+                "demo.a.80",
+                demo_holder("Ingress", "legacy"),
+                out.routes[0].parents[0].problems.clone(),
+            )
         } else {
             assert!(out.routes[0].parents[0].problems.is_empty());
-            ("demo.z.80", out.results[0].problems.clone())
+            (
+                "demo.z.80",
+                demo_holder("HTTPRoute", "r"),
+                out.results[0].problems.clone(),
+            )
         };
         assert_eq!(kept.cluster_id.as_deref(), Some(winner));
         assert_eq!(
@@ -7337,7 +7545,7 @@ fn an_ingress_regex_and_an_http_route_regex_of_one_pattern_have_one_owner() {
             vec![Problem::RouteCollision {
                 hostname: "app.example.com".into(),
                 path: "/api".into(),
-                winner: winner.into(),
+                winner: holder,
                 key_only: true,
                 kind_twin: true,
             }]
@@ -8871,7 +9079,7 @@ mod backend_ref_filters {
     }
 
     /// A backendRef's redirect keeps its cluster but answers every request
-    /// itself, so a route it outranks on a key reads it as a redirect.
+    /// itself, and a route it outranks on a key is told which route holds it.
     #[test]
     fn a_backend_ref_redirect_wins_a_key_as_a_redirect() {
         let older: HttpRoute = from_json(json!({
@@ -8901,7 +9109,7 @@ mod backend_ref_filters {
         assert!(
             loser.parents[0].problems.iter().any(|p| matches!(
                 p,
-                Problem::RouteCollision { winner, .. } if winner == "<redirect>"
+                Problem::RouteCollision { winner, .. } if *winner == demo_holder("HTTPRoute", "z-redirect")
             )),
             "{:?}",
             loser.parents[0].problems

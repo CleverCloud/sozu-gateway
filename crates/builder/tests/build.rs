@@ -10,7 +10,9 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use k8s_openapi::ByteString;
 use serde_json::json;
 
-use sozu_gw_builder::{build, BuildConfig, ExposedPort, ExposedProtocol, Inputs, Problem};
+use sozu_gw_builder::{
+    build, BuildConfig, ExposedPort, ExposedProtocol, Inputs, Problem, RouteHolder,
+};
 use sozu_gw_ir as ir;
 
 const CERT_A: &str = include_str!("fixtures/cert_a.pem");
@@ -1519,7 +1521,7 @@ fn the_older_ingress_wins_a_host_collision_regardless_of_cluster_id_order() {
     assert!(
         matches!(
             loser.problems.as_slice(),
-            [Problem::RouteCollision { winner, .. }] if winner == "zzz.web.80"
+            [Problem::RouteCollision { winner, .. }] if &*winner.object == "zzz/web"
         ),
         "the newer Ingress is told it lost to the older one: {loser:?}"
     );
@@ -1573,14 +1575,19 @@ fn cross_namespace_host_path_collision_is_reported_on_the_loser() {
         vec![Problem::RouteCollision {
             hostname: "clash.example.com".to_string(),
             path: "/".to_string(),
-            winner: "aaa.web.80".to_string(),
+            winner: RouteHolder {
+                kind: "Ingress",
+                object: "aaa/web".into(),
+                foreign: true,
+            },
             key_only: false,
             kind_twin: false,
         }]
     );
     assert_eq!(
         loser.problems[0].to_string(),
-        "host+path clash.example.com/ is already served by aaa.web.80; this route was dropped"
+        "host+path clash.example.com/ is already served by another namespace's Ingress; \
+         this route was dropped"
     );
 }
 
@@ -1684,7 +1691,7 @@ fn an_exact_path_collides_with_a_user_regex_spelling_the_same_rule() {
         matches!(
             loser.problems.as_slice(),
             [Problem::RouteCollision { hostname, winner, key_only: true, kind_twin: true, .. }]
-                if hostname == "clash.example.com" && winner == "aaa.web.80"
+                if hostname == "clash.example.com" && &*winner.object == "aaa/exact"
         ),
         "{loser:?}"
     );
