@@ -8306,6 +8306,98 @@ mod backend_ref_filters {
         }
     }
 
+    /// Header names compare case-insensitively, and of several entries of one
+    /// list naming one header the Gateway API keeps the first. The CRD keys
+    /// its lists on the name as written, so it admits the others; Sōzu would
+    /// append every value of a `set` or `add`.
+    #[test]
+    fn only_the_first_entry_of_a_list_naming_a_header_is_programmed() {
+        use ir::HeaderTarget::{Request, Response};
+        for (side, filter, field) in [
+            (Request, "RequestHeaderModifier", "requestHeaderModifier"),
+            (Response, "ResponseHeaderModifier", "responseHeaderModifier"),
+        ] {
+            let filters = json!([{ "type": filter, (field): {
+                "set": [
+                    { "name": "X-User", "value": "a" },
+                    { "name": "X-Other", "value": "o" },
+                    { "name": "x-user", "value": "b" },
+                    // Ignored whole: an empty value here refuses nothing.
+                    { "name": "X-USER", "value": "" }
+                ],
+                "add": [
+                    { "name": "x-tag", "value": "1" },
+                    { "name": "X-Tag", "value": "2" }
+                ],
+                "remove": ["X-Gone", "x-gone"] } }]);
+            for (rule, backend) in [(filters.clone(), json!(null)), (json!(null), filters)] {
+                let out = build_rule(rule.clone(), backend.clone());
+                let parent = &out.routes[0].parents[0];
+                assert!(
+                    parent.accepted && parent.dropped_rules.is_empty(),
+                    "{rule} {backend}: {parent:?}"
+                );
+                assert!(parent.problems.is_empty(), "{:?}", parent.problems);
+                assert_eq!(
+                    mods(&out),
+                    vec![
+                        (side, "X-User", None),
+                        (side, "X-User", Some("a")),
+                        (side, "X-Other", None),
+                        (side, "X-Other", Some("o")),
+                        (side, "x-tag", Some("1")),
+                        (side, "X-Gone", None),
+                    ],
+                    "{rule} {backend}"
+                );
+            }
+        }
+
+        // Each list is read on its own: an `add` beside a `set`, and the
+        // backendRef's filter after the rule's, still append.
+        let request = |modifier: serde_json::Value| json!([{ "type": "RequestHeaderModifier", "requestHeaderModifier": modifier }]);
+        let out = build_rule(
+            request(json!({
+                "set": [{ "name": "X-Env", "value": "set" }],
+                "add": [{ "name": "x-env", "value": "added" }] })),
+            request(json!({ "add": [{ "name": "X-ENV", "value": "backend" }] })),
+        );
+        assert_eq!(
+            mods(&out),
+            vec![
+                (Request, "X-Env", None),
+                (Request, "X-Env", Some("set")),
+                (Request, "x-env", Some("added")),
+                (Request, "X-ENV", Some("backend")),
+            ]
+        );
+
+        // So a header that cannot be joined, a cookie, can still get two lines
+        // without deleting the backend's own.
+        let cookie = |name: &str, value: &str| {
+            json!([{ "type": "ResponseHeaderModifier", "responseHeaderModifier": {
+                "add": [{ "name": name, "value": value }] } }])
+        };
+        let out = build_rule(cookie("Set-Cookie", "a=1"), cookie("set-cookie", "b=2"));
+        assert_eq!(
+            mods(&out),
+            vec![
+                (Response, "Set-Cookie", Some("a=1")),
+                (Response, "set-cookie", Some("b=2")),
+            ]
+        );
+
+        // The first entry counts even when it is the one refused: the rule is
+        // dropped, never served with a later entry's value.
+        let out = build_rule(
+            request(json!({ "set": [
+                { "name": "X-Env", "value": "" },
+                { "name": "x-env", "value": "later" }] })),
+            json!(null),
+        );
+        assert_refused(&out, "RequestHeaderModifier.set X-Env with an empty value");
+    }
+
     /// A rule takes one URLRewrite, never beside a RequestRedirect, and its
     /// backendRef's filters count: the CRD checks each list alone, so the
     /// pair reaches the builder, which refuses it whatever the level.

@@ -1607,6 +1607,47 @@ fn filters_follow_the_http_route_policy() {
     }
 }
 
+/// Of several entries of one list naming one header in different cases, the
+/// first alone is programmed, as on an HTTPRoute, on the rule and on its only
+/// backendRef.
+#[test]
+fn only_the_first_header_edit_naming_a_header_is_programmed() {
+    let filters = json!([{ "type": "RequestHeaderModifier", "requestHeaderModifier": {
+        "set": [{ "name": "X-User", "value": "a" }, { "name": "x-user", "value": "b" }],
+        "add": [{ "name": "X-Tag", "value": "1" }, { "name": "x-tag", "value": "2" }],
+        "remove": ["X-Gone", "x-gone"] } }]);
+    let edit = |key: &str, value: Option<&str>| ir::HeaderMod {
+        on: ir::HeaderTarget::Request,
+        key: key.into(),
+        value: value.map(str::to_string),
+    };
+    for rule in [
+        json!({ "filters": filters.clone(),
+                "backendRefs": [{ "name": "grpc", "port": 8080 }] }),
+        json!({ "backendRefs": [{ "name": "grpc", "port": 8080, "filters": filters.clone() }] }),
+    ] {
+        let out = build(
+            &h2c(),
+            &inputs(vec![grpc_route("edits", Some("http"), json!([rule]))]),
+        );
+        let parent = &route(&out, RouteKind::GrpcRoute, "edits").parents[0];
+        assert!(
+            parent.accepted && parent.problems.is_empty(),
+            "{rule}: {parent:?}"
+        );
+        assert_eq!(
+            out.ir.frontends[0].filters.header_mods,
+            [
+                edit("X-User", None),
+                edit("X-User", Some("a")),
+                edit("X-Tag", Some("1")),
+                edit("X-Gone", None),
+            ],
+            "{rule}"
+        );
+    }
+}
+
 /// A header that frames the message or governs the connection is Sōzu's to
 /// write: a GRPCRoute `set`, `add` or `remove` of one is refused and takes
 /// its rule out, as on an HTTPRoute, on the rule or on its only backendRef,
