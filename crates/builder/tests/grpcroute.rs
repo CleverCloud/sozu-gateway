@@ -460,6 +460,12 @@ fn a_listener_asking_for_grpc_routes_without_cleartext_http2() {
     assert_eq!(both.gateways[0].problems, std::slice::from_ref(&refused));
     let web = &route(&both, RouteKind::HttpRoute, "web").parents[0];
     assert_eq!(web.accepted_reason, "NotAllowedByListeners");
+    let messages: Vec<_> = web.problems.iter().map(|p| p.to_string()).collect();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(
+        messages[0].contains("\"http\" (UnsupportedProtocol)"),
+        "{messages:?}"
+    );
     assert!(both.ir.frontends.is_empty());
 
     // HTTPRoute alone asked for: nothing to refuse.
@@ -474,6 +480,77 @@ fn a_listener_asking_for_grpc_routes_without_cleartext_http2() {
     assert!(l.accepted && l.programmed && l.resolved_refs);
     assert_eq!(l.supported_kinds, ["GRPCRoute"]);
     assert!(on.gateways[0].problems.is_empty());
+}
+
+/// An HTTP listener without cleartext HTTP/2 does not list GRPCRoute, so one
+/// refused for its port as well used to leave the route with no cause at all.
+#[test]
+fn a_grpc_route_is_told_about_an_http_listener_refused_for_its_port() {
+    let gw: Gateway = from_json(json!({
+        "metadata": { "name": "gw", "namespace": "demo" },
+        "spec": { "gatewayClassName": "sozu", "listeners": [
+            { "name": "http", "protocol": "HTTP", "port": 8081 }
+        ]}
+    }));
+    let mut inputs = inputs(vec![grpc_route("echo", None, echo_rule("grpc"))]);
+    inputs.gateways = arcs(vec![gw]);
+    for cfg in [BuildConfig::default(), h2c()] {
+        let out = build(&cfg, &inputs);
+        let parent = &route(&out, RouteKind::GrpcRoute, "echo").parents[0];
+        assert_eq!(parent.accepted_reason, "NotAllowedByListeners");
+        let messages: Vec<_> = parent.problems.iter().map(|p| p.to_string()).collect();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(
+            messages[0].contains("\"http\" (PortUnavailable)"),
+            "{messages:?}"
+        );
+    }
+}
+
+/// `GrpcNeedsCleartextHttp2` is said only of a listener sharing a hostname
+/// with the route. One refused for want of cleartext HTTP/2 that shares none
+/// is named like any other refused listener, never passed over.
+#[test]
+fn a_grpc_route_is_told_about_a_refused_listener_of_another_hostname() {
+    let gateway_with = |listeners| -> Gateway {
+        from_json(json!({
+            "metadata": { "name": "gw", "namespace": "demo" },
+            "spec": { "gatewayClassName": "sozu", "listeners": listeners }
+        }))
+    };
+    let http = |name: &str, hostname: &str, kinds: &serde_json::Value| {
+        json!({ "name": name, "protocol": "HTTP", "port": 80, "hostname": hostname,
+            "allowedRoutes": { "kinds": kinds } })
+    };
+    for kinds in [
+        json!([{ "kind": "GRPCRoute" }]),
+        json!([{ "kind": "HTTPRoute" }, { "kind": "GRPCRoute" }]),
+    ] {
+        let messages = |listeners| -> Vec<String> {
+            let mut inputs = inputs(vec![grpc_route("echo", None, echo_rule("grpc"))]);
+            inputs.gateways = arcs(vec![gateway_with(listeners)]);
+            let out = build(&BuildConfig::default(), &inputs);
+            let parent = &route(&out, RouteKind::GrpcRoute, "echo").parents[0];
+            assert_eq!(parent.accepted_reason, "NotAllowedByListeners");
+            parent.problems.iter().map(|p| p.to_string()).collect()
+        };
+        let other = http("other", "other.example.com", &kinds);
+        let alone = messages(json!([other]));
+        assert_eq!(alone.len(), 1, "{alone:?}");
+        assert!(
+            alone[0].contains("\"other\" (UnsupportedProtocol)"),
+            "{alone:?}"
+        );
+        // Beside one it does share a hostname with, each is told once.
+        let both = messages(json!([other, http("same", "app.example.com", &kinds)]));
+        assert_eq!(both.len(), 2, "{both:?}");
+        assert!(both[0].contains("sozu.h2cPriorKnowledge"), "{both:?}");
+        assert!(
+            both[1].contains("\"other\" (UnsupportedProtocol)"),
+            "{both:?}"
+        );
+        assert!(!both[1].contains("\"same\""), "{both:?}");
+    }
 }
 
 #[test]

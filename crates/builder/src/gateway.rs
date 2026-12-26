@@ -88,8 +88,8 @@ use crate::selector::NamespaceSelector;
 use crate::{
     add_service_route, add_service_route_as, admit_path, extract_cert, l4_protocol_name, meta_nn,
     BuildConfig, CertificateSource, ClaimedCert, ExposedProtocol, FrontendSource,
-    HttpBackendProtocol, Index, Inputs, PortRef, Problem, RetryGap, SourcedFrontend,
-    SozuRequestHeaders,
+    HttpBackendProtocol, Index, Inputs, PortRef, Problem, RefusedListener, RetryGap,
+    SourcedFrontend, SozuRequestHeaders,
 };
 
 pub(crate) mod grpc;
@@ -412,6 +412,9 @@ struct ListenerInfo {
     programmed_reason: &'static str,
     accepted: bool,
     accepted_reason: &'static str,
+    /// The reason the whole Gateway is rejected for, when it is: its listeners
+    /// then read `Invalid`, which names no cause.
+    gateway_rejection: Option<&'static str>,
     resolved_refs: bool,
     resolved_refs_reason: &'static str,
     /// Route kinds this listener admits (its protocol's kinds, or the subset
@@ -429,6 +432,44 @@ impl ListenerInfo {
     fn admits_kind(&self, kind: RouteKind) -> bool {
         self.supported_kinds.iter().any(|k| k == kind.as_str())
     }
+}
+
+/// Why no listener a parentRef addresses can take the route, when those that
+/// would are themselves refused: what `NotAllowedByListeners` alone does not
+/// say. `None` when `allowedRoutes` shuts the route out of every one of them,
+/// which that reason does say.
+///
+/// An HTTP listener that lacks only cleartext HTTP/2 to admit a GRPCRoute
+/// counts as one that would take it. One the parent was already told about
+/// (`told`, a [`Problem::GrpcNeedsCleartextHttp2`]) is not told twice.
+fn refused_listeners(
+    addressable: &[&ListenerInfo],
+    kind: RouteKind,
+    route_ns: &str,
+    (gw_ns, gw_name): (&str, &str),
+    index: &Index,
+    told: &[Problem],
+) -> Option<Problem> {
+    let listeners: Vec<RefusedListener> = addressable
+        .iter()
+        .filter(|l| !l.accepted)
+        .filter(|l| l.admits_kind(kind) || (kind == RouteKind::GrpcRoute && l.grpc_needs_h2c))
+        .filter(|l| l.allow_from.admits(route_ns, gw_ns, index))
+        .filter(|l| {
+            !told.iter().any(|p| {
+                matches!(p, Problem::GrpcNeedsCleartextHttp2 { listener } if *listener == l.name)
+            })
+        })
+        .map(|l| RefusedListener {
+            name: l.name.clone(),
+            reason: l.accepted_reason,
+        })
+        .collect();
+    (!listeners.is_empty()).then(|| Problem::ListenersNotAccepted {
+        gateway: format!("{gw_ns}/{gw_name}"),
+        listeners,
+        gateway_rejection: addressable.iter().find_map(|l| l.gateway_rejection),
+    })
 }
 
 /// Does an `allowedRoutes.kinds` entry name `wanted`?
@@ -493,6 +534,7 @@ fn build_listener(
         programmed_reason: "Programmed",
         accepted: true,
         accepted_reason: "Accepted",
+        gateway_rejection: None,
         resolved_refs: true,
         resolved_refs_reason: "ResolvedRefs",
         supported_kinds: vec![],
@@ -920,6 +962,7 @@ pub(crate) fn build_gateway(
                     listener.accepted = false;
                     listener.accepted_reason = "Invalid";
                 }
+                listener.gateway_rejection = Some(reason);
                 listener.programmed = false;
                 listener.programmed_reason = "Invalid";
             }
@@ -1465,7 +1508,8 @@ fn attach_http_family_route(
             port: pref.port,
         };
         // No addressable listener -> NoMatchingParent; addressable but none
-        // admits this namespace -> NotAllowedByListeners; admitted but no
+        // admits this namespace, or those that would are refused themselves
+        // (`refused_listeners`) -> NotAllowedByListeners; admitted but no
         // shared hostname -> NoMatchingListenerHostname; shared hostnames,
         // every one withheld for want of a certificate ->
         // HostnameWithoutCertificate, the cause: the hostnames do intersect,
@@ -1477,6 +1521,14 @@ fn attach_http_family_route(
         let (accepted, accepted_reason) = if addressable.is_empty() {
             (false, "NoMatchingParent")
         } else if candidates.is_empty() {
+            outcome.problems.extend(refused_listeners(
+                &addressable,
+                route.kind,
+                rns,
+                (&gw_ns, &pref.name),
+                index,
+                &outcome.problems,
+            ));
             (false, "NotAllowedByListeners")
         } else if matching.is_empty() && any_withheld {
             (false, "HostnameWithoutCertificate")
@@ -4657,6 +4709,14 @@ fn attach_l4_routes(
             let (accepted, accepted_reason) = if addressable.is_empty() {
                 (false, "NoMatchingParent")
             } else if candidates.is_empty() {
+                problems.extend(refused_listeners(
+                    &addressable,
+                    view.kind,
+                    &view.namespace,
+                    (&gw_ns, &pref.name),
+                    index,
+                    &problems,
+                ));
                 (false, "NotAllowedByListeners")
             } else {
                 // Count each route once per listener, even when several
