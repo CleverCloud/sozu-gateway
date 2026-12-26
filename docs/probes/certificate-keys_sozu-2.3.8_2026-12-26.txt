@@ -1,0 +1,87 @@
+# Which certificate keys Sōzu 2.3.7 (ring) and 2.3.8 (AWS-LC) load, 2026-12-26
+# Question: the 2.3.8 release changes the crypto provider its binary and image are built with. Which `tls.key` does each
+# main process refuse in an AddCertificate, and does the builder, which loads keys with rustls's aws-lc-rs provider at
+# the same versions, give 2.3.8's verdict?
+# Sōzu: the 2.3.8 release binary, `sozu 2.3.8 () +jemallocator -crypto-ring +crypto-aws-lc-rs`, sha256
+#   f24460cfcf3c7bddd5750a27289b21f22f51baa3b562746810a03a63776f7090, run locally as `sozu start -c <dir>/config.toml` (no container),
+#   a fresh process and socket directory per run.
+# Control: the same run against a local 2.3.7 binary (`+crypto-ring`, sha256
+#   89f2e729cec8bd712ac977434c1c24e532897cec1f4b3b044ad697a43bfb02a5).
+# Config: deploy/sozu/config.toml (2 workers, worker_automatic_restart, connect_timeout 2, max_command_buffer_size
+#   1_638_400) with command_socket and pid_file_path moved under <dir> and the two static listeners moved: http
+#   0.0.0.0:8080 -> 0.0.0.0:28580, https 0.0.0.0:8443 -> 0.0.0.0:28543.
+# Probe: ad hoc, not in this repository: `sozu certificate add` of each pair, one `openssl s_client` handshake (OpenSSL 3.0.13) when
+#   it was accepted, then `sozu certificate remove`. The pairs were generated for the run, each certificate carrying its
+#   key's public half: rsa_2047 has two 1024-bit primes whose product is one bit short, rsa_bad_dp a 2048-bit key whose
+#   dP is not the one its d gives, rsa_bad_d a 2048-bit key whose d is 2 less than it should be beside the right CRT
+#   values (as PKCS#8, and as PKCS#1), rsa_2048_e3 a public exponent of 3. The two rsa_bad_d pairs were run after the
+#   others the same day, each version in a fresh process again. rsa_2047, rsa_bad_dp, rsa_bad_d and p521 are fixtures of
+#   crates/builder/tests now. A size of 4096 bits against `cert_a+key_a` and `cert_b+key_b` is Sōzu's built-in
+#   certificate: they do not name the SNI asked for.
+# Reading: 2.3.8 refuses three keys 2.3.7 loads, two of which 2.3.7 serves: rsa_2047, and rsa_bad_d in both encodings
+#   (rsa_bad_dp completed no handshake there). It loads four 2.3.7 refuses. The pairing checks (`keys_match`) are unchanged.
+
+== sozu 2.3.7 () +jemallocator +crypto-ring -crypto-aws-lc-rs
+rsa_2048                     accepted | handshake: served, 2048 bit
+rsa_2047                     accepted | handshake: served, 2047 bit
+rsa_bad_dp                   accepted | handshake: none with this client
+rsa_bad_d                    accepted | handshake: served, 2048 bit
+rsa_bad_d_pkcs1              accepted | handshake: served, 2048 bit
+rsa_2048_e3                  refused: invalid private key: unexpected error: failed to parse private key as RSA, ECDSA, or EdDSA | handshake: -
+rsa_3072                     accepted | handshake: served, 3072 bit
+rsa_4096                     accepted | handshake: served, 4096 bit
+rsa_8192                     refused: invalid private key: unexpected error: failed to parse private key as RSA, ECDSA, or EdDSA | handshake: -
+p256                         accepted | handshake: served, 256 bit
+p384                         accepted | handshake: served, 384 bit
+p521                         refused: invalid private key: unexpected error: failed to parse private key as RSA, ECDSA, or EdDSA | handshake: -
+ed25519                      accepted | handshake: served, 256 bit
+mldsa65                      refused: invalid private key: unexpected error: failed to parse private key as RSA, ECDSA, or EdDSA | handshake: -
+-- the builder's other fixtures
+cert_a+key_a                 accepted | handshake: served, 4096 bit
+cert_b+key_b                 accepted | handshake: served, 4096 bit
+cert_a+key_b                 refused: invalid private key: keys may not be consistent: KeyMismatch | handshake: -
+cert_v1                      refused: invalid private key: invalid peer certificate: Other(OtherError(UnsupportedCertVersion)) | handshake: -
+cert_a_compressed            refused: invalid private key: keys may not be consistent: KeyMismatch | handshake: -
+cert_b_spki_without_null     refused: invalid private key: keys may not be consistent: KeyMismatch | handshake: -
+cert_b_sigalg_mismatch       refused: invalid private key: invalid peer certificate: Other(OtherError(SignatureAlgorithmMismatch)) | handshake: -
+cert_a_unknown_critical      refused: invalid private key: invalid peer certificate: Other(OtherError(UnsupportedCriticalExtension)) | handshake: -
+== sozu 2.3.8 () +jemallocator -crypto-ring +crypto-aws-lc-rs
+rsa_2048                     accepted | handshake: served, 2048 bit
+rsa_2047                     refused: invalid private key: unexpected error: failed to parse private key as RSA, ECDSA, or EdDSA | handshake: -
+rsa_bad_dp                   refused: invalid private key: unexpected error: failed to parse private key as RSA, ECDSA, or EdDSA | handshake: -
+rsa_bad_d                    refused: invalid private key: unexpected error: failed to parse private key as RSA, ECDSA, or EdDSA | handshake: -
+rsa_bad_d_pkcs1              refused: invalid private key: unexpected error: failed to parse private key as RSA, ECDSA, or EdDSA | handshake: -
+rsa_2048_e3                  accepted | handshake: served, 2048 bit
+rsa_3072                     accepted | handshake: served, 3072 bit
+rsa_4096                     accepted | handshake: served, 4096 bit
+rsa_8192                     accepted | handshake: served, 8192 bit
+p256                         accepted | handshake: served, 256 bit
+p384                         accepted | handshake: served, 384 bit
+p521                         accepted | handshake: served, 521 bit
+ed25519                      accepted | handshake: served, 256 bit
+mldsa65                      accepted | handshake: none with this client
+-- the builder's other fixtures
+cert_a+key_a                 accepted | handshake: served, 4096 bit
+cert_b+key_b                 accepted | handshake: served, 4096 bit
+cert_a+key_b                 refused: invalid private key: keys may not be consistent: KeyMismatch | handshake: -
+cert_v1                      refused: invalid private key: invalid peer certificate: Other(OtherError(UnsupportedCertVersion)) | handshake: -
+cert_a_compressed            refused: invalid private key: keys may not be consistent: KeyMismatch | handshake: -
+cert_b_spki_without_null     refused: invalid private key: keys may not be consistent: KeyMismatch | handshake: -
+cert_b_sigalg_mismatch       refused: invalid private key: invalid peer certificate: Other(OtherError(SignatureAlgorithmMismatch)) | handshake: -
+cert_a_unknown_critical      refused: invalid private key: invalid peer certificate: Other(OtherError(UnsupportedCriticalExtension)) | handshake: -
+
+== the builder, rustls 0.23.48 with aws-lc-rs 1.19.0 (an Ingress naming each Secret; `loaded` = the certificate reached
+   the IR, otherwise the reason of its InvalidCertificate)
+rsa_2048       loaded
+rsa_2047       invalid private key in tls.key: unexpected error: failed to parse private key as RSA, ECDSA, or EdDSA
+rsa_bad_dp     invalid private key in tls.key: unexpected error: failed to parse private key as RSA, ECDSA, or EdDSA
+rsa_bad_d      invalid private key in tls.key: unexpected error: failed to parse private key as RSA, ECDSA, or EdDSA
+rsa_2048_e3    loaded
+rsa_3072       loaded
+rsa_4096       loaded
+rsa_8192       loaded
+p256           loaded
+p384           loaded
+p521           loaded
+ed25519        loaded
+mldsa65        loaded

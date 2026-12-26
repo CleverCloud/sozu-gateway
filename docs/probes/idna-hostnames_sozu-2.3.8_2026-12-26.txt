@@ -1,0 +1,43 @@
+# Hostname IDNA verdicts of Sōzu 2.3.7 and 2.3.8, local binaries, 2026-12-26
+# The names of idna-hostnames_sozu-2.3.2-vs-2.3.6_2026-11-23.txt again. Both versions answer as 2.3.6 did there, and as
+# crates/builder/tests/hostnames.rs expects of the builder.
+# Sōzu: the 2.3.8 release binary, `sozu 2.3.8 () +jemallocator -crypto-ring +crypto-aws-lc-rs`, sha256
+#   f24460cfcf3c7bddd5750a27289b21f22f51baa3b562746810a03a63776f7090, run locally as `sozu start -c <dir>/config.toml` (no container),
+#   a fresh process and socket directory per run.
+# Control: the same run against a local 2.3.7 binary (`+crypto-ring`, sha256
+#   89f2e729cec8bd712ac977434c1c24e532897cec1f4b3b044ad697a43bfb02a5).
+# Config: deploy/sozu/config.toml (2 workers, worker_automatic_restart, connect_timeout 2, max_command_buffer_size
+#   1_638_400) with command_socket and pid_file_path moved under <dir> and the two static listeners moved: http
+#   0.0.0.0:8080 -> 0.0.0.0:28580, https 0.0.0.0:8443 -> 0.0.0.0:28543.
+# Probe: ad hoc, not in this repository: one `sozu frontend http add --hostname <name>` per name, through Sōzu's own CLI.
+
+== sozu 2.3.7 ()
+xn--pc7f.example.com         Success: Successfully applied request to all workers
+xn--zg5d.example.com         Success: Successfully applied request to all workers
+xn--wf3h.example.com         Success: Successfully applied request to all workers
+xn--4db870i.example.com      Request failed: could not apply request on the main process state: parsing hostname failed, hostname_bytes=23
+xn--mgb409h.example.com      Request failed: could not apply request on the main process state: parsing hostname failed, hostname_bytes=23
+xn--a.example.com            Request failed: could not apply request on the main process state: parsing hostname failed, hostname_bytes=17
+*.xn--a.example.com          Request failed: could not apply request on the main process state: parsing hostname failed, hostname_bytes=19
+0.xn--4gbrim.example.com     Request failed: could not apply request on the main process state: parsing hostname failed, hostname_bytes=24
+*.xn--4gbrim.example.com     Request failed: could not apply request on the main process state: parsing hostname failed, hostname_bytes=24
+xn--.example.com             Request failed: could not apply request on the main process state: parsing hostname failed, hostname_bytes=16
+good.example.com             Success: Successfully applied request to all workers
+*.example.com                Success: Successfully applied request to all workers
+xn--bcher-kva.example.com    Success: Successfully applied request to all workers
+a.xn--4gbrim.example.com     Success: Successfully applied request to all workers
+== sozu 2.3.8 ()
+xn--pc7f.example.com         Success: Successfully applied request to all workers
+xn--zg5d.example.com         Success: Successfully applied request to all workers
+xn--wf3h.example.com         Success: Successfully applied request to all workers
+xn--4db870i.example.com      Request failed: could not apply request on the main process state: parsing hostname failed, hostname_bytes=23
+xn--mgb409h.example.com      Request failed: could not apply request on the main process state: parsing hostname failed, hostname_bytes=23
+xn--a.example.com            Request failed: could not apply request on the main process state: parsing hostname failed, hostname_bytes=17
+*.xn--a.example.com          Request failed: could not apply request on the main process state: parsing hostname failed, hostname_bytes=19
+0.xn--4gbrim.example.com     Request failed: could not apply request on the main process state: parsing hostname failed, hostname_bytes=24
+*.xn--4gbrim.example.com     Request failed: could not apply request on the main process state: parsing hostname failed, hostname_bytes=24
+xn--.example.com             Request failed: could not apply request on the main process state: parsing hostname failed, hostname_bytes=16
+good.example.com             Success: Successfully applied request to all workers
+*.example.com                Success: Successfully applied request to all workers
+xn--bcher-kva.example.com    Success: Successfully applied request to all workers
+a.xn--4gbrim.example.com     Success: Successfully applied request to all workers

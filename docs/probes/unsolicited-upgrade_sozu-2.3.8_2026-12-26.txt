@@ -1,0 +1,57 @@
+# What Sōzu 2.3.7 and 2.3.8 do with a `101` nobody asked for and with an h2c upgrade, 2026-12-26
+# Two hosts, a.example.com and b.example.com, each with a cluster and a backend of its own, and one HTTP/1.1 client
+# connection used for both. On 2.3.7 backend a's 101 turns that connection into a tunnel to it, so the request for b is
+# read and answered by a. 2.3.8 (upstream cc2a6c1a, d537c9d4) answers 502 and closes, never forwards an h2c offer, and
+# counts each refused 101 in http.backend.unsolicited_upgrade. A WebSocket upgrade the client asks for is unchanged.
+# Sōzu: the 2.3.8 release binary, `sozu 2.3.8 () +jemallocator -crypto-ring +crypto-aws-lc-rs`, sha256
+#   f24460cfcf3c7bddd5750a27289b21f22f51baa3b562746810a03a63776f7090, run locally as `sozu start -c <dir>/config.toml` (no container),
+#   a fresh process and socket directory per run.
+# Control: the same run against a local 2.3.7 binary (`+crypto-ring`, sha256
+#   89f2e729cec8bd712ac977434c1c24e532897cec1f4b3b044ad697a43bfb02a5).
+# Config: deploy/sozu/config.toml (2 workers, worker_automatic_restart, connect_timeout 2, max_command_buffer_size
+#   1_638_400) with command_socket and pid_file_path moved under <dir> and the two static listeners moved: http
+#   0.0.0.0:8080 -> 0.0.0.0:28580, https 0.0.0.0:8443 -> 0.0.0.0:28543.
+# Probe: ad hoc, not in this repository: a Python client and two Python backends, routes added with Sōzu's own CLI.
+
+== sozu 2.3.7 ()
+-- unsolicited 101, then another host on the same client connection
+   request 1 (Host: a.example.com) -> HTTP/1.1 101 Switching Protocols
+   request 2 (Host: b.example.com) -> HTTP/1.1 200 OK, body from backend a
+   backend a read: GET /unasked HTTP/1.1; upgrade fields: none
+   backend a, on the tunnel read: GET /second HTTP/1.1; upgrade fields: none
+-- client offers h2c, the backend accepts it
+   request 1 (Host: a.example.com) -> HTTP/1.1 101 Switching Protocols
+   request 2 (Host: b.example.com) -> HTTP/1.1 200 OK, body from backend a
+   backend a read: GET /h2c HTTP/1.1; upgrade fields: ['Connection: Upgrade, HTTP2-Settings', 'Upgrade: h2c', 'HTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA']
+   backend a, on the tunnel read: GET /second HTTP/1.1; upgrade fields: none
+-- client offers h2c, the backend ignores it
+   request 1 (Host: a.example.com) -> HTTP/1.1 200 OK
+   backend a read: GET /plain HTTP/1.1; upgrade fields: ['Connection: Upgrade, HTTP2-Settings', 'Upgrade: h2c', 'HTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA']
+-- WebSocket upgrade, asked for and accepted
+   request 1 (Host: a.example.com) -> HTTP/1.1 101 Switching Protocols
+   request 2 (bytes on the tunnel) -> HTTP/1.1 200 OK, body from backend a
+   backend a read: GET /ws HTTP/1.1; upgrade fields: ['Connection: Upgrade', 'Upgrade: websocket']
+   backend a, on the tunnel read: b'ping-through-tunnel'; upgrade fields: none
+   http.backend.unsolicited_upgrade: 
+== sozu 2.3.8 ()
+-- unsolicited 101, then another host on the same client connection
+   request 1 (Host: a.example.com) -> HTTP/1.1 502 Bad Gateway
+   request 2 (Host: b.example.com) -> connection closed by Sozu
+   request 2 again on a new connection -> HTTP/1.1 200 OK, body from backend b
+   backend a read: GET /unasked HTTP/1.1; upgrade fields: none
+   backend b read: GET /second HTTP/1.1; upgrade fields: none
+-- client offers h2c, the backend accepts it
+   request 1 (Host: a.example.com) -> HTTP/1.1 502 Bad Gateway
+   request 2 (Host: b.example.com) -> connection closed by Sozu
+   request 2 again on a new connection -> HTTP/1.1 200 OK, body from backend b
+   backend a read: GET /h2c HTTP/1.1; upgrade fields: none
+   backend b read: GET /second HTTP/1.1; upgrade fields: none
+-- client offers h2c, the backend ignores it
+   request 1 (Host: a.example.com) -> HTTP/1.1 200 OK
+   backend a read: GET /plain HTTP/1.1; upgrade fields: none
+-- WebSocket upgrade, asked for and accepted
+   request 1 (Host: a.example.com) -> HTTP/1.1 101 Switching Protocols
+   request 2 (bytes on the tunnel) -> HTTP/1.1 200 OK, body from backend a
+   backend a read: GET /ws HTTP/1.1; upgrade fields: ['Connection: Upgrade', 'Upgrade: websocket']
+   backend a, on the tunnel read: b'ping-through-tunnel'; upgrade fields: none
+   http.backend.unsolicited_upgrade: │ http.backend.unsolicited_upgrade │ │ 2 │

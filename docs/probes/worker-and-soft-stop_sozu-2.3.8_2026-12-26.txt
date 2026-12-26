@@ -1,0 +1,32 @@
+# A killed worker, and frontend changes during a soft stop, against Sōzu 2.3.7 and 2.3.8, 2026-12-26
+# 2.3.8 rewrites the main process's worker supervision and shutdown. What the controller relies on is the same on both: a
+# worker killed is replaced and fed the state while the command socket stays the same file, and after a SIGTERM the main
+# process answers `Status` until its workers drained, refusing frontend changes with "found no listener".
+# Sōzu: the 2.3.8 release binary, `sozu 2.3.8 () +jemallocator -crypto-ring +crypto-aws-lc-rs`, sha256
+#   f24460cfcf3c7bddd5750a27289b21f22f51baa3b562746810a03a63776f7090, run locally as `sozu start -c <dir>/config.toml` (no container),
+#   a fresh process and socket directory per run.
+# Control: the same run against a local 2.3.7 binary (`+crypto-ring`, sha256
+#   89f2e729cec8bd712ac977434c1c24e532897cec1f4b3b044ad697a43bfb02a5).
+# Config: deploy/sozu/config.toml (2 workers, worker_automatic_restart, connect_timeout 2, max_command_buffer_size
+#   1_638_400) with command_socket and pid_file_path moved under <dir> and the two static listeners moved: http
+#   0.0.0.0:8080 -> 0.0.0.0:28580, https 0.0.0.0:8443 -> 0.0.0.0:28543.
+# Probe: ad hoc, not in this repository: Sōzu's own CLI, curl, and one Python client holding a request open during the stop.
+
+== sozu 2.3.7 ()
+workers 2, route 200, socket inode 2360278
+one worker killed (SIGKILL): workers 2, killed pid still there: 0, route 200 200 200 200 200 200 , same socket inode: 2360278
+1 s after SIGTERM, one request still open:
+  main alive: yes
+  status: Success: Successfully collected the status of workers
+  frontend add: Request failed: 2: found no listener at 0.0.0.0:28580
+  frontend remove: Request failed: 2: found no listener at 0.0.0.0:28580
+after the request ended: main alive: no
+== sozu 2.3.8 ()
+workers 2, route 200, socket inode 2360287
+one worker killed (SIGKILL): workers 2, killed pid still there: 0, route 200 200 200 200 200 200 , same socket inode: 2360287
+1 s after SIGTERM, one request still open:
+  main alive: yes
+  status: Success: Successfully collected the status of workers
+  frontend add: Request failed: 2: found no listener at 0.0.0.0:28580
+  frontend remove: Request failed: 2: found no listener at 0.0.0.0:28580
+after the request ended: main alive: no

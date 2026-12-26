@@ -1,0 +1,26 @@
+# replace_certificate_fallback_probe against a local Sōzu 2.3.8, 2026-12-26
+# Same answers as the 2.3.6 record; the two certificates were generated for this run (EC P-256, self-signed, SAN
+# app.example.com), so their fingerprints differ. The last line is the harness's: six fresh `openssl s_client`
+# handshakes, the first 16 hex digits of the served leaf's SHA-256.
+# Sōzu: the 2.3.8 release binary, `sozu 2.3.8 () +jemallocator -crypto-ring +crypto-aws-lc-rs`, sha256
+#   f24460cfcf3c7bddd5750a27289b21f22f51baa3b562746810a03a63776f7090, run locally as `sozu start -c <dir>/config.toml` (no container),
+#   a fresh process and socket directory per run.
+# Config: deploy/sozu/config.toml (2 workers, worker_automatic_restart, connect_timeout 2, max_command_buffer_size
+#   1_638_400) with command_socket and pid_file_path moved under <dir> and the two static listeners moved: http
+#   0.0.0.0:8080 -> 0.0.0.0:28580, https 0.0.0.0:8443 -> 0.0.0.0:28543.
+# Probe: crates/sozu-agent/examples/replace_certificate_fallback_probe.rs, unchanged in what it asks, built on the change that moves this
+#   repository to 2.3.8 (sozu-command-lib =2.3.8, `cargo build -p sozu-gw-agent --example replace_certificate_fallback_probe`, dev profile, rustc 1.97.0).
+# Env: SOZU_SOCK=<dir>/sozu.sock PROBE_HTTPS=0.0.0.0:28543 PROBE_NAME=app.example.com and the four PEM files
+
+== replace certificate fallback probe ==
+A = 16a7e0b5d3fbc4b1, C = 6ebb038b485cc897, both [app.example.com] at 0.0.0.0:28543
+before: []
+add A (AddCertificate): applied
+  main: [16a7e0b5d3fbc4b1 [app.example.com]]
+remove A, unrecorded (RemoveCertificate): applied
+  main: []
+rotate A -> C (ReplaceCertificate), raw: FAILURE | could not apply request on the main process state: Did not find Certificate with address or id_bytes=13
+  main: []
+rotate A -> C (ReplaceCertificate), through the agent: applied
+  main: [6ebb038b485cc897 [app.example.com]]
+served for app.example.com (six fresh handshakes):6ebb038b485cc897 6ebb038b485cc897 6ebb038b485cc897 6ebb038b485cc897 6ebb038b485cc897 6ebb038b485cc897 

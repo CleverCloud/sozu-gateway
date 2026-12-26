@@ -30,15 +30,15 @@ serde = { workspace = true }
 anyhow = { workspace = true }
 tokio = { workspace = true }
 # The protocol probe prints whole protobuf values; `Debug` redacts them (since
-# sozu-command-lib 2.2.1, 2.3.6 included), and PROTOCOL.md is written from what
+# sozu-command-lib 2.2.1, 2.3.8 included), and PROTOCOL.md is written from what
 # the probe shows.
 serde_json = { workspace = true }
 # End-to-end smoke example dogfoods the pure pipeline (IR -> Translator -> Agent).
 sozu-gw-ir = { workspace = true }
 sozu-gw-translator = { workspace = true }
 # The SNI ownership probe reads which certificate a handshake is served; the
-# same rustls and ring the builder already links, so the lock gains no package.
-rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+# same rustls and provider the builder already links, so the lock gains no package.
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
 # The header-match probe starts one step earlier, from HTTPRoute objects
 # through the builder, so what it measures is what the controller programs.
 sozu-gw-builder = { workspace = true }

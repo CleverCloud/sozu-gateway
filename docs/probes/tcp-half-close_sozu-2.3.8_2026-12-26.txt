@@ -1,0 +1,23 @@
+# TCP half-close through a TCP listener, against Sōzu 2.3.7 and 2.3.8, 2026-12-26
+# As on 2.3.6: a client that shuts its write side down after its request gets no reply.
+# Sōzu: the 2.3.8 release binary, `sozu 2.3.8 () +jemallocator -crypto-ring +crypto-aws-lc-rs`, sha256
+#   f24460cfcf3c7bddd5750a27289b21f22f51baa3b562746810a03a63776f7090, run locally as `sozu start -c <dir>/config.toml` (no container),
+#   a fresh process and socket directory per run.
+# Control: the same run against a local 2.3.7 binary (`+crypto-ring`, sha256
+#   89f2e729cec8bd712ac977434c1c24e532897cec1f4b3b044ad697a43bfb02a5).
+# Config: deploy/sozu/config.toml (2 workers, worker_automatic_restart, connect_timeout 2, max_command_buffer_size
+#   1_638_400) with command_socket and pid_file_path moved under <dir> and the two static listeners moved: http
+#   0.0.0.0:8080 -> 0.0.0.0:28580, https 0.0.0.0:8443 -> 0.0.0.0:28543.
+# Probe: ad hoc, not in this repository: a Python client and a backend that answers 300 ms after it read the request, five
+#   connections per line; the TCP listener 127.0.0.1:28500 added with Sōzu's own CLI.
+
+== sozu 2.3.7 ()
+Success: Successfully applied request to all workers
+  direct, SHUT_WR: ['reply to hello'] x5
+  through Sozu, no SHUT_WR: ['reply to hello'] x5
+  through Sozu, SHUT_WR: ['closed, no reply'] x5
+== sozu 2.3.8 ()
+Success: Successfully applied request to all workers
+  direct, SHUT_WR: ['reply to hello'] x5
+  through Sozu, no SHUT_WR: ['reply to hello'] x5
+  through Sozu, SHUT_WR: ['closed, no reply'] x5

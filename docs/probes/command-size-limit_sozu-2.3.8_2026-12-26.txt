@@ -1,0 +1,69 @@
+# A command whose frame reaches max_command_buffer_size, against Sōzu 2.3.7 and 2.3.8, 2026-12-26
+# The main process wraps a client's request in a larger frame for the workers, so a client frame of exactly the limit
+# fits the main process and no worker. 2.3.7 then closed both worker sessions and forked both workers again (their PIDs
+# change), as it would at every retry of that command; 2.3.8 keeps them. Both answer the same Failure and
+# take the next command. One byte more and the main process closes the client connection, on both.
+# Sōzu: the 2.3.8 release binary, `sozu 2.3.8 () +jemallocator -crypto-ring +crypto-aws-lc-rs`, sha256
+#   f24460cfcf3c7bddd5750a27289b21f22f51baa3b562746810a03a63776f7090, run locally as `sozu start -c <dir>/config.toml` (no container),
+#   a fresh process and socket directory per run.
+# Control: the same run against a local 2.3.7 binary (`+crypto-ring`, sha256
+#   89f2e729cec8bd712ac977434c1c24e532897cec1f4b3b044ad697a43bfb02a5).
+# Config: deploy/sozu/config.toml (2 workers, worker_automatic_restart, connect_timeout 2, command_buffer_size
+#   16_384 and max_command_buffer_size 40_960 instead of the chart's 163_840 and 1_638_400) with command_socket and pid_file_path moved under <dir> and the two static listeners moved: http
+#   0.0.0.0:8080 -> 0.0.0.0:28580, https 0.0.0.0:8443 -> 0.0.0.0:28543.
+# Probe: ad hoc, not in this repository: a Python client on the command socket (message classes generated from the 2.3.8
+#   command.proto) sending AddHttpFrontend padded with a tag; `small route` is ten requests to another route, whose
+#   cluster has no backend, counting the 503s.
+
+== sozu 2.3.7 ()
+add cluster: OK: Successfully applied request to all workers
+small frontend: OK: Successfully applied request to all workers
+-- AddHttpFrontend in a frame of max-200 = 40760 bytes; workers ['18120', '18121'], small route answered 10/10
+   answer: OK: Successfully applied request to all workers
+   workers each second after: [['18120', '18121'], ['18120', '18121'], ['18120', '18121'], ['18120', '18121'], ['18120', '18121'], ['18120', '18121']]
+   small route answered 10/10
+   next small add: OK: Successfully applied request to all workers
+-- AddHttpFrontend in a frame of max+0 = 40960 bytes; workers ['18120', '18121'], small route answered 10/10
+   answer: FAILURE: 0: could not queue the request on worker 0, 1: could not queue the request on worker 1
+   workers each second after: [['18341', '18342'], ['18341', '18342'], ['18341', '18342'], ['18341', '18342'], ['18341', '18342'], ['18341', '18342']]
+   small route answered 10/10
+   next small add: OK: Successfully applied request to all workers
+-- AddHttpFrontend in a frame of max+1 = 40961 bytes; workers ['18341', '18342'], small route answered 10/10
+   answer: no answer: ConnectionResetError
+   workers each second after: [['18341', '18342'], ['18341', '18342'], ['18341', '18342'], ['18341', '18342'], ['18341', '18342'], ['18341', '18342']]
+   small route answered 10/10
+   next small add: OK: Successfully applied request to all workers
+[log]       3  MAIN	channel front buffer reached high watermark: 32768 bytes (80% of 40960 max)
+      2  MAIN	channel back buffer reached high watermark: 40960 bytes (100% of 40960 max)
+      1 MAIN	peer declared a 40961-byte frame, above this end's 40960-byte ceiling; closing the connection. The two ends size their channels independently, so this is more often a configuration mismatch than a hostile peer: reconcile `max
+      1 MAIN	Could not send request to worker 1: message (40971 bytes) too large for back buffer capacity (16384 bytes, max 40960 bytes)
+      1 MAIN	Could not send request to worker 0: message (40971 bytes) too large for back buffer capacity (16384 bytes, max 40960 bytes)
+      1 MAIN	0: could not queue the request on worker 0, 1: could not queue the request on worker 1
+      1  WRK-01	channel front buffer reached high watermark: 32768 bytes (80% of 40960 max)
+      1  WRK-00	channel front buffer reached high watermark: 32768 bytes (80% of 40960 max)
+== sozu 2.3.8 ()
+add cluster: OK: Successfully applied request to all workers
+small frontend: OK: Successfully applied request to all workers
+-- AddHttpFrontend in a frame of max-200 = 40760 bytes; workers ['18669', '18670'], small route answered 10/10
+   answer: OK: Successfully applied request to all workers
+   workers each second after: [['18669', '18670'], ['18669', '18670'], ['18669', '18670'], ['18669', '18670'], ['18669', '18670'], ['18669', '18670']]
+   small route answered 10/10
+   next small add: OK: Successfully applied request to all workers
+-- AddHttpFrontend in a frame of max+0 = 40960 bytes; workers ['18669', '18670'], small route answered 10/10
+   answer: FAILURE: 1: could not queue the request on worker 1, 0: could not queue the request on worker 0
+   workers each second after: [['18669', '18670'], ['18669', '18670'], ['18669', '18670'], ['18669', '18670'], ['18669', '18670'], ['18669', '18670']]
+   small route answered 10/10
+   next small add: OK: Successfully applied request to all workers
+-- AddHttpFrontend in a frame of max+1 = 40961 bytes; workers ['18669', '18670'], small route answered 10/10
+   answer: no answer: ConnectionResetError
+   workers each second after: [['18669', '18670'], ['18669', '18670'], ['18669', '18670'], ['18669', '18670'], ['18669', '18670'], ['18669', '18670']]
+   small route answered 10/10
+   next small add: OK: Successfully applied request to all workers
+[log]       3  MAIN	channel front buffer reached high watermark: 32768 bytes (80% of 40960 max)
+      2  MAIN	channel back buffer reached high watermark: 40960 bytes (100% of 40960 max)
+      1 MAIN	peer declared a 40961-byte frame, above this end's 40960-byte ceiling; closing the connection. The two ends size their channels independently, so this is more often a configuration mismatch than a hostile peer: reconcile `max
+      1 MAIN	Could not send request to worker 1: message (40971 bytes) too large for back buffer capacity (16384 bytes, max 40960 bytes)
+      1 MAIN	Could not send request to worker 0: message (40971 bytes) too large for back buffer capacity (16384 bytes, max 40960 bytes)
+      1 MAIN	1: could not queue the request on worker 1, 0: could not queue the request on worker 0
+      1  WRK-01	channel front buffer reached high watermark: 32768 bytes (80% of 40960 max)
+      1  WRK-00	channel front buffer reached high watermark: 32768 bytes (80% of 40960 max)

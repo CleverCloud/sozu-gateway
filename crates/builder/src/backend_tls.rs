@@ -1,7 +1,7 @@
 //! `BackendTLSPolicy`, failed closed.
 //!
 //! A policy asks the Gateway to open TLS, verified against its CA and
-//! hostname, to the Service ports it targets (GEP-1897). Sōzu 2.3.7 cannot:
+//! hostname, to the Service ports it targets (GEP-1897). Sōzu 2.3.8 cannot:
 //! `AddBackend` carries an address and a cluster no TLS setting (sozu#1218),
 //! so every backend is dialled in cleartext. Serving such a port anyway sends
 //! cleartext where its owner asked for verified TLS, which the policy forbids

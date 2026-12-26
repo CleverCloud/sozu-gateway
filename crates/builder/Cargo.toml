@@ -24,7 +24,7 @@ sozu-command-lib = { workspace = true }
 # A `Regex` path rule, and a `regex` header predicate value, is compiled by
 # Sōzu with `regex::bytes::Regex::new`
 # (default flags, no builder limits), as written and wrapped in `\A(?:…)\z`.
-# The lock resolves this to 1.13.2, the version Sōzu 2.3.7 builds against, so
+# The lock resolves this to 1.13.2, the version Sōzu 2.3.8 builds against, so
 # the accepted grammar is the same;
 # tests/sozu_lock_pins.rs fails if a lock refresh moves it (or regex-syntax).
 regex = "1"
@@ -33,19 +33,20 @@ regex = "1"
 # in. The lock holds it at the version `regex` itself uses (checked there too).
 regex-syntax = "0.8"
 # A `tls.key` is parsed by Sōzu with `rustls_pki_types::PrivateKeyDer`,
-# loaded with the ring provider (the image is built `crypto-ring`), and paired
-# with `tls.crt` by `CertifiedKey::keys_match` (webpki parses the leaf). The
-# lock holds rustls, webpki, pki-types and ring at Sōzu 2.3.7's versions,
-# which tests/sozu_lock_pins.rs checks.
-rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+# loaded with the AWS-LC provider (the image is built `crypto-aws-lc-rs` since
+# 2.3.8), and paired with `tls.crt` by `CertifiedKey::keys_match` (webpki parses
+# the leaf). The two providers do not load the same keys, so the one named here
+# is part of the parity. The lock holds rustls, webpki, pki-types, aws-lc-rs and
+# aws-lc-sys at Sōzu 2.3.8's versions; tests/sozu_lock_pins.rs checks both.
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
 # A sticky backend's cookie value is an HMAC of its backend id keyed by the
 # Service UID: stable wherever the same objects are read, opaque to clients.
-# The same `ring` the line above already builds.
+# No provider of rustls: only the HMAC, whose values must not move.
 ring = { version = "0.17", default-features = false }
 # Every frontend hostname is parsed by Sōzu's router with
 # `idna::domain_to_ascii` (default features, UTS-46 with the compiled Unicode
 # data), and a failure rejects the whole `Add*Frontend` request. Pinned to the
-# version Sōzu 2.3.7 builds against; its Unicode backend (idna_adapter, icu_*)
+# version Sōzu 2.3.8 builds against; its Unicode backend (idna_adapter, icu_*)
 # is held at Sōzu's versions by the lock alone, which tests/sozu_lock_pins.rs
 # checks.
 idna = "=1.1.0"

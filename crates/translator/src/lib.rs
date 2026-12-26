@@ -135,7 +135,7 @@ fn cluster_request(c: &ir::Cluster, udp: bool) -> Request {
         // by the TCP and UDP proxies, so a cluster an L4 route shares is
         // unaffected.
         http2: c.http2.then_some(true),
-        // A TCP-connect check means nothing to datagrams, and Sōzu 2.3.6 does
+        // A TCP-connect check means nothing to datagrams, and Sōzu 2.3.8 does
         // not refuse one on a UDP cluster (`command/src/state.rs`), so it is
         // left out here; the builder has already dropped and reported it.
         health_check: if udp {

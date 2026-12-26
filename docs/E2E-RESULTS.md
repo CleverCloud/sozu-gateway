@@ -273,6 +273,8 @@ scored GATEWAY-HTTP **23 / 37** core and 2 / 3 extended, TCP 17 / 19 and UDP 19 
 2026-11-27 ([report](conformance/gateway-http-tcp-udp_crd-v1.6.2_2026-11-27.yaml)), the failed set
 of the 2026-11-23 run on Sōzu 2.3.2
 ([analysis](conformance/gateway-http-tcp-udp_crd-v1.6.2_2026-11-23.md) of that run against 2.3.6).
+The chart ships Sōzu 2.3.8 since; no campaign has run on it, and these results are to be
+re-recorded.
 The campaign below ran the official **v1.6.2** suite and standard CRDs against master **431017f**
 and **Sōzu 2.2.1** on 2026-09-10:
 

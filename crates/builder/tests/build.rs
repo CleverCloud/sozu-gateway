@@ -28,12 +28,12 @@ const KEY_V1_MATCH: &str = include_str!("fixtures/key_v1_match.pem");
 const KEY_V1_OTHER: &str = include_str!("fixtures/key_v1_other.pem");
 /// `cert_a`'s key again, but the certificate carries the public point in
 /// **compressed** form (`03` prefix; `openssl ec -conv_form compressed`).
-/// ring derives only the uncompressed `04` form from the key, so Sōzu 2.3.2's
-/// byte comparison of the two SubjectPublicKeyInfos refuses this leaf.
+/// Only the uncompressed `04` form is derived from the key, so Sōzu 2.3.2's (and
+/// 2.3.8's) byte comparison of the two SubjectPublicKeyInfos refuses this leaf.
 const CERT_A_COMPRESSED: &str = include_str!("fixtures/cert_a_compressed.pem");
 /// Three leaves Sōzu 2.3.2 refuses with their own key, each for another reason
 /// `CertifiedKey::keys_match` gives: `cert_b` re-encoded with RSA parameters
-/// absent instead of `NULL` (the SubjectPublicKeyInfo ring derives from the key
+/// absent instead of `NULL` (the SubjectPublicKeyInfo derived from the key
 /// differs byte-wise), `cert_b` with the outer signatureAlgorithm no longer
 /// equal to the signed one (webpki: `SignatureAlgorithmMismatch`), and a
 /// `cert_a`-keyed leaf carrying an unknown critical extension (webpki refuses
@@ -43,6 +43,21 @@ const CERT_B_RSA_SPKI_WITHOUT_NULL: &str =
 const CERT_B_SIGALG_MISMATCH: &str = include_str!("fixtures/cert_b_sigalg_mismatch.pem");
 const CERT_A_UNKNOWN_CRITICAL_EXTENSION: &str =
     include_str!("fixtures/cert_a_unknown_critical_extension.pem");
+/// Three RSA pairs ring loads and AWS-LC, the provider of the official Sōzu
+/// 2.3.8 image, refuses: a 2047-bit modulus (two 1024-bit primes whose product
+/// falls one bit short), and two 2048-bit keys failing `RSA_check_key`, one
+/// whose CRT exponent `dP` is not the one its `d` gives, one whose `d` alone is
+/// wrong, which 2.3.7 served since signing uses the CRT values. Each certificate carries
+/// its key's own public half, so nothing but the loader can refuse the pair.
+const CERT_RSA_2047: &str = include_str!("fixtures/cert_rsa_2047.pem");
+const KEY_RSA_2047: &str = include_str!("fixtures/key_rsa_2047.pem");
+const CERT_RSA_BAD_DP: &str = include_str!("fixtures/cert_rsa_bad_dp.pem");
+const KEY_RSA_BAD_DP: &str = include_str!("fixtures/key_rsa_bad_dp.pem");
+const CERT_RSA_BAD_D: &str = include_str!("fixtures/cert_rsa_bad_d.pem");
+const KEY_RSA_BAD_D: &str = include_str!("fixtures/key_rsa_bad_d.pem");
+/// An ECDSA P-521 pair, which AWS-LC loads and ring does not.
+const CERT_P521: &str = include_str!("fixtures/cert_p521.pem");
+const KEY_P521: &str = include_str!("fixtures/key_p521.pem");
 
 fn from_json<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> T {
     serde_json::from_value(v).expect("valid k8s object json")
@@ -1191,6 +1206,24 @@ fn key_with_valid_base64_but_non_key_body_is_rejected() {
 }
 
 #[test]
+fn an_rsa_key_only_ring_would_load_is_rejected() {
+    // Sōzu 2.3.8's official image loads keys with AWS-LC, and refuses the
+    // `AddCertificate` of each (measured, docs/probes/certificate-keys_*):
+    // admitting one would fail every reconcile of the shared instance.
+    for (crt, key) in [
+        (CERT_RSA_2047, KEY_RSA_2047),
+        (CERT_RSA_BAD_DP, KEY_RSA_BAD_DP),
+        (CERT_RSA_BAD_D, KEY_RSA_BAD_D),
+    ] {
+        assert_eq!(
+            assert_invalid_certificate(crt, key),
+            "invalid private key in tls.key: unexpected error: failed to parse private key as \
+             RSA, ECDSA, or EdDSA"
+        );
+    }
+}
+
+#[test]
 fn key_belonging_to_another_certificate_is_rejected() {
     // Both halves are valid on their own. Sōzu loads the pair without checking
     // that they belong together, so this would program and then fail every
@@ -1247,8 +1280,8 @@ fn a_leaf_sozu_cannot_pair_with_its_own_key_is_refused() {
 
 #[test]
 fn a_compressed_ec_point_certificate_is_refused() {
-    // ring derives the uncompressed (`04`) SubjectPublicKeyInfo from the key
-    // and `keys_match` compares it with the leaf's byte for byte, so Sōzu
+    // The provider derives the uncompressed (`04`) SubjectPublicKeyInfo from the
+    // key and `keys_match` compares it with the leaf's byte for byte, so Sōzu
     // 2.3.2 refuses a compressed-point leaf even with its own key (measured).
     for key in [KEY_A, KEY_B] {
         assert_eq!(
@@ -1261,9 +1294,10 @@ fn a_compressed_ec_point_certificate_is_refused() {
 #[test]
 fn rsa_and_ecdsa_pairs_both_load() {
     // The loader must accept every key type Sōzu accepts: key_a is ECDSA
-    // P-256, key_b is RSA-2048. A pairing check that only knew one of them
-    // would refuse working material.
-    for (crt, key) in [(CERT_A, KEY_A), (CERT_B, KEY_B)] {
+    // P-256, key_b is RSA-2048, and P-521 loads since Sōzu 2.3.8's official
+    // image. A pairing check that only knew one of them would refuse working
+    // material.
+    for (crt, key) in [(CERT_A, KEY_A), (CERT_B, KEY_B), (CERT_P521, KEY_P521)] {
         let inputs = Inputs {
             ingresses: arcs(vec![ingress_tls()]),
             services: arcs(vec![web_service()]),

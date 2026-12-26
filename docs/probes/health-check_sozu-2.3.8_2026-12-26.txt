@@ -1,0 +1,58 @@
+# health_check_probe against a local Sōzu 2.3.8, 2026-12-26
+# One run at the chart's default timing (3/2/2/2), where the 2.3.6 record has ten. The check is taken, applied by a
+# check-only upsert, removed, and ejects a silent backend within the bounds of those runs. What differs from 2.3.6 is
+# the traffic without a check: 24 of 120 connections failed, not half, and 13 once the check was removed. Since 2.3.7
+# (upstream changelog) a TCP connect timeout backs the backend off.
+# Sōzu: the 2.3.8 release binary, `sozu 2.3.8 () +jemallocator -crypto-ring +crypto-aws-lc-rs`, sha256
+#   f24460cfcf3c7bddd5750a27289b21f22f51baa3b562746810a03a63776f7090, run locally as `sozu start -c <dir>/config.toml` (no container),
+#   a fresh process and socket directory per run.
+# Config: deploy/sozu/config.toml (2 workers, worker_automatic_restart, connect_timeout 2, max_command_buffer_size
+#   1_638_400) with command_socket and pid_file_path moved under <dir> and the two static listeners moved: http
+#   0.0.0.0:8080 -> 0.0.0.0:28580, https 0.0.0.0:8443 -> 0.0.0.0:28543.
+# Probe: crates/sozu-agent/examples/health_check_probe.rs, unchanged in what it asks, built on the change that moves this
+#   repository to 2.3.8 (sozu-command-lib =2.3.8, `cargo build -p sozu-gw-agent --example health_check_probe`, dev profile, rustc 1.97.0).
+# The black hole is local: 127.0.0.1:28541, a socket whose accept queue was filled beforehand, so the kernel drops
+#   every further SYN (checked first: a connect timed out).
+# Env: SOZU_SOCK=<dir>/sozu.sock PROBE_TCP_BIND=0.0.0.0:28500 PROBE_TCP_DIAL=127.0.0.1:28500 PROBE_LIVE=127.0.0.1:28501
+#   PROBE_DYING=127.0.0.1:28502 PROBE_DEAD=127.0.0.1:28541
+
+== health check probe ==
+cluster probe.health-check.9301 (Sōzu's interval jitter for it: 572 ms): live 127.0.0.1:28501 (echo), dead 127.0.0.1:28541 (black hole), dying 127.0.0.1:28502 (echo until phase 5 stops it); round robin; 120 connections per phase, one every 250 ms; check 3/2/2/2 (interval/timeout/healthy/unhealthy)
+[none] translator emitted 6 request(s):
+[none]   {"ADD_TCP_LISTENER":{"address":{"ip":{"inner":{"V4":0}},"port":28500},"public_address":null,"expect_proxy":false,"front_timeout":60,"back_timeout":30,"connect_t
+[none]   {"ACTIVATE_LISTENER":{"address":{"ip":{"inner":{"V4":0}},"port":28500},"proxy":2,"from_scm":false,"interface":null}}
+[none]   AddCluster probe.health-check.9301 health_check=null
+[none]   {"ADD_BACKEND":{"cluster_id":"probe.health-check.9301","backend_id":"probe.health-check.9301#dead","address":{"ip":{"inner":{"V4":2130706433}},"port":28541},"st
+[none]   {"ADD_BACKEND":{"cluster_id":"probe.health-check.9301","backend_id":"probe.health-check.9301#live","address":{"ip":{"inner":{"V4":2130706433}},"port":28501},"st
+[none]   {"ADD_TCP_FRONTEND":{"cluster_id":"probe.health-check.9301","address":{"ip":{"inner":{"V4":0}},"port":28500},"tags":{},"sni":null,"alpn":[]}}
+[none] 120 connections: 96 echoed, 24 failed [(Closed, 24)]
+[none]   failed per 10 s window: [12, 7, 5]
+[none]   each failure took 3.00-3.05 s; the last one started at +24.75 s
+[none]   health_check.down per worker: {"0": 0, "1": 0}
+[tcp] translator emitted 1 request(s):
+[tcp]   AddCluster probe.health-check.9301 health_check={"uri":"/","interval":3,"timeout":2,"healthy_threshold":2,"unhealthy_threshold":2,"expected_status":0,"mode":1,"accepted_statuses":[],"port":null,"headers":[]}
+[tcp] main process holds: {"probe.health-check.9301":{"uri":"/","interval":3,"timeout":2,"healthy_threshold":2,"unhealthy_threshold":2,"expected_status":0,"mode":1,"accepted_statuses":[],"port":null,"headers":[]}}
+[tcp]   worker 0: DOWN at +5.8 s (polled every 0.1 s), 1 DOWN(s) in the phase, where only dead should go down
+[tcp]   worker 1: DOWN at +5.8 s (polled every 0.1 s), 1 DOWN(s) in the phase, where only dead should go down
+[tcp] 120 connections: 116 echoed, 4 failed [(Closed, 4)]
+[tcp]   failed per 10 s window: [4, 0, 0]
+[tcp]   each failure took 2.99-3.04 s; the last one started at +3.00 s
+[steady] 120 connections: 120 echoed, 0 failed []
+[steady]   failed per 10 s window: [0, 0, 0]
+[removed] translator emitted 1 request(s):
+[removed]   AddCluster probe.health-check.9301 health_check=null
+[removed] main process holds: {}
+[removed] 120 connections: 107 echoed, 13 failed [(Closed, 13)]
+[removed]   failed per 10 s window: [8, 0, 5]
+[removed]   each failure took 2.96-3.01 s; the last one started at +23.75 s
+[dies] translator emitted 3 request(s):
+[dies]   AddCluster probe.health-check.9301 health_check={"uri":"/","interval":3,"timeout":2,"healthy_threshold":2,"unhealthy_threshold":2,"expected_status":0,"mode":1,"accepted_statuses":[],"port":null,"headers":[]}
+[dies]   {"ADD_BACKEND":{"cluster_id":"probe.health-check.9301","backend_id":"probe.health-check.9301#dying","address":{"ip":{"inner":{"V4":2130706433}},"port":28502},"s
+[dies]   {"REMOVE_BACKEND":{"cluster_id":"probe.health-check.9301","backend_id":"probe.health-check.9301#dead","address":{"ip":{"inner":{"V4":2130706433}},"port":28541}}
+[dies] after 10000 ms of checks, health_check.down per worker: {"0": 1, "1": 1}
+[dies] 127.0.0.1:28502 stopped answering: 129 connection(s) of the probe's own filled its accept queue and the next one timed out; times are from the last completed filler (+0.0 s), after which every SYN to it is dropped, and the connections start at +0.5 s
+[dies]   worker 0: DOWN at +7.3 s (polled every 0.1 s), 1 DOWN(s) in the phase, where only dying should go down
+[dies]   worker 1: DOWN at +7.8 s (polled every 0.1 s), 1 DOWN(s) in the phase, where only dying should go down
+[dies] 120 connections: 111 echoed, 9 failed [(Closed, 9)]
+[dies]   failed per 10 s window: [9, 0, 0]
+[dies]   each failure took 2.95-3.01 s; the last one started at +6.25 s

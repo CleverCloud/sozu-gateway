@@ -5,12 +5,12 @@ verbatim from the real crate source and **confirmed against a live Sōzu 2.1.0**
 with the probe in [`crates/sozu-agent/examples/probe.rs`](crates/sozu-agent/examples/probe.rs).
 If this document and the scoping prompt disagree, this document wins.
 
-- **Crate**: `sozu-command-lib` **2.3.7** (pinned). License **LGPL-3.0**.
+- **Crate**: `sozu-command-lib` **2.3.8** (pinned). License **LGPL-3.0**.
   Edition 2024, `rust-version = 1.95.0`. protobuf via **prost 0.14**. It redacts sensitive
   `Debug` and error output (since 2.2.1). Its `command.proto` only *adds* to 2.2.1's — new
   fields, verbs and a path rule kind we leave unset, §4, but for the header predicates of §14 — so every message
   without a header match is encoded as before.
-- **Data plane**: Sōzu **2.3.7** (`clevercloud/sozu:2.3.7`; binary is **musl** → run via Docker).
+- **Data plane**: Sōzu **2.3.8** (`clevercloud/sozu:2.3.8`; binary is **musl** → run via Docker).
   The dated 2.1.0/2.2.0/2.2.1 observations below retain their original versions; what 2.3
   changed in the state semantics we rely on is in §3, §6, §7 and §9, and
   [the 2.2.1 validation](docs/E2E-RESULTS.md#sozu-221-upgrade-validation-2026-09-10)
@@ -172,6 +172,9 @@ health-check verbs (73–75). `RequestType::add_http_frontend` and siblings pick
 translator tiers those verbs with the plain ones, the `silent_close` ones even though our IR
 never produces them. A 2.2.x data plane does not answer verbs it does not know.
 
+Added in 2.3.8, internal to Sōzu's worker upgrades: `ListenerHandoff` (verb 76) and `ServerConfig`
+fields 30–31. The main process refuses the verb from a client.
+
 Added in 2.3.4, not sent either: `HttpListenerConfig.h2c_prior_knowledge` (field 38;
 `UpdateHttpListenerConfig` field 44), cleartext HTTP/2 by prior knowledge on an HTTP listener, off
 by default, which the chart sets as the HTTP listeners' TOML key instead (`sozu.h2cPriorKnowledge`;
@@ -196,6 +199,7 @@ method-less regex offered wins), wins what it shares with a method-less one; an 
 `ImplementationSpecific` regex (`R/…`) used to replay before the compiled rules (`R^…`) and lose
 it. On a hostname-less route, Sōzu's first-match `POST` list, the first replayed wins instead, so
 there the compiled rule now wins and the regex used to (read in the upstream source).
+Unchanged on [2.3.8](docs/probes/regex-path_sozu-2.3.8_2026-12-26.txt) (targets, query, removal).
 On a rewritten path or a redirect `Location`, Sōzu appends the request's `?query` to a value that
 has no `?` of its own, on this kind alone (§13 item 5). A worker older than 2.3.4 refuses a
 `REGEX_PATH` frontend as an invalid path rule ([2.3.2](docs/probes/regex-path_sozu-2.3.2_2026-11-23.txt)).
@@ -317,7 +321,14 @@ TlsVersion:               SslV2=0, SslV3=1, TlsV10=2, TlsV11=3, TlsV12=4, TlsV13
   which the retry converges in both directions (measured on 2.3.2).
 - **During a soft stop** (`sozu shutdown`, or SIGTERM since 2.3.0) the main keeps answering
   `Status` while the workers drain, and frontend adds and removals fail
-  "N: found no listener at …" (2.3; "… with address …" on 2.2), measured.
+  "N: found no listener at …" (2.3; "… with address …" on 2.2), measured (again on
+  [2.3.8](docs/probes/worker-and-soft-stop_sozu-2.3.8_2026-12-26.txt)).
+- **A request at the size limit.** The main process wraps a client's request in a larger frame for
+  its workers, so one whose own frame just fits `max_command_buffer_size` fits no worker: it answers
+  `Failure` "N: could not queue the request on worker N". Through 2.3.7 it also closed every worker
+  session, and with `worker_automatic_restart` forked all of them again, at each retry; 2.3.8 keeps
+  them. A larger frame closes the client connection without an answer, on both
+  ([measured](docs/probes/command-size-limit_sozu-2.3.8_2026-12-26.txt)).
 - **`Status` and `RunState` are unchanged** (`RUNNING=0, STOPPING=1, STOPPED=2,
   NOT_ANSWERING=3`). `NOT_ANSWERING` marks a worker that did not answer within `worker_timeout`,
   so that `Status` itself takes ~10 s (measured). A soft-stopping worker reads `RUNNING` until it
@@ -349,12 +360,19 @@ Build `CertificateAndKey` straight from the Kubernetes Secret bytes (`tls.crt` /
 - **2.3.2 validates the pair before any state change**, in the main process and in every worker
   (`tls::build_validated_certificate`, upstream 0bc160b7): rustls `CertifiedKey::keys_match`,
   accepting only `Ok` or `InconsistentKeys::Unknown`. A leaf rustls-webpki cannot parse as an
-  end-entity cert, or whose SubjectPublicKeyInfo differs byte-wise from the one ring derives from
-  the key, is refused ("could not apply request on the main process state: invalid private key:
+  end-entity cert, or whose SubjectPublicKeyInfo differs byte-wise from the one the crypto
+  provider derives from the key, is refused ("could not apply request on the main process state: invalid private key:
   …"). Measured refused on 2.3.2 and accepted on 2.2.1: X509v1 (`UnsupportedCertVersion`), a
   compressed EC point and a mismatched pair (`KeyMismatch`). It also refuses a name over 4096
   bytes, one containing `/`, and one the SNI trie cannot insert; names are lowercased at load
   (2.3.0). The builder runs the same `keys_match` (`extract_cert`).
+- **The crypto provider decides which keys load.** Sōzu's image is built with AWS-LC since 2.3.8
+  (`+crypto-aws-lc-rs` in `sozu --version`), with ring before. Measured
+  ([record](docs/probes/certificate-keys_sozu-2.3.8_2026-12-26.txt)), both refusing in the main
+  process with "invalid private key: … failed to parse private key as RSA, ECDSA, or EdDSA": 2.3.8
+  refuses a 2047-bit RSA modulus and a private key failing `RSA_check_key`, which 2.3.7 accepts, and
+  accepts ECDSA P-521, an RSA public exponent of 3, an 8192-bit RSA key and ML-DSA, which 2.3.7
+  refuses. The builder loads keys with the same provider and versions.
 - **A same-fingerprint `ReplaceCertificate` whose names changed is applied** (2.3.2, 0bc160b7):
   each worker re-inserts the entry under its resolver lock. Measured: names `[a]` → `[b]` on one
   fingerprint serves `b` and drops `a` on 2.3.2; 2.2.1 acknowledged it and kept serving `a`
@@ -371,7 +389,8 @@ Build `CertificateAndKey` straight from the Kubernetes Secret bytes (`tls.crt` /
   but the old fingerprint missing, it inserts the new one and answers `Ok`. `sozu-agent` answers
   that refusal with an `AddCertificate` of the replacement
   ([record](docs/probes/replace-certificate-fallback_sozu-2.3.2_2026-10-19.txt); unchanged on
-  [2.3.6](docs/probes/replace-certificate-fallback_sozu-2.3.6_2026-11-23.txt)).
+  [2.3.6](docs/probes/replace-certificate-fallback_sozu-2.3.6_2026-11-23.txt) and
+  [2.3.8](docs/probes/replace-certificate-fallback_sozu-2.3.8_2026-12-26.txt)).
 
 ---
 
@@ -419,7 +438,7 @@ In debug builds `diff` replays its own output and checks the result. Through 2.3
 `tcp_fronts` with an order-sensitive `Vec` equality, so it panicked when a cluster gained a TCP
 frontend that sorts before one it already held (e.g. port 3000 added to a cluster holding 3001);
 since 2.3.3 it compares each cluster's TCP frontends as a set (upstream 6064279a), so the linked
-2.3.6 accepts that shape. Release builds were never affected.
+2.3.8 accepts that shape. Release builds were never affected.
 
 Caveats (respect these):
 - `generate_requests` is **private**; `diff` / `dispatch` / `produce_initial_state` /
@@ -517,7 +536,7 @@ Reproduce: `bash .scratch/run-probe.sh` (will be promoted into the `justfile`).
 
 ---
 
-## 13. Rewrite & redirect templates — measured on 2.2.0; re-measured unchanged on 2.2.1 and 2.3.2 (2026-10-19), on 2.3.6 but for `Host` (2026-11-23) and on 2.3.7 (2026-12-03)
+## 13. Rewrite & redirect templates — measured on 2.2.0; re-measured unchanged on 2.2.1 and 2.3.2 (2026-10-19), on 2.3.6 but for `Host` (2026-11-23), on 2.3.7 (2026-12-03) and 2.3.8 (2026-12-26)
 
 `RequestHttpFrontend` carries `rewrite_host`, `rewrite_path` and `rewrite_port`. The proto
 documents them under `PERMANENT` only, and describes `rewrite_host` as rewriting "both the
@@ -564,7 +583,8 @@ Raw runs: [2.2.0](docs/probes/rewrite-redirect_sozu-2.2.0_2026-08-04.txt),
 [2.2.1](docs/probes/rewrite-redirect_sozu-2.2.1_2026-10-19.txt),
 [2.3.2](docs/probes/rewrite-redirect_sozu-2.3.2_2026-10-19.txt),
 [2.3.6](docs/probes/rewrite-redirect_sozu-2.3.6_2026-11-23.txt),
-[2.3.7](docs/probes/rewrite-redirect_sozu-2.3.7_2026-12-03.txt); the Go backend's answers:
+[2.3.7](docs/probes/rewrite-redirect_sozu-2.3.7_2026-12-03.txt),
+[2.3.8](docs/probes/rewrite-redirect_sozu-2.3.8_2026-12-26.txt); the Go backend's answers:
 [2.3.2](docs/probes/rewrite-host-go_sozu-2.3.2_2026-11-23.txt),
 [2.3.6](docs/probes/rewrite-host-go_sozu-2.3.6_2026-11-23.txt).
 
@@ -736,7 +756,7 @@ such tenant values would have to be refused. And the template must spell the who
 
 ---
 
-## 14. Header predicates (HTTPRoute header matches) — measured on Sōzu 2.3.2, re-measured unchanged on 2.3.6
+## 14. Header predicates (HTTPRoute header matches) — measured on Sōzu 2.3.2, re-measured unchanged on 2.3.6 and 2.3.8
 
 Sōzu 2.3 (#1253, 88a3bfef) adds `RequestHttpFrontend.header_predicates` (field 17), a
 conjunction of `HeaderPredicate { name, kind, value }` with `kind` `EXACT = 0` (byte-equal),
@@ -872,4 +892,6 @@ Re-run on 2.3.6 with the builder at this release, beside a control run of the sa
 (2026-11-23): every verdict and round total is the same on both data planes
 ([2.3.6](docs/probes/header-matches_sozu-2.3.6_2026-11-23.txt),
 [2.3.2 control](docs/probes/header-matches_sozu-2.3.2_2026-11-23.txt)); what differs from the
-October record comes from the builder merged since, not from Sōzu.
+October record comes from the builder merged since, not from Sōzu. The
+[2.3.8 run](docs/probes/header-matches_sozu-2.3.8_2026-12-26.txt) gives the same verdicts again, with
+the compiled paths sent as `REGEX_PATH`.

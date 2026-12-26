@@ -1,0 +1,105 @@
+# metrics_probe against a local Sōzu 2.3.8, 2026-12-26
+# Run 1: the chart's buffers. Run 2: buffers lowered to 16_384 / 40_960, where the 2.3.6 record's workers wedged for
+# good. Run 3: run 2 against a 2.3.7 binary, the first release holding the upstream fix (#1931).
+# On 2.3.8 as on 2.3.7 no worker wedges: the full query answers at once without the workers' series (`clusters=0`,
+# `proxy (0)`), traffic goes on, both workers stay idle. The `[run]` lines are the harness's.
+# 2.3.8 returns one proxy metric more (45 against 44).
+# Sōzu: the 2.3.8 release binary, `sozu 2.3.8 () +jemallocator -crypto-ring +crypto-aws-lc-rs`, sha256
+#   f24460cfcf3c7bddd5750a27289b21f22f51baa3b562746810a03a63776f7090, run locally as `sozu start -c <dir>/config.toml` (no container),
+#   a fresh process and socket directory per run.
+# Control: the same run against a local 2.3.7 binary (`+crypto-ring`, sha256
+#   89f2e729cec8bd712ac977434c1c24e532897cec1f4b3b044ad697a43bfb02a5).
+# Config: deploy/sozu/config.toml (2 workers, worker_automatic_restart, connect_timeout 2, max_command_buffer_size
+#   1_638_400) with command_socket and pid_file_path moved under <dir> and the two static listeners moved: http
+#   0.0.0.0:8080 -> 0.0.0.0:28580, https 0.0.0.0:8443 -> 0.0.0.0:28543.
+# Probe: crates/sozu-agent/examples/metrics_probe.rs, unchanged in what it asks, built on the change that moves this
+#   repository to 2.3.8 (sozu-command-lib =2.3.8, `cargo build -p sozu-gw-agent --example metrics_probe`, dev profile, rustc 1.97.0).
+# Env: SOZU_SOCK=<dir>/sozu.sock PROBE_HTTP_BIND=0.0.0.0:28580 PROBE_HTTP_DIAL=127.0.0.1:28580
+#   PROBE_BACKEND=127.0.0.1:28590 and the variables of each run's first line
+
+== Run 1
+[run] sozu 2.3.8 () max_command_buffer_size=1_638_400 command_buffer_size=163_840 PROBE_CLUSTERS=20 PROBE_REQUESTS=6 PROBE_FULL_QUERY=1
+[run] workers before: 8217 8218 
+[setup] programmed 20 clusters + 1 with a refusing backend
+[traffic] before queries: 120/120 x 200
+[traffic] unknown host -> Some("404"), refusing backend -> Some("503")
+[no_clusters] answered in 649.456µs
+[no_clusters] clusters=0 backends=0 workers=0 json_bytes=3285
+[no_clusters]   proxy (45): {"sozu_accept_queue_connections", "sozu_accept_queue_wait_time", "sozu_accept_queue_wait_time_histogram", "sozu_access_logs_count", "sozu_back_bytes_in", "sozu_back_bytes_out", "sozu_backend_connections", "sozu_backend_pool_miss", "sozu_backend_pool_size", "sozu_buffer_capacity", "sozu_buffer_in_use", "sozu_buffer_usage_percent", "sozu_bytes_in", "sozu_bytes_out", "sozu_client_connect_per_source_bucket_167", "sozu_client_connections", "sozu_client_connections_max", "sozu_client_connections_percent", "sozu_epoll_time", "sozu_epoll_time_histogram", "sozu_event_loop_time", "sozu_event_loop_time_histogram", "sozu_h2_signal_writable_rearmed_default_answer", "sozu_http_404_errors", "sozu_http_active_requests", "sozu_http_e2e_http11", "sozu_http_failed_backend_matching", "sozu_http_requests", "sozu_http_status_404", "sozu_http_status_4xx", "sozu_http_x_request_id_generated", "sozu_listener_accepted_http", "sozu_listener_accepted_total", "sozu_process_uptime_seconds", "sozu_protocol_http", "sozu_request_time", "sozu_request_time_histogram", "sozu_server_live", "sozu_service_time", "sozu_service_time_histogram", "sozu_slab_accept_threshold_percent", "sozu_slab_capacity", "sozu_slab_entries", "sozu_slab_listener_entries", "sozu_slab_usage_percent"}
+[no_clusters]   main (5): {"sozu_config_cluster_added", "sozu_config_http_frontend_added", "sozu_configuration_backends", "sozu_configuration_clusters", "sozu_configuration_frontends"}
+[no_clusters]   cluster (0): {}
+[no_clusters]   backend (0): {}
+[traffic] after no_clusters query: 10/10 x 200
+[full] answered in 2.353551ms
+[full] clusters=21 backends=0 workers=0 json_bytes=42694
+[full]   proxy (45): {"sozu_accept_queue_connections", "sozu_accept_queue_wait_time", "sozu_accept_queue_wait_time_histogram", "sozu_access_logs_count", "sozu_back_bytes_in", "sozu_back_bytes_out", "sozu_backend_connections", "sozu_backend_pool_miss", "sozu_backend_pool_size", "sozu_buffer_capacity", "sozu_buffer_in_use", "sozu_buffer_usage_percent", "sozu_bytes_in", "sozu_bytes_out", "sozu_client_connect_per_source_bucket_167", "sozu_client_connections", "sozu_client_connections_max", "sozu_client_connections_percent", "sozu_epoll_time", "sozu_epoll_time_histogram", "sozu_event_loop_time", "sozu_event_loop_time_histogram", "sozu_h2_signal_writable_rearmed_default_answer", "sozu_http_404_errors", "sozu_http_active_requests", "sozu_http_e2e_http11", "sozu_http_failed_backend_matching", "sozu_http_requests", "sozu_http_status_404", "sozu_http_status_4xx", "sozu_http_x_request_id_generated", "sozu_listener_accepted_http", "sozu_listener_accepted_total", "sozu_process_uptime_seconds", "sozu_protocol_http", "sozu_request_time", "sozu_request_time_histogram", "sozu_server_live", "sozu_service_time", "sozu_service_time_histogram", "sozu_slab_accept_threshold_percent", "sozu_slab_capacity", "sozu_slab_entries", "sozu_slab_listener_entries", "sozu_slab_usage_percent"}
+[full]   main (5): {"sozu_config_cluster_added", "sozu_config_http_frontend_added", "sozu_configuration_backends", "sozu_configuration_clusters", "sozu_configuration_frontends"}
+[full]   cluster (25): {"sozu_access_logs_count", "sozu_backend_connection_time", "sozu_backend_connection_time_histogram", "sozu_backend_connections_error", "sozu_backend_header_time", "sozu_backend_header_time_histogram", "sozu_backend_response_time", "sozu_backend_response_time_histogram", "sozu_bytes_in", "sozu_bytes_out", "sozu_cluster_available_backends", "sozu_cluster_total_backends", "sozu_connections_per_backend", "sozu_frontend_matching_time", "sozu_frontend_matching_time_histogram", "sozu_http_503_errors", "sozu_http_status_200", "sozu_http_status_2xx", "sozu_http_status_503", "sozu_http_status_5xx", "sozu_request_time", "sozu_request_time_histogram", "sozu_requests", "sozu_service_time", "sozu_service_time_histogram"}
+[full]   backend (0): {}
+[full] names cluster-labelled or proxy-level only in full: {"sozu_access_logs_count", "sozu_backend_connection_time", "sozu_backend_connection_time_histogram", "sozu_backend_connections_error", "sozu_backend_header_time", "sozu_backend_header_time_histogram", "sozu_backend_response_time", "sozu_backend_response_time_histogram", "sozu_bytes_in", "sozu_bytes_out", "sozu_cluster_available_backends", "sozu_cluster_total_backends", "sozu_connections_per_backend", "sozu_frontend_matching_time", "sozu_frontend_matching_time_histogram", "sozu_http_503_errors", "sozu_http_status_200", "sozu_http_status_2xx", "sozu_http_status_503", "sozu_http_status_5xx", "sozu_request_time", "sozu_request_time_histogram", "sozu_requests", "sozu_service_time", "sozu_service_time_histogram"}
+[traffic] after full query: 10/10 x 200
+[run] probe exit 0
+[run] processes 5 s after the probe:
+[run]     PID %CPU     ELAPSED COMMAND
+[run]    8214  0.0       00:05 sozu
+[run]    8217  0.0       00:05 12
+[run]    8218  0.1       00:05 15
+[run] log lines: 264; matching 'too large|on the channel': 0
+
+== Run 2
+[run] sozu 2.3.8 () max_command_buffer_size=40_960 command_buffer_size=16_384 PROBE_CLUSTERS=80 PROBE_REQUESTS=6 PROBE_FULL_QUERY=1
+[run] workers before: 8940 8941 
+[setup] programmed 80 clusters + 1 with a refusing backend
+[traffic] before queries: 480/480 x 200
+[traffic] unknown host -> Some("404"), refusing backend -> Some("503")
+[no_clusters] answered in 558.457µs
+[no_clusters] clusters=0 backends=0 workers=0 json_bytes=3533
+[no_clusters]   proxy (45): {"sozu_accept_queue_connections", "sozu_accept_queue_wait_time", "sozu_accept_queue_wait_time_histogram", "sozu_access_logs_count", "sozu_back_bytes_in", "sozu_back_bytes_out", "sozu_backend_connections", "sozu_backend_pool_miss", "sozu_backend_pool_size", "sozu_buffer_capacity", "sozu_buffer_in_use", "sozu_buffer_usage_percent", "sozu_bytes_in", "sozu_bytes_out", "sozu_client_connect_per_source_bucket_167", "sozu_client_connections", "sozu_client_connections_max", "sozu_client_connections_percent", "sozu_epoll_time", "sozu_epoll_time_histogram", "sozu_event_loop_time", "sozu_event_loop_time_histogram", "sozu_h2_signal_writable_rearmed_default_answer", "sozu_http_404_errors", "sozu_http_active_requests", "sozu_http_e2e_http11", "sozu_http_failed_backend_matching", "sozu_http_requests", "sozu_http_status_404", "sozu_http_status_4xx", "sozu_http_x_request_id_generated", "sozu_listener_accepted_http", "sozu_listener_accepted_total", "sozu_process_uptime_seconds", "sozu_protocol_http", "sozu_request_time", "sozu_request_time_histogram", "sozu_server_live", "sozu_service_time", "sozu_service_time_histogram", "sozu_slab_accept_threshold_percent", "sozu_slab_capacity", "sozu_slab_entries", "sozu_slab_listener_entries", "sozu_slab_usage_percent"}
+[no_clusters]   main (5): {"sozu_config_cluster_added", "sozu_config_http_frontend_added", "sozu_configuration_backends", "sozu_configuration_clusters", "sozu_configuration_frontends"}
+[no_clusters]   cluster (0): {}
+[no_clusters]   backend (0): {}
+[traffic] after no_clusters query: 10/10 x 200
+[full] answered in 7.966172ms
+[full] clusters=0 backends=0 workers=0 json_bytes=296
+[full]   proxy (0): {}
+[full]   main (5): {"sozu_config_cluster_added", "sozu_config_http_frontend_added", "sozu_configuration_backends", "sozu_configuration_clusters", "sozu_configuration_frontends"}
+[full]   cluster (0): {}
+[full]   backend (0): {}
+[full] names cluster-labelled or proxy-level only in full: {}
+[traffic] after full query: 10/10 x 200
+[run] probe exit 0
+[run] processes 5 s after the probe:
+[run]     PID %CPU     ELAPSED COMMAND
+[run]    8937  0.2       00:06 sozu
+[run]    8940  0.5       00:06 12
+[run]    8941  0.5       00:06 15
+[run] log lines: 866; matching 'too large|on the channel': 0
+
+== Run 3
+[run] sozu 2.3.7 () max_command_buffer_size=40_960 command_buffer_size=16_384 PROBE_CLUSTERS=80 PROBE_REQUESTS=6 PROBE_FULL_QUERY=1
+[run] workers before: 9812 9813 
+[setup] programmed 80 clusters + 1 with a refusing backend
+[traffic] before queries: 480/480 x 200
+[traffic] unknown host -> Some("404"), refusing backend -> Some("503")
+[no_clusters] answered in 854.13µs
+[no_clusters] clusters=0 backends=0 workers=0 json_bytes=3348
+[no_clusters]   proxy (44): {"sozu_accept_queue_connections", "sozu_accept_queue_wait_time", "sozu_accept_queue_wait_time_histogram", "sozu_access_logs_count", "sozu_back_bytes_in", "sozu_back_bytes_out", "sozu_backend_connections", "sozu_backend_pool_miss", "sozu_backend_pool_size", "sozu_buffer_capacity", "sozu_buffer_in_use", "sozu_buffer_usage_percent", "sozu_bytes_in", "sozu_bytes_out", "sozu_client_connect_per_source_bucket_167", "sozu_client_connections", "sozu_client_connections_max", "sozu_client_connections_percent", "sozu_epoll_time", "sozu_epoll_time_histogram", "sozu_event_loop_time", "sozu_event_loop_time_histogram", "sozu_h2_signal_writable_rearmed_default_answer", "sozu_http_404_errors", "sozu_http_active_requests", "sozu_http_e2e_http11", "sozu_http_failed_backend_matching", "sozu_http_requests", "sozu_http_status_404", "sozu_http_status_4xx", "sozu_http_x_request_id_generated", "sozu_listener_accepted_http", "sozu_listener_accepted_total", "sozu_process_uptime_seconds", "sozu_protocol_http", "sozu_request_time", "sozu_request_time_histogram", "sozu_server_live", "sozu_service_time", "sozu_service_time_histogram", "sozu_slab_accept_threshold_percent", "sozu_slab_capacity", "sozu_slab_entries", "sozu_slab_usage_percent"}
+[no_clusters]   main (5): {"sozu_config_cluster_added", "sozu_config_http_frontend_added", "sozu_configuration_backends", "sozu_configuration_clusters", "sozu_configuration_frontends"}
+[no_clusters]   cluster (0): {}
+[no_clusters]   backend (0): {}
+[traffic] after no_clusters query: 10/10 x 200
+[full] answered in 2.977144ms
+[full] clusters=0 backends=0 workers=0 json_bytes=296
+[full]   proxy (0): {}
+[full]   main (5): {"sozu_config_cluster_added", "sozu_config_http_frontend_added", "sozu_configuration_backends", "sozu_configuration_clusters", "sozu_configuration_frontends"}
+[full]   cluster (0): {}
+[full]   backend (0): {}
+[full] names cluster-labelled or proxy-level only in full: {}
+[traffic] after full query: 10/10 x 200
+[run] probe exit 0
+[run] processes 5 s after the probe:
+[run]     PID %CPU     ELAPSED COMMAND
+[run]    9808  0.3       00:05 sozu
+[run]    9812  0.8       00:05 12
+[run]    9813  0.8       00:05 14
+[run] log lines: 866; matching 'too large|on the channel': 0

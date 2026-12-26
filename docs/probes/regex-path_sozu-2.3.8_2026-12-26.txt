@@ -1,0 +1,57 @@
+# REGEX_PATH rules, as the controller writes them, against local Sōzu 2.3.7 and 2.3.8, 2026-12-26
+# The questions the controller relies on: which targets a path-only prefix or exact rule takes, whether a rewritten
+# path and a redirect `Location` keep the request's query, and whether the rule can be removed. Same answers on both.
+# Sōzu: the 2.3.8 release binary, `sozu 2.3.8 () +jemallocator -crypto-ring +crypto-aws-lc-rs`, sha256
+#   f24460cfcf3c7bddd5750a27289b21f22f51baa3b562746810a03a63776f7090, run locally as `sozu start -c <dir>/config.toml` (no container),
+#   a fresh process and socket directory per run.
+# Control: the same run against a local 2.3.7 binary (`+crypto-ring`, sha256
+#   89f2e729cec8bd712ac977434c1c24e532897cec1f4b3b044ad697a43bfb02a5).
+# Config: deploy/sozu/config.toml (2 workers, worker_automatic_restart, connect_timeout 2, max_command_buffer_size
+#   1_638_400) with command_socket and pid_file_path moved under <dir> and the two static listeners moved: http
+#   0.0.0.0:8080 -> 0.0.0.0:28580, https 0.0.0.0:8443 -> 0.0.0.0:28543.
+# Probe: ad hoc, not in this repository: Sōzu's own CLI (`sozu frontend http add --path-regex-path`), then raw HTTP/1.1
+#   requests from Python, eight fresh connections per target (`xN`, N identical answers); the backend answers with the
+#   request line it read.
+
+== sozu 2.3.7 ()
+add prefix.test --path-regex-path ^/foo(?:[/?](?-u:.*))?$: Success: Successfully applied request to all workers
+add exact.test --path-regex-path ^/v1(?:\?(?-u:.*))?$: Success: Successfully applied request to all workers
+add rewrite.test --path-regex-path ^/foo(?:[/?](?-u:.*))?$ --rewrite-path /new: Success: Successfully applied request to all workers
+add redirect.test --path-regex-path ^/foo(?:[/?](?-u:.*))?$ --rewrite-path /new --redirect permanent: Success: Successfully applied request to all workers
+add root-rewrite.test --path-prefix / --rewrite-path /new: Success: Successfully applied request to all workers
+  prefix.test        GET /foo           -> 200 GET /foo HTTP/1.1 x8
+  prefix.test        GET /foo?a=1       -> 200 GET /foo?a=1 HTTP/1.1 x8
+  prefix.test        GET /foo/bar       -> 200 GET /foo/bar HTTP/1.1 x8
+  prefix.test        GET /foo/bar?a=1   -> 200 GET /foo/bar?a=1 HTTP/1.1 x8
+  prefix.test        GET /foobar        -> 404 x8
+  exact.test         GET /v1            -> 200 GET /v1 HTTP/1.1 x8
+  exact.test         GET /v1?a=1        -> 200 GET /v1?a=1 HTTP/1.1 x8
+  exact.test         GET /v1/           -> 404 x8
+  exact.test         GET /v1/x          -> 404 x8
+  rewrite.test       GET /foo?a=1       -> 200 GET /new?a=1 HTTP/1.1 x8
+  rewrite.test       GET /foo/x         -> 200 GET /new HTTP/1.1 x8
+  redirect.test      GET /foo?a=1       -> 301 Location: http://redirect.test/new?a=1 x8
+  root-rewrite.test  GET /z?a=1         -> 200 GET /new HTTP/1.1 x8
+remove prefix.test: Success: Successfully applied request to all workers
+  prefix.test        GET /foo           -> 404 x8
+== sozu 2.3.8 ()
+add prefix.test --path-regex-path ^/foo(?:[/?](?-u:.*))?$: Success: Successfully applied request to all workers
+add exact.test --path-regex-path ^/v1(?:\?(?-u:.*))?$: Success: Successfully applied request to all workers
+add rewrite.test --path-regex-path ^/foo(?:[/?](?-u:.*))?$ --rewrite-path /new: Success: Successfully applied request to all workers
+add redirect.test --path-regex-path ^/foo(?:[/?](?-u:.*))?$ --rewrite-path /new --redirect permanent: Success: Successfully applied request to all workers
+add root-rewrite.test --path-prefix / --rewrite-path /new: Success: Successfully applied request to all workers
+  prefix.test        GET /foo           -> 200 GET /foo HTTP/1.1 x8
+  prefix.test        GET /foo?a=1       -> 200 GET /foo?a=1 HTTP/1.1 x8
+  prefix.test        GET /foo/bar       -> 200 GET /foo/bar HTTP/1.1 x8
+  prefix.test        GET /foo/bar?a=1   -> 200 GET /foo/bar?a=1 HTTP/1.1 x8
+  prefix.test        GET /foobar        -> 404 x8
+  exact.test         GET /v1            -> 200 GET /v1 HTTP/1.1 x8
+  exact.test         GET /v1?a=1        -> 200 GET /v1?a=1 HTTP/1.1 x8
+  exact.test         GET /v1/           -> 404 x8
+  exact.test         GET /v1/x          -> 404 x8
+  rewrite.test       GET /foo?a=1       -> 200 GET /new?a=1 HTTP/1.1 x8
+  rewrite.test       GET /foo/x         -> 200 GET /new HTTP/1.1 x8
+  redirect.test      GET /foo?a=1       -> 301 Location: http://redirect.test/new?a=1 x8
+  root-rewrite.test  GET /z?a=1         -> 200 GET /new HTTP/1.1 x8
+remove prefix.test: Success: Successfully applied request to all workers
+  prefix.test        GET /foo           -> 404 x8
