@@ -74,11 +74,11 @@ use sozu_gw_gateway_api::gateway::{
     GatewayTlsFrontendPerPortTlsValidationMode as PerPortValidationMode,
 };
 use sozu_gw_gateway_api::httproute::{
-    HttpRouteRules, HttpRouteRulesFilters, HttpRouteRulesFiltersRequestRedirectPathType,
-    HttpRouteRulesFiltersRequestRedirectScheme, HttpRouteRulesFiltersType,
-    HttpRouteRulesFiltersUrlRewritePathType, HttpRouteRulesMatches, HttpRouteRulesMatchesHeaders,
-    HttpRouteRulesMatchesHeadersType, HttpRouteRulesMatchesMethod, HttpRouteRulesMatchesPath,
-    HttpRouteRulesMatchesPathType, HttpRouteRulesMatchesQueryParams,
+    HttpRouteRules, HttpRouteRulesBackendRefsFiltersType, HttpRouteRulesFilters,
+    HttpRouteRulesFiltersRequestRedirectPathType, HttpRouteRulesFiltersRequestRedirectScheme,
+    HttpRouteRulesFiltersType, HttpRouteRulesFiltersUrlRewritePathType, HttpRouteRulesMatches,
+    HttpRouteRulesMatchesHeaders, HttpRouteRulesMatchesHeadersType, HttpRouteRulesMatchesMethod,
+    HttpRouteRulesMatchesPath, HttpRouteRulesMatchesPathType, HttpRouteRulesMatchesQueryParams,
     HttpRouteRulesMatchesQueryParamsType, HttpRouteRulesRetry,
 };
 use sozu_gw_gateway_api::{Gateway, TcpRoute, UdpRoute};
@@ -224,9 +224,10 @@ pub struct RouteParentResult {
 /// honour, a `retry` it cannot honour (`backoff`, `attempts: 0`), a match
 /// Sōzu cannot serve (a refused header or GRPCRoute method match, a query
 /// match, a regular expression Sōzu cannot compile), or a value this build
-/// does not know. A GRPCRoute rule dropped while its backend cannot be served
-/// still has its matches answered `UNAVAILABLE`; one whose such match cannot
-/// be programmed takes every rule of its parent with it.
+/// does not know. A rule dropped while it carries an `ExtensionRef`, or a
+/// GRPCRoute one while its backend cannot be served, still has its matches
+/// answered `UNAVAILABLE`; one whose such match cannot be programmed takes
+/// every rule of its parent with it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DroppedRule {
     /// The rule's index in `spec.rules`.
@@ -1041,8 +1042,15 @@ pub(crate) fn build_gateway(
                                 &mut outcome.resolved_refs,
                                 &mut outcome.resolved_refs_reason,
                                 &mut outcome.dropped_rules,
+                                &mut outcome.refused,
                             );
                         }
+                        grpc::settle_parent(
+                            frontends,
+                            before,
+                            rules.iter().map(|rule| rule.name.clone()),
+                            outcome,
+                        );
                         frontends.len() > before
                     },
                 )
@@ -1099,7 +1107,12 @@ pub(crate) fn build_gateway(
                                 outcome,
                             );
                         }
-                        grpc::settle_parent(frontends, before, rules, outcome);
+                        grpc::settle_parent(
+                            frontends,
+                            before,
+                            rules.iter().map(|rule| rule.name.clone()),
+                            outcome,
+                        );
                         frontends.len() > before
                     },
                 )
@@ -1880,6 +1893,16 @@ fn fail_ref(resolved: &mut bool, reason: &mut &'static str, new_reason: &'static
 }
 
 /// Resolve one HTTPRoute rule into frontends on the candidate listeners.
+///
+/// A rule carrying an `ExtensionRef`, on itself or on any of its backendRefs,
+/// never forwards: the Gateway API says such a filter "MUST NOT be skipped"
+/// when it cannot be resolved and that its requests "MUST receive a HTTP
+/// error response". Its matches are answered `503` from the backend-less
+/// cluster, as a GRPCRoute rule nothing can serve is
+/// ([`grpc::UNAVAILABLE_CLUSTER`]), whatever else takes the rule out: dropping
+/// them would hand their requests to a broader rule. For the same reason one
+/// that cannot be programmed at all sets `refused`, which takes the whole
+/// parent ([`grpc::settle_parent`]).
 #[allow(clippy::too_many_arguments)]
 fn attach_rule(
     inputs: &Inputs,
@@ -1898,6 +1921,7 @@ fn attach_rule(
     resolved_refs: &mut bool,
     resolved_refs_reason: &mut &'static str,
     dropped: &mut Vec<DroppedRule>,
+    refused: &mut bool,
 ) {
     // backendRefs: exactly one Service backend (Sōzu cannot weight-split).
     let refs: Vec<_> = rule.backend_refs.iter().flatten().collect();
@@ -1943,13 +1967,26 @@ fn attach_rule(
         keeps_query_on_rewrite(rule),
         problems,
     );
+    let extension_ref = rule
+        .filters
+        .iter()
+        .flatten()
+        .any(|f| matches!(f.r#type, HttpRouteRulesFiltersType::ExtensionRef))
+        || refs
+            .iter()
+            .flat_map(|br| br.filters.iter().flatten())
+            .any(|f| matches!(f.r#type, HttpRouteRulesBackendRefsFiltersType::ExtensionRef));
+    if extension_ref {
+        fail_ref(resolved_refs, resolved_refs_reason, "InvalidKind");
+    }
     // `rule.retry` (v1.7.0). What Sōzu cannot do either takes the rule out,
     // where serving it would contradict the field, or is reported and dropped
     // like a timeout below (`retry_gaps`). A skipped rule reports only what
     // skipped it: "the rule routes without it" would be false of the rest.
     // A rule that forwards nothing (a redirect Sōzu answers before choosing
-    // a backend, or no backendRef at all) never retries.
-    let forwards = filters.redirect.is_none()
+    // a backend, no backendRef at all, or an `ExtensionRef`) never retries.
+    let forwards = !extension_ref
+        && filters.redirect.is_none()
         && rule
             .backend_refs
             .as_ref()
@@ -1969,8 +2006,9 @@ fn attach_rule(
     // beside the filter included, is reported too. The rule's backendRefs
     // are still checked below, so that `ResolvedRefs` says what they resolve
     // to whatever happens to the filters ("In all cases", v1.7.0
-    // `httproute_types.go:1855-1858`); nothing is programmed.
-    let unprogrammable = unprogrammable || unreadable;
+    // `httproute_types.go:1855-1858`); nothing is programmed, but for the
+    // error answer of an `ExtensionRef`.
+    let mut unprogrammable = unprogrammable || unreadable;
     let reported: Vec<Problem> = if unprogrammable {
         let reasons = problems[filter_problems..].to_vec();
         let rejecting = gaps.into_iter().filter(|gap| gap.rejects_route());
@@ -1995,9 +2033,14 @@ fn attach_rule(
             .collect();
         if skip {
             drop_whole_rule(rule_index, rule, reported, false, problems, dropped);
-            return;
+            if !extension_ref {
+                return;
+            }
+            unprogrammable = true;
+            Vec::new()
+        } else {
+            reported
         }
-        reported
     };
 
     // Reduce the rule's matches to (path, method, header matches) triples. No
@@ -2008,10 +2051,11 @@ fn attach_rule(
     // or creating that Service would flip the route's `Accepted` and its
     // listeners' `attachedRoutes` without the route changing. A rule dropped
     // whole for its filters is listed once, its unknown match values
-    // included (`drop_whole_rule`), so its matches are not reduced.
+    // included (`drop_whole_rule`), so its matches are not reduced, unless
+    // an `ExtensionRef` has them answered all the same.
     let mut route_matches: Vec<RouteMatch> = Vec::new();
     match rule.matches.as_ref() {
-        _ if unprogrammable => {}
+        _ if unprogrammable && !extension_ref => {}
         None => route_matches.push(RouteMatch::root()),
         Some(ms) if ms.is_empty() => route_matches.push(RouteMatch::root()),
         Some(ms) => {
@@ -2025,6 +2069,9 @@ fn attach_rule(
             // Warning Event on the route, and the match is listed in
             // `PartiallyInvalid` (an unknown value rejects the route
             // instead); a rule left with no match at all is a dropped rule.
+            // On a rule with an `ExtensionRef`, skipping the match would
+            // leave its requests to a broader one, without the filter: the
+            // parent is refused instead.
             let mut refused_matches = Vec::new();
             let mut refusals = Vec::new();
             let mut unknown_value = false;
@@ -2040,13 +2087,23 @@ fn attach_rule(
                         problem
                     }
                 };
+                let problem = if extension_ref {
+                    *refused = true;
+                    Problem::UnavailableMatchRefused {
+                        cause: grpc::EXTENSION_REF_CAUSE,
+                        refusal: grpc::refused_match(&problem),
+                    }
+                } else {
+                    problem
+                };
                 if !problems.contains(&problem) {
                     problems.push(problem.clone());
                 }
                 refused_matches.push(match_index);
                 refusals.push(problem);
             }
-            if !refused_matches.is_empty() {
+            // A rule already dropped whole is listed once.
+            if !refused_matches.is_empty() && !unprogrammable {
                 dropped.push(DroppedRule {
                     index: rule_index,
                     name: rule.name.clone(),
@@ -2060,8 +2117,9 @@ fn attach_rule(
 
     // What the rule is served without is told only for a rule that is still
     // served: one whose every match was refused is a dropped rule, listed in
-    // `PartiallyInvalid`, which "routes without it" would contradict.
-    if !route_matches.is_empty() {
+    // `PartiallyInvalid`, which "routes without it" would contradict. So
+    // would the error answer of an `ExtensionRef`.
+    if !route_matches.is_empty() && !extension_ref {
         for problem in reported {
             if !problems.contains(&problem) {
                 problems.push(problem);
@@ -2098,7 +2156,10 @@ fn attach_rule(
                 service: "<none>".to_string(),
             });
             fail_ref(resolved_refs, resolved_refs_reason, "BackendNotFound");
-            return;
+            if !extension_ref {
+                return;
+            }
+            None
         }
     } else {
         let refs: Vec<BackendRefView> = refs
@@ -2113,10 +2174,11 @@ fn attach_rule(
                 has_filters: br.filters.as_ref().is_some_and(|f| !f.is_empty()),
             })
             .collect();
-        // A rule refused for its filters programs nothing, so its Service
-        // gets no cluster: the backendRef is only looked up, for the status,
-        // and recorded nowhere, since nothing of the rule reads its pods.
-        if unprogrammable {
+        // A rule refused for its filters programs nothing, and one with an
+        // `ExtensionRef` never forwards, so its Service gets no cluster: the
+        // backendRef is only looked up, for the status, and recorded nowhere,
+        // since nothing of the rule reads its pods.
+        if unprogrammable || extension_ref {
             rule_backend_servable(
                 inputs,
                 index,
@@ -2128,25 +2190,52 @@ fn attach_rule(
                 resolved_refs,
                 resolved_refs_reason,
             );
+            if !extension_ref {
+                return;
+            }
+            None
+        } else {
+            let Some(cluster_id) = resolve_rule_backend(
+                inputs,
+                index,
+                clusters,
+                backends,
+                referenced,
+                RouteKind::HttpRoute,
+                route_ns,
+                &refs,
+                problems,
+                resolved_refs,
+                resolved_refs_reason,
+            ) else {
+                return;
+            };
+            Some(cluster_id)
+        }
+    };
+    if extension_ref {
+        if route_matches.is_empty() {
             return;
         }
-        let Some(cluster_id) = resolve_rule_backend(
-            inputs,
-            index,
-            clusters,
-            backends,
-            referenced,
-            RouteKind::HttpRoute,
-            route_ns,
-            &refs,
+        let cause = grpc::EXTENSION_REF_CAUSE;
+        let problem = Problem::AnsweredUnavailable { cause };
+        if !problems.contains(&problem) {
+            problems.push(problem);
+        }
+        // None of the rule's filters: a redirect among them would answer in
+        // place of the error.
+        emit_frontends(
+            frontends,
+            candidates,
+            &route_matches,
+            Some(&grpc::unavailable_cluster(clusters)),
+            Some(cause),
+            &ir::FrontendFilters::default(),
+            source,
             problems,
-            resolved_refs,
-            resolved_refs_reason,
-        ) else {
-            return;
-        };
-        Some(cluster_id)
-    };
+        );
+        return;
+    }
     // A refused rule with no backendRef, a redirect rule: nothing to check.
     if unprogrammable {
         return;
@@ -2459,7 +2548,7 @@ impl RouteMatch {
 /// Emit one frontend per (match, programmed candidate listener, hostname
 /// served there) of an HTTP-family rule. A hostname Sōzu cannot parse is
 /// reported and left out; the rest of the rule still programs. `unavailable`
-/// is why a GRPCRoute rule is answered `UNAVAILABLE`
+/// is why the rule is answered `UNAVAILABLE`
 /// ([`SourcedFrontend::unavailable`]).
 #[allow(clippy::too_many_arguments)]
 fn emit_frontends(
@@ -3376,7 +3465,9 @@ fn shown_backend_ref(name: &str) -> std::borrow::Cow<'_, str> {
 /// [`keeps_query_on_rewrite`]). Unsupported filters/sub-fields (incl. a
 /// URLRewrite `ReplacePrefixMatch`) are reported, and so are the combinations
 /// Sōzu cannot serve as asked: a RequestRedirect beside a URLRewrite or beside
-/// a ResponseHeaderModifier.
+/// a ResponseHeaderModifier. An `ExtensionRef` is only reported here: both
+/// route kinds look for it themselves, on every backendRef, and answer the
+/// rule's matches with an error.
 ///
 /// `backend_ref` carries the name and the filters of the rule's single
 /// backendRef. They run after the rule's and are checked like them, the pair
