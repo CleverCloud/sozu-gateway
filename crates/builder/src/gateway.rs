@@ -221,12 +221,14 @@ pub struct RouteParentResult {
 
 /// One HTTPRoute or GRPCRoute rule, or some of its matches, that the builder
 /// did not program because of what the rule asks for: a filter it cannot
-/// honour, a `retry` it cannot honour (`backoff`, `attempts: 0`), a match
-/// Sōzu cannot serve (a refused header or GRPCRoute method match, a query
-/// match, a regular expression Sōzu cannot compile), or a value this build
-/// does not know. A GRPCRoute rule dropped while its backend cannot be served
-/// still has its matches answered `UNAVAILABLE`; one whose such match cannot
-/// be programmed takes every rule of its parent with it.
+/// honour, header edits past the route's budget
+/// ([`Problem::HeaderEditBudgetExceeded`]), a `retry` it cannot honour
+/// (`backoff`, `attempts: 0`), a match Sōzu cannot serve (a refused header or
+/// GRPCRoute method match, a query match, a regular expression Sōzu cannot
+/// compile), or a value this build does not know. A GRPCRoute rule dropped
+/// while its backend cannot be served still has its matches answered
+/// `UNAVAILABLE`; one whose such match cannot be programmed takes every rule
+/// of its parent with it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DroppedRule {
     /// The rule's index in `spec.rules`.
@@ -1013,6 +1015,7 @@ pub(crate) fn build_gateway(
                         .collect(),
                     rule_count: rules.len(),
                 };
+                let mut budget = HeaderEditBudget::new(cfg.max_route_header_edit_bytes);
                 attach_http_family_route(
                     &view,
                     index,
@@ -1037,6 +1040,7 @@ pub(crate) fn build_gateway(
                                 rule,
                                 source,
                                 &cfg.sozu_request_headers,
+                                &mut budget,
                                 &mut outcome.problems,
                                 &mut outcome.resolved_refs,
                                 &mut outcome.resolved_refs_reason,
@@ -1072,6 +1076,7 @@ pub(crate) fn build_gateway(
                         .collect(),
                     rule_count: rules.len(),
                 };
+                let mut budget = HeaderEditBudget::new(cfg.max_route_header_edit_bytes);
                 attach_http_family_route(
                     &view,
                     index,
@@ -1096,6 +1101,7 @@ pub(crate) fn build_gateway(
                                 rule,
                                 source,
                                 &cfg.sozu_request_headers,
+                                &mut budget,
                                 outcome,
                             );
                         }
@@ -1894,6 +1900,7 @@ fn attach_rule(
     rule: &sozu_gw_gateway_api::httproute::HttpRouteRules,
     source: &FrontendSource,
     sozu_headers: &SozuRequestHeaders,
+    budget: &mut HeaderEditBudget,
     problems: &mut Vec<Problem>,
     resolved_refs: &mut bool,
     resolved_refs_reason: &mut &'static str,
@@ -1960,6 +1967,19 @@ fn attach_rule(
         .map(|retry| retry_gaps(retry, forwards))
         .unwrap_or_default();
 
+    // Header edits past what the route's frontends may carry in total refuse
+    // the rule as an edit Sōzu cannot hold would. Weighed against what the
+    // rule asks for alone, before its matches and its backend are looked at,
+    // and not for a rule already out, which programs nothing.
+    let mut over_budget = false;
+    if !unprogrammable && !unreadable && !gaps.iter().any(|gap| gap.skips_rule()) {
+        let matches = rule.matches.as_ref().map_or(0, Vec::len);
+        if let Err(problem) = budget.charge(rule_index, matches, &filters, candidates) {
+            problems.push(problem);
+            over_budget = true;
+        }
+    }
+
     // A filter we cannot honour takes the whole rule out: the alternative is
     // serving a response the author never asked for. The gap must show in the
     // status too, not only in the problem list, so the route never reads
@@ -1970,7 +1990,7 @@ fn attach_rule(
     // are still checked below, so that `ResolvedRefs` says what they resolve
     // to whatever happens to the filters ("In all cases", v1.7.0
     // `httproute_types.go:1855-1858`); nothing is programmed.
-    let unprogrammable = unprogrammable || unreadable;
+    let unprogrammable = unprogrammable || unreadable || over_budget;
     let reported: Vec<Problem> = if unprogrammable {
         let reasons = problems[filter_problems..].to_vec();
         let rejecting = gaps.into_iter().filter(|gap| gap.rejects_route());
@@ -2432,6 +2452,81 @@ fn rule_backend_servable(
             fail_ref(resolved_refs, resolved_refs_reason, "BackendNotFound");
             false
         }
+    }
+}
+
+/// What the frontends of one HTTPRoute or GRPCRoute may carry in header edits
+/// ([`BuildConfig::max_route_header_edit_bytes`]), over all its parents.
+///
+/// The IR shares a rule's edits between its frontends, but Sōzu is sent them
+/// on each: the main process and every worker keep a copy per frontend, and
+/// the persisted shadow spells one out. A route sets both factors, the text
+/// of its filters and the matches, hostnames and listeners it is multiplied
+/// by, so their product is bounded here and the rule that would exceed it is
+/// refused whole, never served with part of its edits. Rules are weighed in
+/// order, so which one is refused depends on the route and the listeners it
+/// attaches to alone.
+struct HeaderEditBudget {
+    /// `0` for no bound.
+    limit: usize,
+    used: usize,
+    /// The `(rule, listener address, HTTPS, hostname)` already charged. Two
+    /// parents reaching one address with one hostname emit the same
+    /// frontends, which Sōzu holds once.
+    charged: BTreeSet<(usize, SocketAddr, bool, String)>,
+}
+
+impl HeaderEditBudget {
+    fn new(limit: usize) -> Self {
+        HeaderEditBudget {
+            limit,
+            used: 0,
+            charged: BTreeSet::new(),
+        }
+    }
+
+    /// Charge the rule at `rule_index` for its frontends on `candidates`:
+    /// one per match (`matches`, a rule without any matching everything) and
+    /// hostname on each programmed listener, less those another parent paid
+    /// for. Matches are counted as written, a refused or repeated one
+    /// included, so the verdict does not wait for the backend or follow what
+    /// else is refused. `Err`, and nothing charged, when they do not fit.
+    fn charge(
+        &mut self,
+        rule_index: usize,
+        matches: usize,
+        filters: &ir::FrontendFilters,
+        candidates: &[(&ListenerInfo, Vec<String>)],
+    ) -> Result<(), Problem> {
+        let bytes = crate::header_edit_bytes(filters);
+        if self.limit == 0 || bytes == 0 {
+            return Ok(());
+        }
+        let fresh: BTreeSet<(usize, SocketAddr, bool, String)> = candidates
+            .iter()
+            .filter(|(l, _)| l.programmed)
+            .filter_map(|(l, hosts)| Some((l.bind?, l.protocol?, hosts)))
+            .flat_map(|(bind, protocol, hosts)| {
+                let tls = protocol == ListenerProtocol::Https;
+                hosts
+                    .iter()
+                    .map(move |hostname| (rule_index, bind, tls, hostname.clone()))
+            })
+            .filter(|frontend| !self.charged.contains(frontend))
+            .collect();
+        let frontends = fresh.len().saturating_mul(matches.max(1));
+        let used = self.used.saturating_add(bytes.saturating_mul(frontends));
+        if used > self.limit {
+            return Err(Problem::HeaderEditBudgetExceeded {
+                bytes,
+                frontends,
+                used: self.used,
+                limit: self.limit,
+            });
+        }
+        self.used = used;
+        self.charged.extend(fresh);
+        Ok(())
     }
 }
 
@@ -3393,6 +3488,7 @@ fn parse_filters(
     problems: &mut Vec<Problem>,
 ) -> ParsedFilters {
     let mut ff = ir::FrontendFilters::default();
+    let mut header_mods: Vec<ir::HeaderMod> = Vec::new();
     let mut unprogrammable = false;
     let mut unknown_value = false;
     let backend_name = backend_ref.map(|(name, _)| name);
@@ -3491,7 +3587,7 @@ fn parse_filters(
                     // the backend then gets, as a lone one leaves it the
                     // client's.
                     drop_overwritten_values(
-                        &mut ff.header_mods,
+                        &mut header_mods,
                         ir::HeaderTarget::Request,
                         m.set.iter().flatten().map(|s| s.name.as_str()).chain(
                             m.remove
@@ -3503,7 +3599,7 @@ fn parse_filters(
                     );
                     for s in m.set.iter().flatten() {
                         unprogrammable |= !push_header_value(
-                            &mut ff.header_mods,
+                            &mut header_mods,
                             ir::HeaderTarget::Request,
                             &s.name,
                             &s.value,
@@ -3513,7 +3609,7 @@ fn parse_filters(
                     }
                     for a in m.add.iter().flatten() {
                         unprogrammable |= !push_header_value(
-                            &mut ff.header_mods,
+                            &mut header_mods,
                             ir::HeaderTarget::Request,
                             &a.name,
                             &a.value,
@@ -3523,7 +3619,7 @@ fn parse_filters(
                     }
                     for r in m.remove.iter().flatten() {
                         unprogrammable |= !push_header_removal(
-                            &mut ff.header_mods,
+                            &mut header_mods,
                             ir::HeaderTarget::Request,
                             r,
                             problems,
@@ -3534,7 +3630,7 @@ fn parse_filters(
             HttpRouteRulesFiltersType::ResponseHeaderModifier => {
                 if let Some(m) = &filter.response_header_modifier {
                     drop_overwritten_values(
-                        &mut ff.header_mods,
+                        &mut header_mods,
                         ir::HeaderTarget::Response,
                         m.set
                             .iter()
@@ -3544,7 +3640,7 @@ fn parse_filters(
                     );
                     for s in m.set.iter().flatten() {
                         unprogrammable |= !push_header_value(
-                            &mut ff.header_mods,
+                            &mut header_mods,
                             ir::HeaderTarget::Response,
                             &s.name,
                             &s.value,
@@ -3554,7 +3650,7 @@ fn parse_filters(
                     }
                     for a in m.add.iter().flatten() {
                         unprogrammable |= !push_header_value(
-                            &mut ff.header_mods,
+                            &mut header_mods,
                             ir::HeaderTarget::Response,
                             &a.name,
                             &a.value,
@@ -3564,7 +3660,7 @@ fn parse_filters(
                     }
                     for r in m.remove.iter().flatten() {
                         unprogrammable |= !push_header_removal(
-                            &mut ff.header_mods,
+                            &mut header_mods,
                             ir::HeaderTarget::Response,
                             r,
                             problems,
@@ -4034,6 +4130,7 @@ fn parse_filters(
         unprogrammable = true;
     }
     problems.extend(pair_problems);
+    ff.header_mods = header_mods.into();
     ParsedFilters {
         filters: ff,
         unprogrammable,

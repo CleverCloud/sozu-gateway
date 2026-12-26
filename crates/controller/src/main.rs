@@ -39,6 +39,7 @@ use tracing_subscriber::EnvFilter;
 use sozu_gw_agent::SozuAgentHandle;
 use sozu_gw_builder::{
     build, BuildConfig, ExposedPort, HealthCheckDefault, Inputs, SozuRequestHeaders,
+    DEFAULT_MAX_ROUTE_HEADER_EDIT_BYTES,
 };
 use sozu_gw_gateway_api::{
     BackendTlsPolicy, Gateway, GatewayClass, GrpcRoute, HttpRoute, ListenerSet, ReferenceGrant,
@@ -310,6 +311,19 @@ struct Args {
         action = clap::ArgAction::Set
     )]
     sozu_h2c_prior_knowledge: bool,
+    /// The most bytes of header edits (`RequestHeaderModifier` and
+    /// `ResponseHeaderModifier`) the Sōzu frontends of one HTTPRoute or
+    /// GRPCRoute may carry in all: each rule's edits, counted once per match,
+    /// hostname and listener it is served on, since Sōzu's main process and
+    /// each of its workers keep them on every frontend. The rule that would
+    /// exceed it is dropped and reported (`HeaderEditBudgetExceeded`). `0`
+    /// is no bound.
+    #[arg(
+        long,
+        env = "SOZU_GW_MAX_ROUTE_HEADER_EDIT_BYTES",
+        default_value_t = DEFAULT_MAX_ROUTE_HEADER_EDIT_BYTES
+    )]
+    max_route_header_edit_bytes: usize,
 }
 
 /// `--default-health-check`.
@@ -1164,6 +1178,7 @@ async fn reconcile(
         health_check: health_check_default(args),
         sozu_request_headers: sozu_request_headers(args),
         h2c_prior_knowledge: args.sozu_h2c_prior_knowledge,
+        max_route_header_edit_bytes: args.max_route_header_edit_bytes,
     };
     let policy_status_ready = policy_status_ready(&stores.config_maps);
     // The stores hand out `Arc`s to the cached objects; the builder borrows
@@ -2198,6 +2213,33 @@ mod tests {
         assert_eq!(
             arg.get_env(),
             Some(std::ffi::OsStr::new("SOZU_GW_SOZU_H2C_PRIOR_KNOWLEDGE"))
+        );
+    }
+
+    /// The bound on a route's header edits holds unless told otherwise, `0`
+    /// parses as the opt-out, under the variable the chart renders.
+    #[test]
+    fn the_route_header_edit_budget_is_on_by_default() {
+        use clap::CommandFactory;
+
+        let parse = |argv: &[&str]| {
+            Args::try_parse_from(argv)
+                .unwrap()
+                .max_route_header_edit_bytes
+        };
+        assert_eq!(parse(&["controller"]), DEFAULT_MAX_ROUTE_HEADER_EDIT_BYTES);
+        assert_eq!(
+            parse(&["controller", "--max-route-header-edit-bytes", "0"]),
+            0
+        );
+        let command = Args::command();
+        let arg = command
+            .get_arguments()
+            .find(|a| a.get_id() == "max_route_header_edit_bytes")
+            .expect("the max_route_header_edit_bytes argument exists");
+        assert_eq!(
+            arg.get_env(),
+            Some(std::ffi::OsStr::new("SOZU_GW_MAX_ROUTE_HEADER_EDIT_BYTES"))
         );
     }
 

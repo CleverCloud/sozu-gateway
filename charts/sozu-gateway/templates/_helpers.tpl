@@ -577,6 +577,30 @@ binary's default applies. `hasKey` on nil is a template error, hence the
 {{- if and (hasKey $controller "watchTimeoutSecs") (not (kindIs "invalid" $controller.watchTimeoutSecs)) -}}true{{- else -}}false{{- end -}}
 {{- end -}}
 
+{{/*
+The controller's `SOZU_GW_MAX_ROUTE_HEADER_EDIT_BYTES`, from
+`controller.maxRouteHeaderEditBytes`. Presence, not truthiness: `0` is the
+opt-out and must reach the binary, whose own default applies to an absent or
+null key (what `helm upgrade --reuse-values` from a release predating it
+replays). Through `int64`, because a number read from a values file is a float
+that would print as `1.6777216e+07`, and checked on the raw value: coerced, a
+string such as "16Mi" would become 0 and lift the bound without a word.
+*/}}
+{{- define "sozu-gateway.routeHeaderEditEnv" -}}
+{{- $controller := .Values.controller | default dict -}}
+{{- $value := get $controller "maxRouteHeaderEditBytes" -}}
+{{- if and (hasKey $controller "maxRouteHeaderEditBytes") (not (kindIs "invalid" $value)) -}}
+  {{- if not (or (kindIs "int" $value) (kindIs "int64" $value) (kindIs "float64" $value)) -}}
+    {{- fail (printf "controller.maxRouteHeaderEditBytes must be a whole number of bytes, got %v (%s)" $value (kindOf $value)) -}}
+  {{- end -}}
+  {{- if or (ne (float64 $value) (float64 (int64 $value))) (lt (int64 $value) 0) -}}
+    {{- fail (printf "controller.maxRouteHeaderEditBytes must be a whole number of bytes, 0 for no bound, got %v" $value) -}}
+  {{- end -}}
+- name: SOZU_GW_MAX_ROUTE_HEADER_EDIT_BYTES
+  value: {{ int64 $value | quote }}
+{{- end -}}
+{{- end -}}
+
 {{/* Automatic provisioning is opt-in so an upgrade does not move existing
      Gateway addresses. Old unreleased static entries must not disappear silently. */}}
 {{- define "sozu-gateway.gatewayProvisioningEnabled" -}}

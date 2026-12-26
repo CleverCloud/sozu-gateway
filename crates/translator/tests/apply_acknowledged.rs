@@ -576,14 +576,12 @@ fn layer4_move() -> Case {
 fn mixed() -> Case {
     let previous = applied();
     let mut desired = without_cluster(&previous, "y");
-    desired.frontends[0]
-        .filters
-        .header_mods
-        .push(ir::HeaderMod {
-            on: ir::HeaderTarget::Response,
-            key: "x-served-by".to_string(),
-            value: Some("sozu".to_string()),
-        });
+    desired.frontends[0].filters.header_mods = [ir::HeaderMod {
+        on: ir::HeaderTarget::Response,
+        key: "x-served-by".to_string(),
+        value: Some("sozu".to_string()),
+    }]
+    .into();
     desired.clusters.push(cluster("w"));
     desired.backends.push(backend("w", "10.0.4.1:80"));
     desired.backends[0] = backend("x", "10.0.0.9:80");

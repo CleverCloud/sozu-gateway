@@ -557,7 +557,8 @@ controller's is carried through as read), a problem list sharing it so each prob
 characters, and the whole status patch with it, and a tenant sets the length of some diagnostics.
 **A route is accepted as soon as one of its rules is implemented** (the Gateway API's rule): an
 HTTPRoute rule, or match, refused for what it asks for (a filter that cannot be honoured, whether
-on the rule or on its only backendRef; a `retry` with `attempts: 0`; a query or refused header
+on the rule or on its only backendRef; header edits past the route's budget,
+`max_route_header_edit_bytes`; a `retry` with `attempts: 0`; a query or refused header
 match; a regex Sōzu cannot compile) is a builder `DroppedRule`, written as
 `PartiallyInvalid: True` / `UnsupportedValue` (message starting
 "Dropped Rule", bounded per rule shown) beside `Accepted: True`, and the route counts toward

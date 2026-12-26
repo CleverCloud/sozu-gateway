@@ -6717,8 +6717,8 @@ mod header_modifiers {
                     parent.problems
                 );
                 assert!(
-                    out.ir.frontends.iter().any(|f| f.filters.header_mods
-                        == vec![ir::HeaderMod {
+                    out.ir.frontends.iter().any(|f| f.filters.header_mods[..]
+                        == [ir::HeaderMod {
                             on,
                             key: name.to_string(),
                             value: None,
@@ -6879,7 +6879,12 @@ mod header_modifiers {
             .unwrap();
         // This is the former shadow representation of Gateway set: an append
         // without the preceding deletion. No new IR fields are needed to fix it.
-        frontend.filters.header_mods.retain(|m| m.value.is_some());
+        let header_mods = &mut frontend.filters.header_mods;
+        *header_mods = header_mods
+            .iter()
+            .filter(|m| m.value.is_some())
+            .cloned()
+            .collect();
         let previous: ir::Ir =
             serde_json::from_str(&serde_json::to_string(&previous).unwrap()).unwrap();
         let requests = reconcile(&previous, &desired).unwrap();

@@ -86,6 +86,24 @@ controller:
   sozuProbeSecs: 2
   healthPort: 8081        # /healthz (liveness) + /readyz (readiness: Sōzu programmed)
 
+  # The most bytes of header edits (RequestHeaderModifier and
+  # ResponseHeaderModifier filters) the Sōzu frontends of one HTTPRoute or
+  # GRPCRoute may carry in all. A rule is one frontend per match, hostname and
+  # listener, and Sōzu's main process and each worker keep the edits on every
+  # one, so an object of a few hundred kB can otherwise take gigabytes of
+  # memory in every gateway Pod. Each edit counts its name, its value and 64
+  # bytes; a `set` is two edits. The rule that would exceed the budget is
+  # dropped and reported (`HeaderEditBudgetExceeded`), the route's others are
+  # served; the copies the controller makes of a route to rank it above header
+  # matches may carry as much again.
+  #
+  # 16777216 (16 MiB), also the controller's own default when the key is
+  # absent, is 8 kB of edits on each of the 2048 frontends (128 matches x 16
+  # hostnames) one route can have on one listener. It is per route: size
+  # `resources` for the routes you admit. A plain number of bytes; 0 removes
+  # the bound.
+  maxRouteHeaderEditBytes: 16777216
+
   # How long a watch may be silently dead before the client gives up and
   # re-lists. A replaced control plane leaves the connection open and silent
   # rather than closing it: no error, no event, and the reflector freezes while
