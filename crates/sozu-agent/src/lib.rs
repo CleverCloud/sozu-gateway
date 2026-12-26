@@ -2440,7 +2440,7 @@ mod tests {
         });
 
         let mut agent = SozuAgent::new(path.to_str().expect("utf-8 path"));
-        // Short deadlines so the test is fast (defaults are 30s).
+        // Short deadlines so the test is fast (defaults are 20s).
         agent.write_timeout = Duration::from_millis(100);
         agent.read_timeout = Duration::from_millis(100);
 
@@ -2504,7 +2504,7 @@ mod tests {
         );
 
         let mut agent = SozuAgent::new(path.to_str().expect("utf-8 path"));
-        // Short deadlines so the test is fast (defaults are 30s).
+        // Short deadlines so the test is fast (defaults are 20s).
         agent.write_timeout = Duration::from_millis(100);
         agent.read_timeout = Duration::from_millis(100);
 

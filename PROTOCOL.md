@@ -3,13 +3,13 @@
 **Source of truth for the Translator and `sozu-agent`.** Everything here is taken
 verbatim from the real crate source and **confirmed against a live Sōzu 2.1.0**
 with the probe in [`crates/sozu-agent/examples/probe.rs`](crates/sozu-agent/examples/probe.rs).
-If this document and the scoping prompt disagree, this document wins.
+If this document and the code disagree, that is a bug to file.
 
 - **Crate**: `sozu-command-lib` **2.3.7** (pinned). License **LGPL-3.0**.
   Edition 2024, `rust-version = 1.95.0`. protobuf via **prost 0.14**. It redacts sensitive
-  `Debug` and error output (since 2.2.1). Its `command.proto` only *adds* to 2.2.1's — new
-  fields, verbs and a path rule kind we leave unset, §4, but for the header predicates of §14 — so every message
-  without a header match is encoded as before.
+  `Debug` and error output (since 2.2.1). Its `command.proto` only *adds* to 2.2.1's. Of those
+  additions we send the `REGEX_PATH` path rule kind (§4), the header predicates of §14 and the
+  `mode` and `port` of a health check; every other message is encoded as before.
 - **Data plane**: Sōzu **2.3.7** (`clevercloud/sozu:2.3.7`; binary is **musl** → run via Docker).
   The dated 2.1.0/2.2.0/2.2.1 observations below retain their original versions; what 2.3
   changed in the state semantics we rely on is in §3, §6, §7 and §9, and
@@ -41,8 +41,22 @@ the framing — **we never reimplement it**.
   - `channel.write_message(&Tx)?` / `channel.read_message() -> Result<Rx, ChannelError>`.
   - `Tx`/`Rx` must be `prost::Message + Default + Debug`.
 - Buffer sizing: `command_buffer_size` / `max_command_buffer_size` in `config.toml`
-  bound the *server* side; the client picks its own `from_path` sizes. We use 1 MiB /
-  16 MiB (cert PEMs are small, but headroom is cheap).
+  bound the *server* side; the client picks its own sizes, 1 MiB / 16 MiB in `sozu-agent`.
+  **The server's maximum is the ceiling that counts**, 1,638,400 bytes in the chart and in
+  `deploy/sozu/config.toml`: it applies to each frame, length prefix included, and the client's
+  16 MiB does not raise it. Measured on a local 2.3.7: a 1,638,400-byte frame is read; at 1,638,401
+  bytes Sōzu closes the connection without an answer (it logs "peer declared a …-byte frame, above
+  this end's …-byte ceiling"), and the client sees a reset or a broken pipe. `sozu-agent` takes
+  that for a lost connection: it reconnects, sends the request once more, then fails the batch with
+  a channel error, and a retry ends the same way as long as the request is that large. The main
+  process also wraps a request in a `WorkerRequest` to relay it, so one within a few bytes of the
+  ceiling is read and then refused, "N: could not queue the request on worker N". That refusal is
+  not harmless: Sōzu then kills and restarts every worker, again each time the request is sent
+  (measured on 2.3.7 with two workers; at 1,638,385 bytes the request still applied). Each
+  request of a batch is its own frame, so what counts is the largest request, not the batch: in
+  practice a certificate, sized by its PEMs and its list of names. A reply is held to the same
+  ceiling, which is why the metrics scrape sends `no_clusters` by default
+  ([UPGRADING](docs/UPGRADING.md)).
 
 ### ✅ Transport type — RESOLVED by probe
 
@@ -75,7 +89,7 @@ prost `map<…>` fields become **`BTreeMap`** (deterministic). Every message der
 
 ---
 
-## 3. `RequestType` variants used in Phase 1
+## 3. `RequestType` variants used
 
 Rust variant names (PascalCase; proto field names are snake_case):
 
@@ -94,9 +108,11 @@ Rust variant names (PascalCase; proto field names are snake_case):
 | `AddCertificate(AddCertificate)` | | load Secret cert onto :443 listener |
 | `ReplaceCertificate(ReplaceCertificate)` | | atomic cert rotation |
 | `RemoveCertificate(RemoveCertificate)` | by fingerprint | |
-| `LoadState(String)` / `SaveState(String)` | path | bootstrap/persist (optional) |
+| `LoadState(String)` / `SaveState(String)` | path | not sent by the controller, which persists its own shadow (§9) |
 | `ListFrontends(FrontendFilters)` / `QueryClusterById(String)` | | verification/queries |
-| `AddHttpListener`/`AddHttpsListener`/`ActivateListener` | | **not needed** when listeners are static in `config.toml` (see §8) |
+| `AddHttpListener`/`AddHttpsListener` | | not sent: these listeners are static in `config.toml` (see §8) |
+| `AddTcpListener`/`AddUdpListener`, `ActivateListener`, `DeactivateListener`, `RemoveListener` | | layer-4 listeners, created and removed over the socket (see §8) |
+| `Add`/`RemoveTcpFrontend`, `Add`/`RemoveUdpFrontend` | | TCPRoute / UDPRoute |
 
 > HTTP vs HTTPS is the **verb** (`AddHttpFrontend` vs `AddHttpsFrontend`), the payload
 > type is identical (`RequestHttpFrontend`); the `address` field selects which listener.
@@ -137,21 +153,27 @@ address:    SocketAddress    // REQUIRED — the listener address this attaches 
 hostname:   String           // REQUIRED — SNI/Host match
 path:       PathRule         // REQUIRED — see PathRule
 method:     Option<String>
-position:   i32 (RulePosition, default Tree)
-tags:       BTreeMap<String,String>
-// Phase-3 fields (leave default in Phase 1): redirect, required_auth, redirect_scheme,
-// redirect_template, rewrite_host, rewrite_path, rewrite_port, headers, hsts, ...
+position:   i32 (RulePosition)  // Tree, or Post for the hostname-less "*"
+headers:    Vec<Header>         // header edits; an empty value deletes the header
+redirect: Option<i32>, redirect_scheme: Option<i32>  // RequestRedirect, Ingress HTTP→HTTPS (§13)
+rewrite_host: Option<String>, rewrite_path: Option<String>, rewrite_port: Option<u32>
+                                // the redirect's target, or a URLRewrite (never its port) (§13)
+header_predicates: Vec<HeaderPredicate>              // HTTPRoute/GRPCRoute header matches (§14)
+// Left unset: tags, required_auth, redirect_template, hsts
 ```
 
 ### `Cluster`
 ```rust
 cluster_id:     String        // REQUIRED
-sticky_session: bool          // REQUIRED (Phase 1: false)
-https_redirect: bool          // REQUIRED (Phase 1: false)
+sticky_session: bool          // REQUIRED
+https_redirect: bool          // REQUIRED — always false: redirects are set per frontend (§13)
 load_balancing: i32           // REQUIRED — LoadBalancingAlgorithms (RoundRobin = 0)
-proxy_protocol: Option<i32>, answer_503: Option<String>, load_metric: Option<i32>, http2: Option<bool>
-// Phase-3 fields: answers, https_redirect_port, authorized_hashes, www_authenticate,
-// max_connections_per_ip, retry_after, health_check, udp ...
+http2:          Option<bool>  // Some(true) for an HTTP/2 backend, else unset
+max_connections_per_ip: Option<u64>, retry_after: Option<u32>  // the connection limit
+health_check:   Option<HealthCheckConfig>  // TCP connect only, never on a UDP cluster
+udp:            Option<UdpClusterConfig>   // UDP clusters only: affinity on source IP and port
+// Left unset: proxy_protocol, answer_503, load_metric, answers, https_redirect_port,
+// authorized_hashes, www_authenticate
 // 2.3, fields 17–23, all left unset: max_connections_per_subnet, affinity_header,
 // affinity_cookie, shard_percent, shard_min_backends, shard_mode, max_connection_attempts
 ```
@@ -326,8 +348,15 @@ TlsVersion:               SslV2=0, SslV3=1, TlsV10=2, TlsV11=3, TlsV12=4, TlsV13
   `content` was `None` for `Add*`; `Status` carried `ContentType::Workers(WorkerInfos)`.
 - `content_type` oneof of interest: `Workers`, `WorkerResponses(map<id, …>)`,
   `FrontendList(ListedFrontends)`, `Clusters(ClusterInformations)`, `ListenersList`.
-  (When `content` is `WorkerResponses`, individual sub-responses *could* differ from the
-  aggregate — for >1 worker we should walk the map; not yet observed with 1 worker.)
+- **Workers can disagree, and the terminal `Failure` says so in its `message`**: one
+  `<worker id>: <message>` segment per worker that answered, joined by `, `, `OK` for one that
+  applied the order (`0: OK, 1: found no listener …`). `sozu-agent` reads the outcome of a
+  mutation there, not in `content`: `worker_segments` splits the message, and a failed teardown is
+  tolerated as already done only when at least one segment says the object is not held and every
+  other one says that or `OK`. All-`OK` segments under a `Failure` mean a worker never answered
+  (above), so that one fails the batch. Such a tolerated teardown proves the main process dropped
+  the object only if the main process refused it itself or a worker answered `OK`
+  (`gone_from_main_process`).
 
 ---
 
@@ -337,8 +366,10 @@ Build `CertificateAndKey` straight from the Kubernetes Secret bytes (`tls.crt` /
 
 - `split_certificate_chain(pem: String) -> Vec<String>` splits a concatenated PEM into
   individual certs (leaf is element 0; remainder is the chain).
-- `get_cn_and_san_attributes(&X509Certificate) -> Vec<String>` derives SNI names if we
-  ever want to (we set `names` explicitly from the Ingress host instead).
+- `get_cn_and_san_attributes(&X509Certificate) -> Vec<String>` derives SNI names. The builder
+  calls it only for a Gateway listener without a `hostname`; otherwise `names` comes from the
+  Ingress `tls[].hosts` or the listener's `hostname`. Either way `names` is sent filled in, never
+  empty, which Sōzu would read as "derive them from the certificate".
 - `calculate_fingerprint(pem_bytes) -> Vec<u8>` for the hex fingerprint used by
   `RemoveCertificate`/`ReplaceCertificate`.
 - **Rotation decision**: `ConfigState::diff` emits cert change as `RemoveCertificate(old)` +
@@ -375,16 +406,31 @@ Build `CertificateAndKey` straight from the Kubernetes Secret bytes (`tls.crt` /
 
 ---
 
-## 8. Listeners — static in `config.toml` (decided & verified)
+## 8. Listeners — HTTP/HTTPS static in `config.toml`, layer 4 over the socket
 
 ✅ With `activate_listeners = true` and `[[listeners]]` for `:80` (http) and `:443`
 (https) in `config.toml`, **`AddHttpFrontend`/`AddHttpsFrontend`/`AddCertificate`
 succeed without any `AddHttpListener`/`ActivateListener`** over the socket.
 
-**Design**: the Helm chart ships listeners in `config.toml`; the controller manages
-only clusters / frontends / backends / certificates. (Dynamic listener creation over
-the socket remains available if we ever need per-listener tuning at runtime.)
+**HTTP and HTTPS**: the Helm chart renders one `[[listeners]]` per `HTTP`/`HTTPS` entry of its
+`exposure` value, with their options, and the controller never adds, changes or removes one.
 Note: HTTPS listeners advertising `h2` require `buffer_size >= 16393`.
+
+**TCP and UDP**: their ports are user-defined, so the controller creates these listeners over the
+socket, one per address an `ir::L4Frontend` names. The translator folds an `AddTcpListener` or
+`AddUdpListener` with `active: true` into the desired `ConfigState`, and `ConfigState::diff` emits
+the `Add*Listener` and its `ActivateListener` ahead of the frontend; when the last route of the
+address goes, `RemoveTcpFrontend`/`RemoveUdpFrontend`, then `DeactivateListener`, then
+`RemoveListener`. The values sent are fixed, not configurable:
+
+| | `TcpListenerConfig` | `UdpListenerConfig` |
+|---|---|---|
+| `front_timeout` / `back_timeout` | 60 s / 30 s | 30 s / 30 s (flow idle times) |
+| `connect_timeout` | 3 s | — |
+| `expect_proxy` | `false` | — |
+| `max_rx_datagram_size` | — | 1500 bytes |
+| `max_flows` | — | 0 (Sōzu sizes it from its file-descriptor limit) |
+| left unset | `public_address`, `sni_preread_*`, `interface` | `public_address`, `interface` |
 
 ---
 
@@ -400,10 +446,12 @@ fn produce_initial_state(&self) -> InitialState
 fn cluster_state(&self, id: &str) -> Option<ClusterInformation>
 ```
 
-**Translator plan**: build the desired `ConfigState` by folding our `Add*` requests via
-`dispatch` into a fresh `ConfigState`; keep a **shadow** `ConfigState` of last-applied;
-emit `shadow.diff(&desired)`; on success set `shadow = desired`. This is idempotent
-(`s.diff(&s)` is empty) and the crate self-verifies `diff` in its own debug-assert tests.
+**Translator** (`reconcile`): the controller's **shadow** is the last-applied `Ir`, not a
+`ConfigState`. Both it and the desired `Ir` are folded, as `Add*` requests via `dispatch`, into a
+fresh `ConfigState` each, and `shadow.diff(&desired)` gives the routing changes; certificates stay
+out of both states and are diffed by hand (§7). On success the shadow becomes the desired `Ir`.
+This is idempotent (`s.diff(&s)` is empty) and the crate self-verifies `diff` in its own
+debug-assert tests.
 
 **Since 2.3.0 the diff relies on the `RemoveCluster` cascade** (§3): it emits `RemoveCluster(X)`
 and no removal for X's frontends and backends. Our tiers put `RemoveCluster` after the frontend
@@ -419,7 +467,7 @@ In debug builds `diff` replays its own output and checks the result. Through 2.3
 `tcp_fronts` with an order-sensitive `Vec` equality, so it panicked when a cluster gained a TCP
 frontend that sorts before one it already held (e.g. port 3000 added to a cluster holding 3001);
 since 2.3.3 it compares each cluster's TCP frontends as a set (upstream 6064279a), so the linked
-2.3.6 accepts that shape. Release builds were never affected.
+library accepts that shape. Release builds were never affected.
 
 Caveats (respect these):
 - `generate_requests` is **private**; `diff` / `dispatch` / `produce_initial_state` /
@@ -427,8 +475,16 @@ Caveats (respect these):
 - Frontend/certificate ordering in `diff` output is **non-deterministic** (HashSet diff);
   clusters/backends/listeners are deterministic (BTreeMap). **Sort the `Vec<Request>`** if
   we want stable logs/golden tests.
-- We still keep an in-memory shadow as the "last applied"; on (re)start we push the full
-  desired state (and may `LoadState`/`SaveState` to a file for crash recovery — TBD).
+- The shadow lives in memory and is **persisted** after each successful apply, with the identity
+  of the command socket it was applied to (`--shadow-file`, `/run/sozu/shadow.json`;
+  `controller/src/shadow.rs`). After a batch that failed part-way, the requests Sōzu acknowledged
+  (up to the first teardown tolerated without proof that the main process dropped the object, §6)
+  are replayed onto the previous shadow, and the result is adopted and persisted only when it
+  describes exactly the routing state they leave (`translator::replay_if_exact`); otherwise the
+  shadow stays as it was. A controller that restarts alone resumes from it, and so still
+  removes what left the desired state meanwhile. When the socket is another one (Sōzu restarted)
+  or the file is missing or unreadable, it starts from an empty shadow and sends the full desired
+  state. Sōzu's own `SaveState`/`LoadState` play no part.
 
 ---
 
@@ -448,16 +504,25 @@ curl https app.example.com:8443  -> 200
 openssl s_client -servername app.example.com -> subject CN=app.example.com, SAN app.example.com
 ```
 
-Reproduce: `bash .scratch/run-probe.sh` (will be promoted into the `justfile`).
+Reproduce, against a Sōzu whose `config.toml` declares an HTTP and an HTTPS listener on the two
+`PROBE_HTTP*` addresses, a certificate for the host, and an HTTP server on `PROBE_BACKEND`; then
+run the `curl` and `openssl` checks above:
+
+```bash
+SOZU_SOCK=./sozu.sock PROBE_HTTP=0.0.0.0:8080 PROBE_HTTPS=0.0.0.0:8443 \
+PROBE_BACKEND=127.0.0.1:9000 PROBE_HOST=app.example.com \
+PROBE_CERT=./app.crt PROBE_KEY=./app.key \
+  cargo run -p sozu-gw-agent --example probe
+```
 
 ---
 
-## 11. Kubernetes Ingress → Sōzu mapping (Phase 1)
+## 11. Kubernetes → Sōzu mapping
 
 | K8s | Sōzu |
 |---|---|
 | Ingress rule `host` (exact) | `RequestHttpFrontend.hostname` |
-| Ingress rule `host` wildcard `*.x` | `hostname` wildcard (Sōzu supports `*.` prefix) — to confirm in Étape 2 |
+| Ingress rule `host` wildcard `*.x` | `hostname` wildcard: `*.` covers exactly one label (§12 item 3) |
 | `pathType: Prefix` | `PathRule { RegexPath, "^<value>(?:[/?](?-u:.*))?$" }` — element-boundary matching (raw `Prefix` also matches `/foobar`), full-span so it reads the same once Sōzu anchors regexes (§12 item 3); matched against the path without its query, where the pattern accepts the same requests as against the target (the `ir` crate's tests, with Sōzu's `split_query` read in the upstream source) and Sōzu keeps the query of a rewritten path or redirect target (§4); a literal `?` in the value keeps `Regex`, which a path never holds; the root `/` stays `PathRule { Prefix, "/" }` |
 | `pathType: Exact` | `PathRule { RegexPath, "^<value>(?:\\?(?-u:.*))?$" }` (a literal `?` keeps `Regex`) — never `Equals`: 2.2.x compares `Equals` against the query-bearing target (`/get?x=1` misses), and cannot remove an `Equals` rule it holds (`PathRule::eq` has no `Equals` arm), so a removed route kept serving — both measured live 2026-09-21 |
 | `pathType: ImplementationSpecific` | `PathRule { Regex, value }`, against the target with its query (2.2.1 does **not** anchor regexes — measured; 2.3.0 and later anchor them at both ends and compile the value bare, then wrapped — write full-span patterns) |
@@ -469,13 +534,12 @@ Reproduce: `bash .scratch/run-probe.sh` (will be promoted into the `justfile`).
 
 ---
 
-## 12. Open questions / decisions (see chat — pending your input)
+## 12. Settled questions
 
-1. **Listener ports / model**: static listeners on `:80`+`:443` in `config.toml`
-   (recommended, verified) vs dynamic via socket. → defaulting to static.
-2. **State persistence on restart**: rely solely on the in-memory shadow + full re-push at
-   startup, or also `SaveState`/`LoadState` a file for fast crash recovery? → defaulting to
-   re-push; file persistence optional later.
+1. **Listener model**: HTTP/HTTPS listeners are static in `config.toml`, layer-4 ones are created
+   over the socket (§8).
+2. **State persistence on restart**: the controller persists its own shadow and resumes from it
+   when Sōzu did not restart; it does not use `SaveState`/`LoadState` (§9).
 3. **Regex path semantics** are now measured against a live Sōzu 2.1.0: rules are matched
    against the request target with the **query string still attached** (so `Equals("/foo")`
    does not match `/foo?page=2`), and regexes are **not anchored** (`/foo(/|$)` also matches
@@ -512,8 +576,8 @@ Reproduce: `bash .scratch/run-probe.sh` (will be promoted into the `justfile`).
    `[::1]` on 2.3.7, same record). Since 2.3.4 a `REGEX_PATH` rule reads the
    path alone, up to the first `?` (§4); every rule emitted here but the root prefix, an
    Ingress `ImplementationSpecific` regex and a literal `?` is one.
-4. **Multi-worker fan-in**: with `worker_count > 1`, confirm whether to inspect per-worker
-   `WorkerResponses` for partial failure (we'll add defensive handling in `sozu-agent`).
+4. **Multi-worker fan-in**: a partial failure is read from the per-worker segments of the
+   terminal message, not from `WorkerResponses` (§6). The chart runs two workers by default.
 
 ---
 

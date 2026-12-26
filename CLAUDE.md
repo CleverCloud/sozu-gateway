@@ -32,8 +32,8 @@ just e2e-l4-routes  # layer-4 through the Gateway API (TCPRoute + UDPRoute)
 just e2e-all        # every e2e suite, sharing one freshly-built image
 ```
 
-- **`protoc` is required to build** — `sozu-command-lib`'s `build.rs` runs `prost-build`. The
-  devcontainer already installs it; on a bare host `apt-get install protobuf-compiler` first.
+- **`protoc` is required to build** — `sozu-command-lib`'s `build.rs` runs `prost-build`. If it
+  is missing, `apt-get install protobuf-compiler` first.
 - **Run a single test:** `cargo test -p sozu-gw-translator <name>` (crates: `sozu-gw-ir`,
   `sozu-gw-translator`, `sozu-gw-builder`, `sozu-gw-agent`, `sozu-gw-controller`).
 - **Snapshot tests use [`insta`](https://insta.rs).** Golden snapshots live in
@@ -264,7 +264,7 @@ order among themselves, so one name on it can still fall back for that moment. T
 the HashSet-ordered routing diff deterministic for golden snapshots. In debug builds
 `ConfigState::diff` replays its own output and checks the result; through 2.3.2 the check compared
 TCP frontends in `Vec` order and panicked when a cluster gained one sorting before one it already
-held, and since 2.3.3 it compares them as sets (upstream 6064279a), so the linked 2.3.6 accepts
+held, and since 2.3.3 it compares them as sets (upstream 6064279a), so the linked 2.3.7 accepts
 that shape.
 
 ### Gateway API (Phase 2)
@@ -362,7 +362,8 @@ HTTPRoute and a GRPCRoute may share a name. **The two kinds are never merged on 
 listener**: routes attach oldest first (`claim_order`, both kinds in one pass), and a route sharing
 a name there that Sōzu would serve for both (one-label wildcards) with an attached route of the
 other kind is not attached to that parent (`kind_conflict`, `RouteKindConflict`, the GRPCRoute API's
-MAY-reject). A route holds a listener's hostnames as soon as one of its rules is programmed there,
+MAY-reject). A route holds a listener's hostnames as soon as it is `Accepted` there, even if it
+programs nothing (its only backend missing), or one of its rules is programmed there,
 `Accepted: False` (a value this build does not know in another rule) or not, and `KindHolds` indexes exact names, wildcards and the
 parent each wildcard covers, so
 every lookup is a few map searches, never a scan of the other kind's names; they still meet on one

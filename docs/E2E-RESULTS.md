@@ -594,28 +594,33 @@ not identically, and only one of the two is gap-free.
 | Controller restarts, Sōzu stays up | Gap-free. The persisted shadow is reloaded (`resumed shadow from persisted state`) and **zero** requests are re-applied — the baseline is real, so orphans are still pruned. |
 | Sōzu restarts, controller stays up | Detected and repaired, but **not instantly**. Sōzu comes back holding no routes while the in-memory shadow still claims everything is applied, so the diff stays empty and requests 404 until the controller notices. |
 
-Detection of the second case is **polled, not pushed**: the worker-generation
-probe runs on the periodic resync (`SOZU_GW_RESYNC_SECS`, 60 s by default) and
-when the command socket reconnects. A Sōzu main-process crash under a live
-controller therefore leaves the data plane unprogrammed for up to one resync
-period. Keep `replicaCount >= 2` so another Pod keeps answering — the chart's
-default is 2 — and/or lower `SOZU_GW_RESYNC_SECS`. Multiple replicas do not remove
-the restarted Pod's resync window or by themselves guarantee gap-free requests.
-`SOZU_GW_RESYNC_SECS=0` disables the poll entirely and
-leaves only the reconnect path.
+Detection of the second case is **polled, not pushed**: the restart-generation
+probe runs on a liveness tick (`SOZU_GW_SOZU_PROBE_SECS`, chart
+`controller.sozuProbeSecs`, 2 s by default), on the periodic resync
+(`SOZU_GW_RESYNC_SECS`, 60 s by default) and when the command socket reconnects.
+A Sōzu main-process crash under a live controller therefore leaves the data plane
+unprogrammed until the next tick after Sōzu is back, plus the full re-apply, and
+`/readyz` drops from the detection until that re-apply succeeds. Keep
+`replicaCount >= 2` so another Pod keeps answering — the chart's default is 2.
+Multiple replicas do not remove the restarted Pod's detection window or by
+themselves guarantee gap-free requests. `SOZU_GW_SOZU_PROBE_SECS=0` disables the
+liveness tick and leaves the resync, up to a minute away; with
+`SOZU_GW_RESYNC_SECS=0` as well, only the reconnect path is left.
 
-The probe compares the connected command socket's identity and Sōzu's live
-worker-PID set. Worker PIDs can be reused across container restarts, so they are
-insufficient on their own. It does not depend on whether the state looks empty;
-the reasoning is in the doc comment on `check_restart_generation`
-in [crates/controller/src/shadow.rs](../crates/controller/src/shadow.rs).
+The probe reads the connected command socket's identity and Sōzu's live
+worker-PID set, and only a changed socket resets the shadow. Worker PIDs can be
+reused across container restarts, so they are insufficient on their own, and a
+worker that restarted on the same socket was fed the main process's state. The
+probe does not depend on whether the state looks empty; the reasoning is in the
+doc comment on `check_restart_generation` in
+[crates/controller/src/shadow.rs](../crates/controller/src/shadow.rs).
 
 The [2026-09-10 container-restart checks](probes/restart-generation_2026-09-10.md)
 record the reused-PID failure and recovery with the socket identity check.
 
-Observed on a **single worker bounce** — which the probe deliberately treats as
-a restart, and which is the cheap way to exercise the path (a worker bounce
-leaves the main process holding its state, which is why the agent's
+Observed on a **single worker bounce**, when the probe still treated one as a
+restart (it no longer does, see above) — the cheap way to exercise the path (a
+worker bounce leaves the main process holding its state, which is why the agent's
 duplicate-add repair fires; a real restart would have nothing to collide with):
 
 ```
@@ -626,7 +631,7 @@ WARN sozu_gw_agent: sozu already holds this frontend's route key; repairing with
 ```
 
 Traffic was uninterrupted for that bounce. It is *not* evidence that a full
-Sōzu restart is gap-free — see the resync window above.
+Sōzu restart is gap-free — see the detection window above.
 
 ## Certificate names and chains on Sōzu 2.3.2 (2026-10-19)
 

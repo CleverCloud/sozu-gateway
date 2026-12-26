@@ -5,9 +5,13 @@
 #   sozu.io/retry-after           : Retry-After (seconds) sent on the 429
 # Over the cap, Sōzu answers 429 Too Many Requests.
 #
+# Each Sōzu worker of each gateway Pod counts on its own, so the cap a client
+# meets is up to cap x workers x Pods: 2 x 2 x 2 = 8 with the chart's defaults.
+#
 # Verify (whoami's ?wait holds the connection open):
-#   # 6 concurrent slow requests, cap = 2 -> some succeed (200), the rest 429
-#   for i in $(seq 6); do curl -s -o /dev/null -w '%{http_code}\n' \
+#   # 12 concurrent slow requests -> at most 8 succeed (200), the rest 429
+#   # (if the gateway sees them all from one client IP)
+#   for i in $(seq 12); do curl -s -o /dev/null -w '%{http_code}\n' \
 #     -H 'Host: limit.example.com' 'http://<lb-ip>/?wait=3s' & done; wait
 apiVersion: apps/v1
 kind: Deployment
