@@ -4,9 +4,35 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+    # PRs waiting for manual work stay open; at the default limit of 5 a few of
+    # them would keep the routine group from being opened.
+    open-pull-requests-limit: 10
+    # One PR per group, so an update that needs manual work holds back only the
+    # crates that move with it. A crate joins the first group it matches.
     groups:
-      cargo:
+      # Moves only with the Sōzu version: the library goes with the data-plane
+      # image the chart deploys, the others with the versions that Sōzu
+      # resolves (see the comment on `ignore`).
+      sozu:
+        patterns:
+          - "sozu-command-lib"
+          - "rustls"
+          - "rustls-webpki"
+          - "rustls-pki-types"
+          - "ring"
+      # kube is built on k8s-openapi's types, so a breaking release of one has
+      # to be taken with the matching release of the other.
+      kube:
+        patterns:
+          - "kube"
+          - "k8s-openapi"
+      # Everything else. A major update, which for a 0.x crate includes a new
+      # minor version, matches no group and gets its own PR.
+      minor-and-patch:
         patterns: ["*"]
+        update-types:
+          - "minor"
+          - "patch"
     # The builder refuses tenant input with the crates Sōzu parses it with, so
     # these must stay at the versions Sōzu 2.3.7 resolves; they move with the
     # Sōzu version (crates/builder/tests/sozu_lock_pins.rs fails on drift).
