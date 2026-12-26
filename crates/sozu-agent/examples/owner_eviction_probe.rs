@@ -11,8 +11,13 @@
 //! frontend list is printed after it, so the outcome is read from Sōzu rather
 //! than from the agent's verdict.
 //!
+//! PROBE_CROWD adds that many routes on names under `add.probe` and as many
+//! under `remove.probe`, all held by cluster `crowd`: a lookup that lists every
+//! hostname containing the repaired one then outgrows Sōzu's command buffer.
+//!
 //! Env: SOZU_SOCK (command socket), PROBE_HTTP (an active HTTP listener),
-//! PROBE_L4_BASE (first of three free ports for the TCP/UDP listeners it adds).
+//! PROBE_L4_BASE (first of three free ports for the TCP/UDP listeners it adds),
+//! PROBE_CROWD (default 0).
 
 use std::net::SocketAddr;
 
@@ -30,8 +35,18 @@ fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
-/// What the main process lists for the probe's keys, by protocol.
+/// What the main process lists for the probe's keys, by protocol. Asked one
+/// cluster at a time, so that the crowd never makes the answer too large.
 fn listing(sock: &str) -> Result<String> {
+    let mut out = Vec::new();
+    for cluster in ["stale", "wanted", "shadow"] {
+        out.extend(listed_for(sock, cluster)?);
+    }
+    out.sort();
+    Ok(out.join(", "))
+}
+
+fn listed_for(sock: &str, cluster: &str) -> Result<Vec<String>> {
     let mut channel: Channel<Request, Response> =
         Channel::from_path(sock, 1024 * 1024, 16 * 1024 * 1024)
             .with_context(|| format!("connect {sock}"))?;
@@ -41,7 +56,7 @@ fn listing(sock: &str) -> Result<String> {
         https: false,
         tcp: false,
         domain: None,
-        cluster_id: None,
+        cluster_id: Some(cluster.to_string()),
     })
     .into();
     channel.write_message(&query).context("write")?;
@@ -54,7 +69,7 @@ fn listing(sock: &str) -> Result<String> {
             content_type: Some(ContentType::FrontendList(listed)),
         }) = response.content
         else {
-            return Ok(format!("no listing: {}", response.message));
+            return Ok(vec![format!("no listing: {}", response.message)]);
         };
         let mut out = Vec::new();
         for front in &listed.http_frontends {
@@ -79,8 +94,7 @@ fn listing(sock: &str) -> Result<String> {
                 front.cluster_id
             ));
         }
-        out.sort();
-        return Ok(out.join(", "));
+        return Ok(out);
     }
 }
 
@@ -118,12 +132,13 @@ fn main() -> Result<()> {
     let sock = env_or("SOZU_SOCK", "./sozu.sock");
     let http: SocketAddr = env_or("PROBE_HTTP", "0.0.0.0:8080").parse()?;
     let base: u16 = env_or("PROBE_L4_BASE", "9101").parse()?;
+    let crowd: usize = env_or("PROBE_CROWD", "0").parse()?;
     let (tcp_port, udp_port, tcp_orphan_port) = (base, base + 1, base + 2);
     let mut agent = SozuAgent::new(sock.clone());
 
     println!("== owner eviction probe ==");
     let mut setup: Vec<Request> = Vec::new();
-    for cluster in ["stale", "wanted", "shadow"] {
+    for cluster in ["stale", "wanted", "shadow", "crowd"] {
         setup.push(
             RequestType::AddCluster(Cluster {
                 cluster_id: cluster.to_string(),
@@ -184,6 +199,12 @@ fn main() -> Result<()> {
     setup.push(RequestType::AddTcpFrontend(tcp_front(tcp_port, "stale")).into());
     setup.push(RequestType::AddUdpFrontend(udp_front(udp_port, "stale")).into());
     setup.push(RequestType::AddTcpFrontend(tcp_front(tcp_orphan_port, "stale")).into());
+    for n in 0..crowd {
+        for apex in ["add.probe", "remove.probe"] {
+            let name = format!("tenant-{n:06}.{apex}");
+            setup.push(RequestType::AddHttpFrontend(http_front(http, &name, "crowd")).into());
+        }
+    }
     agent.apply(&setup).context("setup")?;
     println!("before: {}", listing(&sock)?);
 

@@ -134,10 +134,12 @@ then a no-op that still counts as a successful reconcile.
   (frontend/listener `Add*` verbs reject duplicates with `StateError::Exists`), but because
   `AddCluster`/`AddBackend` upsert and the agent tolerates teardowns of objects Sōzu says it no
   longer holds (only those: a teardown refused for any other reason fails the batch) and *repairs*
-  duplicate frontend adds (evict whatever holds the key, then re-add; see `sozu-agent`). Both look
-  the key up in Sōzu's own frontend list first: the stored entry can belong to a cluster the shadow
+  duplicate frontend adds (evict whatever holds the key, then re-add; see `sozu-agent`). Both ask
+  Sōzu's main process who holds that very key first (a removal naming a cluster that never exists,
+  answered in one line; never by listing hostnames, whose answer can outgrow the command buffer —
+  PROTOCOL.md §3): the stored entry can belong to a cluster the shadow
   never knew, and Sōzu honours only a removal that names the cluster holding the key (always for
-  TCP/UDP, for HTTP/HTTPS since 2.3.0), so the eviction is built from the stored entry, and a
+  TCP/UDP, for HTTP/HTTPS since 2.3.0), so the eviction names the stored owner, and a
   teardown answered "not found" while the key still routes for another cluster removes that route
   rather than being tolerated. A `ReplaceCertificate` refused because Sōzu holds no certificate at
   that listener (since 2.3.0 the main process drops a listener's certificate entry with its last
@@ -871,8 +873,8 @@ What 2.3.x changed that this codebase depends on (upstream commits, first releas
 unless marked): `RemoveCluster` cascades (c2cad338) — re-expanded by the translator, see the diff
 strategy above — and a removal whose cluster is gone answers `Ok` "nothing to remove" (same
 commit); a frontend removal matches only the frontend of the cluster it names, for
-HTTP/HTTPS too (TCP/UDP already did), which is why `sozu-agent` looks the stored owner up with
-`ListFrontends` before evicting (see the shadow bullet); a UDP frontend address is exclusive across
+HTTP/HTTPS too (TCP/UDP already did), which is why `sozu-agent` looks the stored owner up
+before evicting (see the shadow bullet); a UDP frontend address is exclusive across
 clusters (044efef — the refusal, `UdpFrontendAddressTaken`, goes through that same owner eviction);
 `AddBackend` for an absent cluster is refused with `ClusterNotFound` (8953343f, 2.3.2); the main
 process's rollback of a fan-out no worker acknowledged grows by release — 2.2.1 reverted listener

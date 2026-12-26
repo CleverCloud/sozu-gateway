@@ -1,0 +1,53 @@
+# owner_eviction_probe against a local sozu 2.3.7 (2 workers), 2026-12-26
+# Env: SOZU_SOCK=<dir>/sozu.sock PROBE_HTTP=127.0.0.1:27400 PROBE_L4_BASE=27410 PROBE_CROWD=<as shown>
+# Config: deploy/sozu/config.toml's settings (command_buffer_size = 163_840, max_command_buffer_size = 1_638_400,
+#   worker_count = 2), one static listener, http 127.0.0.1:27400. One fresh `sozu start` per run.
+# Probe built `cargo build -p sozu-gw-agent --example owner_eviction_probe` (sozu-command-lib =2.3.7), twice:
+#   with the agent at afbc77f, which looks the holder of a key up with ListFrontends filtered on the hostname,
+#   and with the agent that asks for the key alone (a removal naming cluster sozu-gateway/key-lookup).
+# PROBE_CROWD=32000: 32000 routes under add.probe and 32000 under remove.probe, all held by cluster crowd.
+
+## PROBE_CROWD=32000, agent at afbc77f (hostname listing)
+== owner eviction probe ==
+before: http add.probe/ -> stale, http ghost.probe/ -> stale, http remove.probe/ -> stale, tcp :27410 -> stale, tcp :27412 -> stale, udp :27411 -> stale
+http add for another cluster: FAILED: sozu command channel error: read: NoByteToRead
+http removal naming the shadow's cluster: FAILED: sozu command channel error: read: NoByteToRead
+http removal naming a cluster sozu never held: applied
+tcp add for another cluster: applied
+udp add for another cluster: applied
+tcp removal naming the shadow's cluster: applied
+after: http add.probe/ -> stale, http remove.probe/ -> stale, tcp :27410 -> wanted, udp :27411 -> wanted
+# sozu's log: error writing on channel: message (1792091 bytes) too large for back buffer capacity (4096 bytes, max 1638400 bytes)
+#             error writing on channel: message (1888094 bytes) too large for back buffer capacity (4096 bytes, max 1638400 bytes)
+
+## PROBE_CROWD=32000, agent asking for the key alone
+== owner eviction probe ==
+before: http add.probe/ -> stale, http ghost.probe/ -> stale, http remove.probe/ -> stale, tcp :27410 -> stale, tcp :27412 -> stale, udp :27411 -> stale
+http add for another cluster: applied
+http removal naming the shadow's cluster: applied
+http removal naming a cluster sozu never held: applied
+tcp add for another cluster: applied
+udp add for another cluster: applied
+tcp removal naming the shadow's cluster: applied
+after: http add.probe/ -> wanted, tcp :27410 -> wanted, udp :27411 -> wanted
+# no "too large" line in sozu's log
+
+## PROBE_CROWD=0, agent asking for the key alone: every line as just above
+
+## What each lookup answers (PROBE_CROWD=24000, after the probe; sent raw by an out-of-tree client, encoded size of the reply)
+# redirect.probe is a route with no cluster, absent.probe is held by nobody.
+# lookup  = RemoveHttpFrontend naming cluster sozu-gateway/key-lookup
+# list    = ListFrontends { http, domain }
+# domain  = QueryClustersByDomain { hostname, path "/" }
+add.probe                 lookup  Ok       193 bytes  "nothing to remove: cluster sozu-gateway/key-lookup does not exist (removed, or never added), and none of its frontends or backends either; this key belongs to cluster wanted, left in place"
+add.probe                 list    Ok   1344084 bytes
+add.probe                 domain  Ok       627 bytes
+tenant-000001.add.probe   lookup  Ok       192 bytes  "…; this key belongs to cluster crowd, left in place"
+tenant-000001.add.probe   list    Ok        93 bytes
+tenant-000001.add.probe   domain  Failure            "Failed to query clusters: worker 1: the worker response of 2760082 bytes exceeds the 1638400 bytes the command channel can carry (max_command_buffer_size)"
+redirect.probe            lookup  Ok       202 bytes  "…; this key belongs to a route with no cluster, left in place"
+redirect.probe            list    Ok        77 bytes
+redirect.probe            domain  Ok        67 bytes  (no cluster: the route is not reported)
+absent.probe              lookup  Ok       142 bytes  "nothing to remove: cluster sozu-gateway/key-lookup does not exist (removed, or never added), and none of its frontends or backends either"
+absent.probe              list    Ok        37 bytes
+absent.probe              domain  Ok        67 bytes

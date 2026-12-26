@@ -29,8 +29,8 @@ use std::time::{Duration, Instant};
 use sozu_command_lib::channel::Channel;
 use sozu_command_lib::proto::command::{
     request::RequestType, response_content::ContentType, AddCertificate, FrontendFilters,
-    ListedFrontends, ReplaceCertificate, RequestTcpFrontend, Response, ResponseContent,
-    ResponseStatus, RunState, Status,
+    ListedFrontends, ReplaceCertificate, RequestHttpFrontend, RequestTcpFrontend,
+    RequestUdpFrontend, Response, ResponseContent, ResponseStatus, RunState, Status,
 };
 use thiserror::Error;
 use tokio::sync::oneshot;
@@ -344,12 +344,119 @@ fn removal_for(request: &Request) -> Option<Request> {
     }
 }
 
+/// The cluster a lookup names (see [`owner_lookup`]). It must never exist: a
+/// removal is honoured for the cluster holding the key, so naming one that
+/// cannot hold it removes nothing. The builder writes no identifier starting
+/// with this first segment and a slash. (Through 2.2.1 an HTTP removal ignored
+/// the cluster it named: there the lookup takes the route out itself, which
+/// both of its callers are about to do.)
+const LOOKUP_CLUSTER: &str = "sozu-gateway/key-lookup";
+
+/// The removal of whatever sits under this frontend request's key, on
+/// condition that `cluster` holds it. `None` for a request about no frontend,
+/// and for a layer-4 one without a cluster, which Sōzu cannot hold.
+///
+/// For HTTP/HTTPS and TCP the key and the cluster are all Sōzu compares. A UDP
+/// removal must also carry the tags of the stored entry
+/// (`ConfigState::remove_udp_frontend`), which the request does not know: this
+/// one asks who holds the address, but only the entry as listed evicts it (see
+/// [`SozuAgent::key_holder`]).
+fn removal_naming(request: &Request, cluster: Option<&str>) -> Option<Request> {
+    let cluster_id = cluster.map(str::to_string);
+    let removal = match &request.request_type {
+        Some(
+            RequestType::AddHttpFrontend(front)
+            | RequestType::RemoveHttpFrontend(front)
+            | RequestType::AddHttpFrontendWithHeaderPredicates(front)
+            | RequestType::RemoveHttpFrontendWithHeaderPredicates(front),
+        ) => RequestType::remove_http_frontend(RequestHttpFrontend {
+            cluster_id,
+            ..front.clone()
+        }),
+        Some(
+            RequestType::AddHttpsFrontend(front)
+            | RequestType::RemoveHttpsFrontend(front)
+            | RequestType::AddHttpsFrontendWithHeaderPredicates(front)
+            | RequestType::RemoveHttpsFrontendWithHeaderPredicates(front),
+        ) => RequestType::remove_https_frontend(RequestHttpFrontend {
+            cluster_id,
+            ..front.clone()
+        }),
+        Some(RequestType::AddTcpFrontend(front) | RequestType::RemoveTcpFrontend(front)) => {
+            RequestType::RemoveTcpFrontend(RequestTcpFrontend {
+                cluster_id: cluster_id?,
+                ..front.clone()
+            })
+        }
+        Some(RequestType::AddUdpFrontend(front) | RequestType::RemoveUdpFrontend(front)) => {
+            RequestType::RemoveUdpFrontend(RequestUdpFrontend {
+                cluster_id: cluster_id?,
+                ..front.clone()
+            })
+        }
+        _ => return None,
+    };
+    Some(removal.into())
+}
+
+/// The request that asks Sōzu which cluster holds this frontend request's key:
+/// a removal of that key naming a cluster that does not exist.
+///
+/// Since 2.3.0 the main process answers it `Ok` with "nothing to remove",
+/// adds whose key it is when somebody holds it
+/// (`ConfigState::removed_with_its_cluster_message`, read by [`key_owner`]),
+/// changes nothing and sends nothing to the workers. It is the one lookup
+/// exact on the whole key, and its answer is one line however many routes
+/// Sōzu holds. The queries are not (measured on 2.3.7): `ListFrontends`
+/// matches a hostname as a substring, so an apex with enough names under it
+/// is answered with more than `max_command_buffer_size`, for which Sōzu
+/// closes the connection; `QueryClustersByDomain` matches it exactly but
+/// returns each cluster whole, from the main process and every worker — as
+/// large for a Service many hostnames share — and leaves out a route with no
+/// cluster, such as a redirect.
+fn owner_lookup(request: &Request) -> Option<Request> {
+    removal_naming(request, Some(LOOKUP_CLUSTER))
+}
+
+/// Who holds a frontend key, as Sōzu answers an [`owner_lookup`].
+#[derive(Debug, PartialEq, Eq)]
+enum KeyOwner {
+    Cluster(String),
+    /// A route that names no cluster (a redirect).
+    NoCluster,
+    Nobody,
+}
+
+/// Read the answer to an [`owner_lookup`]. The whole message must be one of
+/// the three known shapes: any other wording is `None`, "could not tell",
+/// never "nobody", which would let a teardown pass over a route that serves.
+fn key_owner(answer: &str) -> Option<KeyOwner> {
+    let holder = answer.strip_prefix(&format!(
+        "nothing to remove: cluster {LOOKUP_CLUSTER} does not exist (removed, or never added), \
+         and none of its frontends or backends either"
+    ))?;
+    if holder.is_empty() {
+        return Some(KeyOwner::Nobody);
+    }
+    match holder
+        .strip_prefix("; this key belongs to ")?
+        .strip_suffix(", left in place")?
+    {
+        "a route with no cluster" => Some(KeyOwner::NoCluster),
+        named => named
+            .strip_prefix("cluster ")
+            .map(|cluster| KeyOwner::Cluster(cluster.to_string())),
+    }
+}
+
 /// The `ListFrontends` query that lists whatever Sōzu stores under the same
-/// key as this frontend add or remove: the route's hostname for HTTP/HTTPS
-/// (a substring filter, so [`stored_removal`] compares whole keys), every
-/// layer-4 frontend for TCP/UDP (the listing has no UDP flag, and a `domain`
-/// filter would drop them).
-fn owner_query(request: &Request) -> Option<Request> {
+/// key as this frontend add or remove, among `cluster`'s frontends when the
+/// holder is known: the route's hostname for HTTP/HTTPS (a substring filter,
+/// so [`stored_removal`] compares whole keys), every layer-4 frontend for
+/// TCP/UDP (the listing has no UDP flag, and a `domain` filter would drop
+/// them).
+fn owner_query(request: &Request, cluster: Option<&str>) -> Option<Request> {
+    let cluster_id = cluster.map(str::to_string);
     let filters = match &request.request_type {
         Some(
             RequestType::AddHttpFrontend(front)
@@ -361,7 +468,7 @@ fn owner_query(request: &Request) -> Option<Request> {
             https: false,
             tcp: false,
             domain: Some(front.hostname.clone()),
-            cluster_id: None,
+            cluster_id,
         },
         Some(
             RequestType::AddHttpsFrontend(front)
@@ -373,7 +480,7 @@ fn owner_query(request: &Request) -> Option<Request> {
             https: true,
             tcp: false,
             domain: Some(front.hostname.clone()),
-            cluster_id: None,
+            cluster_id,
         },
         Some(
             RequestType::AddTcpFrontend(_)
@@ -385,7 +492,7 @@ fn owner_query(request: &Request) -> Option<Request> {
             https: false,
             tcp: true,
             domain: None,
-            cluster_id: None,
+            cluster_id,
         },
         _ => return None,
     };
@@ -489,9 +596,9 @@ impl Progress {
 enum Holder {
     /// The removal of the stored entry.
     Stored(Box<Request>),
-    /// The listing holds nothing under the key.
+    /// Sōzu holds nothing under the key.
     Nothing,
-    /// The listing could not be read.
+    /// Sōzu did not say, or its answer could not be read.
     Unknown,
 }
 
@@ -953,7 +1060,7 @@ impl SozuAgent {
                             match self.apply_one(&remove) {
                                 Ok(()) => {}
                                 // The stored entry vanished between the add and
-                                // the removal, or could not be listed and the
+                                // the removal, or could not be looked up and the
                                 // add's own payload did not reach it: the re-add
                                 // decides either way.
                                 Err(SozuError::Failure(remove_msg)) => {
@@ -994,7 +1101,7 @@ impl SozuAgent {
     /// After a frontend removal Sōzu answered with "nothing to remove",
     /// remove whatever still holds the key under another cluster (see
     /// [`stored_removal`]), and say what the main process is left holding
-    /// under it. A listing that cannot be read fails: "could not tell" is not
+    /// under it. A lookup that cannot be read fails: "could not tell" is not
     /// "nothing there", and tolerating it would advance the shadow over a
     /// route that may still serve.
     fn evict_stale_holder(
@@ -1029,8 +1136,8 @@ impl SozuAgent {
                 }
             }
             Holder::Unknown => Err(SozuError::Failure(format!(
-                "{answer} (and the frontends holding this key could not be listed to tell \
-                 whether it still routes)"
+                "{answer} (and sozu could not tell whether another cluster still holds this \
+                 key)"
             ))),
             // The main process still stores the very route the removal
             // named: the removal was reverted (see `gone_from_main_process`).
@@ -1072,13 +1179,50 @@ impl SozuAgent {
     }
 
     /// What Sōzu's main process stores under this frontend request's key, as
-    /// the removal of that stored entry (see [`stored_removal`]). `Unknown`
-    /// when the listing could not be read: an add falls back to its own
-    /// payload, since the re-add decides anyway, but a teardown must not take
-    /// it for "nothing there".
+    /// the removal of that stored entry: asked for that key alone (see
+    /// [`owner_lookup`]), and looked for in a listing only when the answer is
+    /// not one this crate reads, or for the tags a UDP removal must repeat —
+    /// then among its holder's frontends alone. `Unknown` when Sōzu did not
+    /// tell: an add falls back to its own payload, since the re-add decides
+    /// anyway, but a teardown must not take it for "nothing there".
+    ///
+    /// A channel error on the lookup itself, one short line each way, is Sōzu
+    /// not answering: it fails the batch, as the request after it would.
     fn key_holder(&mut self, request: &Request) -> Result<Holder, SozuError> {
-        let Some(query) = owner_query(request) else {
+        let Some(lookup) = owner_lookup(request) else {
             return Ok(Holder::Unknown);
+        };
+        let answer = match self.send_with_retry(&lookup) {
+            Ok(response) => response.message,
+            Err(SozuError::Failure(refusal)) => refusal,
+            Err(channel_error) => return Err(channel_error),
+        };
+        let owner = match key_owner(&answer) {
+            Some(KeyOwner::Cluster(cluster)) => Some(cluster),
+            Some(KeyOwner::NoCluster) => None,
+            Some(KeyOwner::Nobody) => return Ok(Holder::Nothing),
+            None => {
+                warn!(%answer, "sozu did not say which cluster holds this key; listing the frontends instead");
+                return Ok(self.listed_holder(request, None));
+            }
+        };
+        if matches!(
+            &request.request_type,
+            Some(RequestType::AddUdpFrontend(_) | RequestType::RemoveUdpFrontend(_))
+        ) {
+            return Ok(self.listed_holder(request, owner.as_deref()));
+        }
+        Ok(removal_naming(request, owner.as_deref())
+            .map_or(Holder::Unknown, |stored| Holder::Stored(Box::new(stored))))
+    }
+
+    /// [`Self::key_holder`] read from the frontend listing, `cluster`'s part
+    /// of it when given (see [`owner_query`] and [`stored_removal`]). A channel
+    /// error is no reason to fail the batch here: Sōzu closes the connection on
+    /// a listing larger than its command buffer, and would on every retry.
+    fn listed_holder(&mut self, request: &Request, cluster: Option<&str>) -> Holder {
+        let Some(query) = owner_query(request, cluster) else {
+            return Holder::Unknown;
         };
         match self.send_with_retry(&query) {
             Ok(Response {
@@ -1087,13 +1231,16 @@ impl SozuAgent {
                         content_type: Some(ContentType::FrontendList(listed)),
                     }),
                 ..
-            }) => Ok(stored_removal(request, listed)
-                .map_or(Holder::Nothing, |stored| Holder::Stored(Box::new(stored)))),
-            Ok(_) | Err(SozuError::Failure(_)) => {
+            }) => stored_removal(request, listed)
+                .map_or(Holder::Nothing, |stored| Holder::Stored(Box::new(stored))),
+            Ok(_) => {
                 warn!("sozu did not list the frontends holding this key");
-                Ok(Holder::Unknown)
+                Holder::Unknown
             }
-            Err(channel_error) => Err(channel_error),
+            Err(error) => {
+                warn!(%error, "sozu did not list the frontends holding this key");
+                Holder::Unknown
+            }
         }
     }
 
@@ -1339,9 +1486,9 @@ mod tests {
     use sozu_command_lib::proto::command::{
         AddBackend, CertificateAndKey, Cluster, DeactivateListener, HeaderMatchKind,
         HeaderPredicate, ListenerType, PathRule, PathRuleKind, RemoveBackend, RemoveCertificate,
-        RequestHttpFrontend, RequestTcpFrontend, RequestUdpFrontend, SocketAddress,
-        TcpListenerConfig, TlsVersion, WorkerInfo, WorkerInfos,
+        SocketAddress, TcpListenerConfig, TlsVersion, WorkerInfo, WorkerInfos,
     };
+    use sozu_command_lib::state::ConfigState;
 
     /// A failure message shaped like the real thing: the main process wraps
     /// `StateError::Exists`'s Display in its own prefix. This is Sōzu 2.2.0's
@@ -1757,7 +1904,7 @@ mod tests {
     }
 
     /// A frontend teardown whose key the main process still holds afterwards
-    /// proves nothing either: the route it named is listed again (the
+    /// proves nothing either: the route it named is still held (the
     /// removal was reverted), or another cluster's route whose removal every
     /// worker refused is left in place. Both after a refusal and after 2.3's
     /// "nothing to remove".
@@ -1776,12 +1923,6 @@ mod tests {
                  HttpFrontend with address or id_bytes=36",
             )
         };
-        let listed = |front: RequestHttpFrontend| {
-            frontend_list_response(ListedFrontends {
-                http_frontends: vec![front],
-                ..ListedFrontends::default()
-            })
-        };
         let refused = failure_response(
             "could not apply request on the main process state: Invalid character 'z' at \
              position 0",
@@ -1797,7 +1938,7 @@ mod tests {
                 "evicted",
                 vec![
                     main_gone(),
-                    listed(http_front("stale", "/")),
+                    held_by("stale"),
                     ok_response(),
                     ok_response(),
                     refused.clone(),
@@ -1808,7 +1949,7 @@ mod tests {
                 "eviction-refused",
                 vec![
                     main_gone(),
-                    listed(http_front("stale", "/")),
+                    held_by("stale"),
                     every_worker_gone.clone(),
                     ok_response(),
                     refused.clone(),
@@ -1819,7 +1960,7 @@ mod tests {
                 "reverted",
                 vec![
                     every_worker_gone.clone(),
-                    listed(http_front("shadow", "/")),
+                    held_by("shadow"),
                     ok_response(),
                     refused.clone(),
                 ],
@@ -1829,7 +1970,7 @@ mod tests {
                 "nothing-left",
                 vec![
                     nothing_to_remove.clone(),
-                    listed(http_front("stale", "/")),
+                    held_by("stale"),
                     every_worker_gone.clone(),
                     ok_response(),
                     refused.clone(),
@@ -2324,10 +2465,7 @@ mod tests {
             &path,
             vec![
                 failure_response(EXISTS_MESSAGE_2_2_1), // the add: duplicate route key
-                frontend_list_response(ListedFrontends {
-                    http_frontends: vec![stored.clone()],
-                    ..ListedFrontends::default()
-                }), // the lookup
+                held_by("cluster-b"),                   // the lookup
                 ok_response(),                          // the repair remove
                 ok_response(),                          // the re-sent add
             ],
@@ -2343,14 +2481,7 @@ mod tests {
         let received = server.join().expect("fake sozu thread");
         let expected = vec![
             add.clone(),
-            RequestType::ListFrontends(FrontendFilters {
-                http: true,
-                https: false,
-                tcp: false,
-                domain: Some("lb.example.com".to_string()),
-                cluster_id: None,
-            })
-            .into(),
+            owner_lookup(&add).expect("frontend add"),
             RequestType::RemoveHttpFrontend(stored).into(),
             add,
         ];
@@ -2371,7 +2502,8 @@ mod tests {
             &path,
             vec![
                 failure_response(EXISTS_MESSAGE),   // the add: duplicate route key
-                failure_response("could not list"), // the lookup
+                failure_response("could not tell"), // the lookup
+                failure_response("could not list"), // the listing
                 ok_response(),                      // the repair remove (own payload)
                 failure_response("wrong hostname"), // the re-sent add: hard failure
             ],
@@ -2386,10 +2518,10 @@ mod tests {
         let received = server.join().expect("fake sozu thread");
         assert_eq!(
             received.len(),
-            4,
-            "the wire must show add, lookup, repair remove, failed re-add"
+            5,
+            "the wire must show add, lookup, listing, repair remove, failed re-add"
         );
-        assert_eq!(received[2], removal_for(&add).expect("frontend add"));
+        assert_eq!(received[3], removal_for(&add).expect("frontend add"));
         let _ = std::fs::remove_file(&path);
     }
 
@@ -2928,6 +3060,360 @@ mod tests {
         }
     }
 
+    /// The answer to a lookup of a key `cluster` holds, or nobody does
+    /// (verbatim; `a_lookup_names_the_holder_of_that_very_key` compares them
+    /// with the linked library's).
+    fn held_by(cluster: &str) -> Response {
+        lookup_response(&format!(
+            "; this key belongs to cluster {cluster}, left in place"
+        ))
+    }
+
+    fn held_by_nobody() -> Response {
+        lookup_response("")
+    }
+
+    fn lookup_response(holder: &str) -> Response {
+        Response {
+            message: format!(
+                "nothing to remove: cluster sozu-gateway/key-lookup does not exist (removed, or \
+                 never added), and none of its frontends or backends either{holder}"
+            ),
+            ..ok_response()
+        }
+    }
+
+    /// What Sōzu 2.3.7's main process answers `request` from `state`, workers
+    /// all acknowledging (`worker_request` and `list_frontend_command` in its
+    /// `bin/src/command/requests.rs`).
+    fn main_process_answer(state: &mut ConfigState, request: &Request) -> Response {
+        if let Some(RequestType::ListFrontends(filters)) = &request.request_type {
+            return frontend_list_response(state.list_frontends(filters.clone()));
+        }
+        match state.dispatch(request) {
+            Ok(()) => ok_response(),
+            Err(error) if state.removed_with_its_cluster(request, &error) => Response {
+                message: state.removed_with_its_cluster_message(request),
+                ..ok_response()
+            },
+            Err(error) => failure_response(&format!(
+                "could not apply request on the main process state: {error}"
+            )),
+        }
+    }
+
+    /// A fake Sōzu answering every request from `state` (see
+    /// [`main_process_answer`]), over a channel whose 64 KiB buffer closes the
+    /// connection on a larger answer. Its thread is detached: it accepts
+    /// connections for as long as the test runs.
+    fn serve_state(
+        path: &std::path::Path,
+        state: ConfigState,
+    ) -> Arc<std::sync::Mutex<ConfigState>> {
+        let state = Arc::new(std::sync::Mutex::new(state));
+        let listener = std::os::unix::net::UnixListener::bind(path).expect("bind fake sozu");
+        let served = state.clone();
+        thread::spawn(move || {
+            while let Ok((stream, _)) = listener.accept() {
+                stream.set_nonblocking(true).expect("set nonblocking");
+                let mut channel: Channel<Response, Request> =
+                    Channel::new(mio::net::UnixStream::from_std(stream), 16_384, 65_536);
+                channel.blocking().expect("set blocking");
+                while let Ok(request) =
+                    channel.read_message_blocking_timeout(Some(Duration::from_secs(5)))
+                {
+                    let answer = main_process_answer(&mut served.lock().expect("state"), &request);
+                    if channel.write_message(&answer).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        state
+    }
+
+    /// The lookup against the linked library's own state: it names the
+    /// cluster holding that very key — protocol, path, predicates, SNI — or
+    /// no cluster, or nobody, and changes nothing. A bump that rewords the
+    /// answer fails here.
+    #[test]
+    fn a_lookup_names_the_holder_of_that_very_key() {
+        let tcp = |cluster: &str, sni: Option<&str>| RequestTcpFrontend {
+            cluster_id: cluster.to_string(),
+            // Sōzu refuses an SNI route beside a catch-all on one address.
+            address: socket_address(if sni.is_some() { 9443 } else { 9000 }),
+            sni: sni.map(str::to_string),
+            ..RequestTcpFrontend::default()
+        };
+        let udp = |cluster: &str, port: u16| RequestUdpFrontend {
+            cluster_id: cluster.to_string(),
+            address: socket_address(port),
+            ..RequestUdpFrontend::default()
+        };
+        let redirect = |cluster: Option<&str>| RequestHttpFrontend {
+            cluster_id: cluster.map(str::to_string),
+            ..http_front("", "/redirect")
+        };
+        let below = RequestHttpFrontend {
+            hostname: "tenant.lb.example.com".to_string(),
+            ..http_front("below", "/")
+        };
+        let mut state = ConfigState::new();
+        for held in [
+            RequestType::add_http_frontend(http_front("plain", "/")),
+            RequestType::add_http_frontend(below),
+            RequestType::add_http_frontend(canary_front("canary")),
+            RequestType::add_http_frontend(redirect(None)),
+            RequestType::add_https_frontend(http_front("tls", "/")),
+            RequestType::AddTcpFrontend(tcp("tcproute/demo/db", None)),
+            RequestType::AddTcpFrontend(tcp("by-sni", Some("db.example.com"))),
+            RequestType::AddUdpFrontend(udp("dns", 9000)),
+        ] {
+            state.dispatch(&held.into()).expect("held frontend");
+        }
+        let before = state.list_frontends(FrontendFilters::default());
+
+        let cluster = |name: &str| Some(name.to_string());
+        for (request, holder) in [
+            (
+                RequestType::add_http_frontend(http_front("mine", "/")),
+                Some(cluster("plain")),
+            ),
+            (
+                RequestType::remove_http_frontend(canary_front("mine")),
+                Some(cluster("canary")),
+            ),
+            (
+                RequestType::add_http_frontend(redirect(Some("mine"))),
+                Some(None),
+            ),
+            (
+                RequestType::add_http_frontend(http_front("mine", "/v2")),
+                None,
+            ),
+            (
+                RequestType::add_https_frontend(http_front("mine", "/")),
+                Some(cluster("tls")),
+            ),
+            (
+                RequestType::remove_https_frontend(canary_front("mine")),
+                None,
+            ),
+            (
+                RequestType::AddTcpFrontend(tcp("mine", None)),
+                Some(cluster("tcproute/demo/db")),
+            ),
+            (
+                RequestType::RemoveTcpFrontend(tcp("mine", Some("DB.example.com"))),
+                Some(cluster("by-sni")),
+            ),
+            (
+                RequestType::AddUdpFrontend(udp("mine", 9000)),
+                Some(cluster("dns")),
+            ),
+            (RequestType::RemoveUdpFrontend(udp("mine", 9001)), None),
+        ] {
+            let request: Request = request.into();
+            let lookup = owner_lookup(&request).expect("a frontend request");
+            let answer = main_process_answer(&mut state, &lookup);
+            assert_eq!(answer.status, ResponseStatus::Ok as i32, "{answer:?}");
+            let expected = match &holder {
+                Some(Some(name)) => {
+                    assert_eq!(answer, held_by(name));
+                    KeyOwner::Cluster(name.clone())
+                }
+                Some(None) => KeyOwner::NoCluster,
+                None => {
+                    assert_eq!(answer, held_by_nobody());
+                    KeyOwner::Nobody
+                }
+            };
+            assert_eq!(key_owner(&answer.message), Some(expected), "{request:?}");
+            assert_eq!(
+                state.list_frontends(FrontendFilters::default()),
+                before,
+                "a lookup changes nothing"
+            );
+
+            // The removal built from that answer is the one Sōzu honours.
+            if let Some(owner) = holder {
+                let removal = removal_naming(&request, owner.as_deref()).expect("a removal");
+                state.clone().dispatch(&removal).expect("evicted");
+            }
+        }
+        assert_eq!(
+            owner_lookup(&RequestType::AddTcpListener(TcpListenerConfig::default()).into()),
+            None
+        );
+    }
+
+    /// An answer worded otherwise says nothing: read as "nobody", it would
+    /// let a teardown pass over a route that still serves.
+    #[test]
+    fn an_unknown_lookup_answer_is_not_read_as_nobody() {
+        let nobody = held_by_nobody().message;
+        for answer in [
+            String::new(),
+            "Did not find HttpFrontend with address or id_bytes=36".to_string(),
+            format!("{nobody}; key held by cluster a"),
+            format!("{nobody}; this key belongs to cluster a"),
+            format!("{nobody}; this key belongs to somebody, left in place"),
+            nobody.replace(LOOKUP_CLUSTER, "other"),
+        ] {
+            assert_eq!(key_owner(&answer), None, "{answer:?}");
+        }
+    }
+
+    /// An apex whose names below it make the frontend listing larger than the
+    /// command buffer, for which Sōzu closes the connection: the repair of
+    /// the apex's own route, and the teardown of a stale one, must not depend
+    /// on that listing.
+    #[test]
+    fn a_route_with_a_crowd_of_names_under_it_is_repaired_and_torn_down() {
+        let path = temp_socket_path("crowded-apex");
+        let front = |cluster: &str, hostname: &str| RequestHttpFrontend {
+            hostname: hostname.to_string(),
+            ..http_front(cluster, "/")
+        };
+        let mut state = ConfigState::new();
+        for apex in ["add.example.com", "remove.example.com"] {
+            state
+                .dispatch(&RequestType::AddHttpFrontend(front("stale", apex)).into())
+                .expect("the apex");
+            for n in 0..2_000 {
+                let below = format!("tenant-{n}.{apex}");
+                state
+                    .dispatch(&RequestType::AddHttpFrontend(front("crowd", &below)).into())
+                    .expect("a name under it");
+            }
+        }
+        let state = serve_state(&path, state);
+
+        let mut agent = SozuAgent::new(path.to_str().expect("utf-8 path"));
+        agent
+            .apply(&[
+                RequestType::AddHttpFrontend(front("wanted", "add.example.com")).into(),
+                RequestType::RemoveHttpFrontend(front("shadow", "remove.example.com")).into(),
+            ])
+            .expect("both converge");
+        let held = |cluster: &str| {
+            state
+                .lock()
+                .expect("state")
+                .list_frontends(FrontendFilters {
+                    cluster_id: Some(cluster.to_string()),
+                    ..FrontendFilters::default()
+                })
+                .http_frontends
+        };
+        assert_eq!(held("wanted"), vec![front("wanted", "add.example.com")]);
+        assert_eq!(held("stale"), vec![], "both stale routes are gone");
+        assert_eq!(held("crowd").len(), 4_000, "nothing else was touched");
+        assert_eq!(
+            agent.reconnects.load(Ordering::Relaxed),
+            0,
+            "no listing broke the connection"
+        );
+        drop(agent);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Sōzu honours a UDP removal only when it repeats the stored entry's
+    /// tags. This crate's callers send none, but another client of the command
+    /// socket may have: such an entry is evicted all the same, whether an add
+    /// wants its address or a teardown finds it there — under another cluster
+    /// or under the one it names.
+    #[test]
+    fn a_udp_frontend_stored_with_tags_is_evicted_as_stored() {
+        let path = temp_socket_path("tagged-udp");
+        let udp = |cluster: &str, port: u16| RequestUdpFrontend {
+            cluster_id: cluster.to_string(),
+            address: socket_address(port),
+            ..RequestUdpFrontend::default()
+        };
+        let tagged = |cluster: &str, port: u16| RequestUdpFrontend {
+            tags: [("owner".to_string(), "x".to_string())].into(),
+            ..udp(cluster, port)
+        };
+        let mut state = ConfigState::new();
+        for held in [
+            tagged("stale", 9000),
+            tagged("stale", 9001),
+            tagged("mine", 9002),
+            tagged("stale", 9003),
+        ] {
+            state
+                .dispatch(&RequestType::AddUdpFrontend(held).into())
+                .expect("held frontend");
+        }
+        let state = serve_state(&path, state);
+
+        let mut agent = SozuAgent::new(path.to_str().expect("utf-8 path"));
+        agent
+            .apply(&[
+                RequestType::AddUdpFrontend(udp("mine", 9000)).into(),
+                RequestType::RemoveUdpFrontend(udp("mine", 9001)).into(),
+                RequestType::RemoveUdpFrontend(udp("mine", 9002)).into(),
+            ])
+            .expect("all three converge");
+        let mut left = state
+            .lock()
+            .expect("state")
+            .list_frontends(FrontendFilters::default())
+            .udp_frontends;
+        left.sort_by_key(|front| front.address.port);
+        assert_eq!(left, vec![udp("mine", 9000), tagged("stale", 9003)]);
+        drop(agent);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// When the answer to the lookup cannot be read and Sōzu closes the
+    /// connection on the listing too, an add still tries its own payload.
+    #[test]
+    fn a_listing_that_breaks_the_connection_leaves_an_add_its_own_payload() {
+        let path = temp_socket_path("lookup-broken");
+        let answer = |channel: &mut Channel<Response, Request>, response: Response| {
+            let request = channel
+                .read_message_blocking_timeout(Some(Duration::from_secs(5)))
+                .expect("a request");
+            channel.write_message(&response).expect("write response");
+            request
+        };
+        let (seen, requests) = mpsc::channel();
+        let server = spawn_per_connection_fake_sozu(
+            &path,
+            vec![
+                Box::new(move |mut channel: Channel<Response, Request>| {
+                    answer(&mut channel, failure_response(EXISTS_MESSAGE_2_2_1));
+                    answer(&mut channel, failure_response("could not tell"));
+                    // The listing: read, then the connection is closed.
+                    let _ = channel.read_message_blocking_timeout(Some(Duration::from_secs(5)));
+                }),
+                Box::new(|mut channel: Channel<Response, Request>| {
+                    let _ = channel.read_message_blocking_timeout(Some(Duration::from_secs(5)));
+                }),
+                Box::new(move |mut channel: Channel<Response, Request>| {
+                    for _ in 0..2 {
+                        let request = answer(&mut channel, ok_response());
+                        seen.send(request).expect("test is listening");
+                    }
+                }),
+            ],
+        );
+        let add: Request = RequestType::AddHttpFrontend(http_front("mine", "/")).into();
+        let mut agent = SozuAgent::new(path.to_str().expect("utf-8 path"));
+        agent
+            .apply(std::slice::from_ref(&add))
+            .expect("repaired from its own payload");
+        drop(agent);
+        server.join().expect("fake sozu thread");
+        assert_eq!(
+            requests.iter().collect::<Vec<_>>(),
+            vec![removal_for(&add).expect("frontend add"), add]
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// The stored entry is found by the whole key Sōzu files it under, on the
     /// request's own protocol: another path on the same host, the same route
     /// on the other protocol, or another SNI on the same TCP address is never
@@ -3049,7 +3535,7 @@ mod tests {
     fn the_owner_query_lists_the_route_hostname_or_every_l4_frontend() {
         let http: Request = RequestType::RemoveHttpFrontend(http_front("a", "/")).into();
         assert_eq!(
-            owner_query(&http),
+            owner_query(&http, None),
             Some(
                 RequestType::ListFrontends(FrontendFilters {
                     http: true,
@@ -3063,7 +3549,7 @@ mod tests {
         );
         let udp: Request = RequestType::AddUdpFrontend(RequestUdpFrontend::default()).into();
         assert_eq!(
-            owner_query(&udp),
+            owner_query(&udp, None),
             Some(
                 RequestType::ListFrontends(FrontendFilters {
                     http: false,
@@ -3076,7 +3562,7 @@ mod tests {
             )
         );
         let listener: Request = RequestType::AddTcpListener(TcpListenerConfig::default()).into();
-        assert_eq!(owner_query(&listener), None);
+        assert_eq!(owner_query(&listener, None), None);
     }
 
     /// Since Sōzu 2.3.0 a UDP address held by another cluster is refused with
@@ -3110,10 +3596,7 @@ mod tests {
             &path,
             vec![
                 failure_response("TcpFrontend with id_bytes=12 already exists; remove it first"),
-                frontend_list_response(ListedFrontends {
-                    tcp_frontends: vec![stale.clone()],
-                    ..ListedFrontends::default()
-                }),
+                held_by("stale"),
                 ok_response(),
                 ok_response(),
             ],
@@ -3146,14 +3629,11 @@ mod tests {
                     "could not apply request on the main process state: Did not find \
                      HttpFrontend with address or id_bytes=36",
                 ),
-                frontend_list_response(ListedFrontends {
-                    http_frontends: vec![stale.clone()],
-                    ..ListedFrontends::default()
-                }),
+                held_by("stale"),
                 ok_response(),
                 // the second teardown finds nothing anywhere: tolerated
                 failure_response("Did not find HttpFrontend with address or id_bytes=36"),
-                frontend_list_response(ListedFrontends::default()),
+                held_by_nobody(),
             ],
         );
         let remove: Request = RequestType::RemoveHttpFrontend(http_front("shadow", "/")).into();
@@ -3180,6 +3660,7 @@ mod tests {
             &path,
             vec![
                 failure_response("Did not find HttpFrontend with address or id_bytes=36"),
+                failure_response("could not tell"),
                 failure_response("main process could not list frontends"),
             ],
         );
@@ -3187,15 +3668,15 @@ mod tests {
         let mut agent = SozuAgent::new(path.to_str().expect("utf-8 path"));
         let err = agent.apply(&[remove]).unwrap_err();
         assert!(
-            matches!(&err, SozuError::Failure(m) if m.contains("could not be listed")),
+            matches!(&err, SozuError::Failure(m) if m.contains("could not tell whether")),
             "{err:?}"
         );
         drop(agent);
-        assert_eq!(server.join().expect("fake sozu thread").len(), 2);
+        assert_eq!(server.join().expect("fake sozu thread").len(), 3);
         let _ = std::fs::remove_file(&path);
     }
 
-    /// A removal Sōzu refuses although its listing holds exactly that entry is
+    /// A removal Sōzu refuses although it holds exactly that entry is
     /// not a stale owner: evicting it would resend the same refused removal.
     #[test]
     fn a_teardown_whose_lookup_finds_the_same_entry_is_tolerated_once() {
@@ -3205,10 +3686,7 @@ mod tests {
             &path,
             vec![
                 failure_response("Did not find HttpFrontend with address or id_bytes=36"),
-                frontend_list_response(ListedFrontends {
-                    http_frontends: vec![front.clone()],
-                    ..ListedFrontends::default()
-                }),
+                held_by("shadow"),
             ],
         );
         let remove: Request = RequestType::RemoveHttpFrontend(front).into();
@@ -3226,13 +3704,7 @@ mod tests {
         let path = temp_socket_path("repair-abandon");
         let server = spawn_scripted_fake_sozu(
             &path,
-            vec![
-                failure_response(EXISTS_MESSAGE_2_2_1),
-                frontend_list_response(ListedFrontends {
-                    http_frontends: vec![http_front("stale", "/")],
-                    ..ListedFrontends::default()
-                }),
-            ],
+            vec![failure_response(EXISTS_MESSAGE_2_2_1), held_by("stale")],
         );
         let add: Request = RequestType::AddHttpFrontend(http_front("mine", "/")).into();
         let checks = std::cell::Cell::new(0);
@@ -3330,7 +3802,7 @@ mod tests {
         assert_eq!(removal_for(&add_tls), Some(remove_tls.clone()));
         for (request, https) in [(&add, false), (&remove, false), (&add_tls, true)] {
             assert_eq!(
-                owner_query(request),
+                owner_query(request, None),
                 Some(
                     RequestType::ListFrontends(FrontendFilters {
                         http: !https,
@@ -3379,10 +3851,7 @@ mod tests {
                     "could not apply request on the main process state: HttpFrontend with \
                      id_bytes=64 already exists; remove it first",
                 ),
-                frontend_list_response(ListedFrontends {
-                    http_frontends: vec![http_front("base", "/"), stale.clone()],
-                    ..ListedFrontends::default()
-                }),
+                held_by("stale"),
                 ok_response(),
                 ok_response(),
             ],
@@ -3407,7 +3876,7 @@ mod tests {
     /// A header-matched route's removal settled as already gone cuts the
     /// replayable head exactly where a plain route's does: the main process's
     /// own refusal proves it gone, every worker refusing it does not, and
-    /// neither does the route listed again (the removal reverted). Its key
+    /// neither does the route still held (the removal reverted). Its key
     /// carries its predicates, so the plain route on the same hostname, path
     /// and method — and, for the plain removal, the canary — is another key:
     /// not what the lookup finds, and never evicted.
@@ -3426,11 +3895,14 @@ mod tests {
             "could not apply request on the main process state: Invalid character 'z' at \
              position 0",
         );
-        let listed = |fronts: Vec<RequestHttpFrontend>| {
-            frontend_list_response(ListedFrontends {
-                http_frontends: fronts,
-                ..ListedFrontends::default()
-            })
+        let looked_up = |removal: &Request, fronts: Vec<RequestHttpFrontend>| {
+            let mut state = ConfigState::new();
+            for front in fronts {
+                state
+                    .dispatch(&RequestType::add_http_frontend(front).into())
+                    .expect("held frontend");
+            }
+            main_process_answer(&mut state, &owner_lookup(removal).expect("frontend"))
         };
         for (verb, removed, sibling, removal) in [
             (
@@ -3471,7 +3943,12 @@ mod tests {
                 let path = temp_socket_path(&format!("cut-{verb}-{name}"));
                 let server = spawn_scripted_fake_sozu(
                     &path,
-                    vec![answer, listed(holders), ok_response(), refused.clone()],
+                    vec![
+                        answer,
+                        looked_up(&remove, holders),
+                        ok_response(),
+                        refused.clone(),
+                    ],
                 );
                 let batch: Vec<Request> = vec![
                     remove.clone(),
@@ -3519,10 +3996,7 @@ mod tests {
                         .to_string(),
                     content: None,
                 },
-                frontend_list_response(ListedFrontends {
-                    http_frontends: vec![stale.clone()],
-                    ..ListedFrontends::default()
-                }),
+                held_by("stale"),
                 ok_response(),
             ],
         );
@@ -3541,15 +4015,11 @@ mod tests {
     #[test]
     fn a_stale_route_no_worker_serves_does_not_fail_the_batch() {
         let path = temp_socket_path("orphan-ghost");
-        let stale = http_front("stale", "/");
         let server = spawn_scripted_fake_sozu(
             &path,
             vec![
                 failure_response("Did not find HttpFrontend with address or id_bytes=36"),
-                frontend_list_response(ListedFrontends {
-                    http_frontends: vec![stale],
-                    ..ListedFrontends::default()
-                }),
+                held_by("stale"),
                 failure_response(
                     "0: Could not execute order on config state: Did not find HttpFrontend \
                      with address or id_bytes=36, 1: Could not execute order on config state: \
