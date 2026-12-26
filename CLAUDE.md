@@ -509,7 +509,9 @@ The CRDs are **optional**, in two tiers: GatewayClass/Gateway/HTTPRoute/Referenc
 are *optional* (missing ⇒ no layer-4 or gRPC routing, no ListenerSet to answer, or no policy to
 honour; everything else unaffected). BackendTLSPolicy is probed and watched **whatever the required tier
 says**, since it closes the ports an Ingress proxies to as well; its ConfigMaps only with the
-required tier, by an instance that serves Gateways, since only status towards a Gateway reads them.
+required tier, by an instance that serves Gateways and writes Gateway API status
+(`watches_config_maps`; the chart's grant follows `rbac.allowGatewayStatusWrites`), since only
+status towards a Gateway reads them.
 `crd_served` reads **only a 404** as absent, so the RBAC grant must cover every probed kind: the
 v1.6.1 standard channel ships tcproutes/udproutes/grpcroutes/listenersets/backendtlspolicies, and
 an ungranted probe answers **403**, which is fatal by design. **ListenerSets are never attached**:
