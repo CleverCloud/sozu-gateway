@@ -3939,6 +3939,108 @@ fn a_grpc_route_deep_name_on_an_https_wildcard_listener_needs_a_certificate() {
     assert_eq!(listener(&out, "https").attached_routes, 0);
 }
 
+/// On an HTTPS listener without a hostname, a GRPCRoute's names no
+/// certificate covers are served and reported, as an HTTPRoute's are.
+#[test]
+fn a_grpc_route_name_served_with_the_default_certificate_is_reported() {
+    let mut inputs = inputs(vec![grpc_route_at(
+        "echo",
+        "2026-01-01T00:00:00Z",
+        Some("https"),
+        Some(&["app.example.com", "uncovered.example.org"]),
+        echo_rule("grpc"),
+    )]);
+    inputs.gateways = arcs(vec![from_json(json!({
+        "metadata": { "name": "gw", "namespace": "demo" },
+        "spec": { "gatewayClassName": "sozu", "listeners": [
+            { "name": "https", "protocol": "HTTPS", "port": 443,
+              "tls": { "mode": "Terminate", "certificateRefs": [{ "name": "app-tls" }] } }
+        ]}
+    }))]);
+    let out = build(&h2c(), &inputs);
+    let parent = &route(&out, RouteKind::GrpcRoute, "echo").parents[0];
+    assert!(parent.accepted, "{parent:?}");
+    assert_eq!(
+        parent.problems,
+        [Problem::DefaultCertificateServed {
+            hostnames: vec!["uncovered.example.org".into()],
+            listener: "https".into(),
+        }]
+    );
+    assert_eq!(out.ir.frontends.len(), 2, "{:?}", out.ir.frontends);
+}
+
+/// Only the names still served once the frontends are arbitrated are
+/// reported: on a hostname the route is refused on, or whose every match an
+/// older route took, nothing of it is answered with any certificate. `error`
+/// answers a method alone `UNAVAILABLE`, which `higher`'s service alone makes
+/// Sōzu unable to order; `late` asks for the very match of `first`.
+#[test]
+fn a_name_arbitration_leaves_unserved_is_not_reported_with_the_default_certificate() {
+    let on = |name: &str, created: &str, hostnames: &[&str], rules| {
+        grpc_route_at(name, created, Some("https"), Some(hostnames), rules)
+    };
+    let mut inputs = inputs(vec![
+        on(
+            "higher",
+            "2025-01-01T00:00:00Z",
+            &["refused.example.org"],
+            json!([{ "matches": [{ "method": { "service": "pkg.Echo" } }],
+                     "backendRefs": [{ "name": "api", "port": 8080 }] }]),
+        ),
+        on(
+            "error",
+            "2026-01-01T00:00:00Z",
+            &["refused.example.org", "kept.example.org"],
+            json!([{ "matches": [{ "method": { "method": "Say" } }],
+                     "backendRefs": [{ "name": "nope", "port": 8080 }] }]),
+        ),
+        on(
+            "first",
+            "2025-01-01T00:00:00Z",
+            &["taken.example.org"],
+            echo_rule("grpc"),
+        ),
+        on(
+            "late",
+            "2026-01-01T00:00:00Z",
+            &["taken.example.org"],
+            echo_rule("api"),
+        ),
+    ]);
+    inputs.gateways = arcs(vec![from_json(json!({
+        "metadata": { "name": "gw", "namespace": "demo" },
+        "spec": { "gatewayClassName": "sozu", "listeners": [
+            { "name": "https", "protocol": "HTTPS", "port": 443,
+              "tls": { "mode": "Terminate", "certificateRefs": [{ "name": "app-tls" }] } }
+        ]}
+    }))]);
+    let out = build(&h2c(), &inputs);
+    let reported = |name: &str| -> Vec<String> {
+        let parent = &route(&out, RouteKind::GrpcRoute, name).parents[0];
+        parent
+            .problems
+            .iter()
+            .filter_map(|p| match p {
+                Problem::DefaultCertificateServed { hostnames, .. } => Some(hostnames.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    };
+    assert_eq!(reported("higher"), ["refused.example.org"]);
+    assert_eq!(reported("error"), ["kept.example.org"]);
+    assert_eq!(reported("first"), ["taken.example.org"]);
+    assert!(reported("late").is_empty(), "{:?}", reported("late"));
+    let reason = |name: &str| {
+        route(&out, RouteKind::GrpcRoute, name).parents[0]
+            .accepted_reason
+            .to_string()
+    };
+    assert_eq!(reason("error"), "UnsupportedValue");
+    assert_eq!(reason("late"), "RouteCollision");
+}
+
 /// An HTTPS listener asked to validate client certificates is refused, and
 /// so takes no GRPCRoute either: a refused listener is no binding target, and
 /// no HTTPS frontend is programmed for a call it would have carried.

@@ -615,6 +615,23 @@ pub enum Problem {
         hostname: String,
         listener: String,
     },
+    /// HTTPRoute or GRPCRoute hostnames served on the HTTPS listener
+    /// `listener`, which declares no `hostname`, that no certificate at that
+    /// Sōzu listener is registered for. Such a listener takes any name a route
+    /// brings, but its certificates are registered under their own SANs only,
+    /// so Sōzu answers the TLS handshake for the others with its built-in
+    /// default certificate, which clients refuse. Reported only: the names
+    /// stay programmed, unlike [`Problem::HostnameWithoutCertificate`], since
+    /// a client that does not verify the certificate is served. One problem
+    /// per listener, whatever the number of names. A wildcard hostname is
+    /// listed when no certificate is registered for that wildcard, though
+    /// names under it may have certificates of their own; a route without
+    /// hostnames names nothing to check, and is not told. The problem is the
+    /// route's, not the listener's: [`Problem::listener`] is `None`.
+    DefaultCertificateServed {
+        hostnames: Vec<String>,
+        listener: String,
+    },
     // Gateway API (Phase 2) — features Sōzu or this phase does not cover yet.
     UnsupportedTlsMode {
         mode: String,
@@ -1089,6 +1106,7 @@ impl Problem {
             Problem::InvalidPathRegex { .. } => "InvalidPathRegex",
             Problem::InvalidHostname { .. } => "InvalidHostname",
             Problem::HostnameWithoutCertificate { .. } => "HostnameWithoutCertificate",
+            Problem::DefaultCertificateServed { .. } => "DefaultCertificateServed",
             Problem::UnsupportedTlsMode { .. } => "UnsupportedTlsMode",
             Problem::UnsupportedProtocol { .. } => "UnsupportedProtocol",
             Problem::UnsupportedAppProtocol { .. } => "UnsupportedAppProtocol",
@@ -1306,6 +1324,36 @@ fn claimed_names_message(secret: &str, names: &[ClaimedName]) -> String {
     clip(&message, CLAIMED_NAMES_MESSAGE_BUDGET).into_owned()
 }
 
+/// The [`Problem::DefaultCertificateServed`] message: the first few names,
+/// the others counted.
+fn default_certificate_message(hostnames: &[String], listener: &str) -> String {
+    /// A hostname or the listener's name, each, up to 253 bytes long; with
+    /// the fixed text, the names listed always fit [`EVENT_NOTE_BUDGET`].
+    const PIECE: usize = 120;
+    /// Names listed at most.
+    const SHOWN: usize = 3;
+    let mut names = hostnames
+        .iter()
+        .take(SHOWN)
+        .map(|name| format!("{:?}", clip(name, PIECE)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if hostnames.len() > SHOWN {
+        names.push_str(&format!(" and {} more", hostnames.len() - SHOWN));
+    }
+    let wildcard = if hostnames.iter().any(|name| name.starts_with("*.")) {
+        " (under a wildcard, for every name without a certificate of its own)"
+    } else {
+        ""
+    };
+    format!(
+        "no certificate at HTTPS listener {}, which declares no hostname, is registered for \
+         {names}: still served there, but with Sōzu's default certificate, which TLS clients \
+         refuse{wildcard}; add a certificate naming the hostname to the listener",
+        clip(listener, PIECE)
+    )
+}
+
 /// The most any [`Problem`] message takes, in bytes. Every message is an
 /// Event note, refused past 1 kB and then never retried (see
 /// [`CLAIMED_NAMES_MESSAGE_BUDGET`], the same budget), and many carry
@@ -1449,6 +1497,10 @@ impl std::fmt::Display for Unbounded<'_> {
                  at that listener is registered for it; it is not served there, rather than \
                  with Sōzu's default certificate"
             ),
+            Problem::DefaultCertificateServed {
+                hostnames,
+                listener,
+            } => f.write_str(&default_certificate_message(hostnames, listener)),
             Problem::UnsupportedTlsMode { mode } => {
                 write!(f, "TLS mode {mode:?} is not supported (Terminate only)")
             }
@@ -5482,6 +5534,40 @@ pub fn build(cfg: &BuildConfig, inputs: &Inputs) -> BuildOutput {
             .filter(|sf| served.contains(&route_key(&sf.frontend)))
             .collect()
     };
+    // Told only now, of the names a parent still has a frontend for: one it
+    // is refused on, or loses every match of to another route, is not served
+    // with any certificate by it.
+    if !gw.default_certificate.is_empty() {
+        let served: BTreeSet<(&FrontendSource, SocketAddr, &str)> = frontends
+            .iter()
+            .chain(&folded)
+            .filter(|sf| sf.frontend.tls)
+            .map(|sf| {
+                (
+                    &sf.source,
+                    sf.frontend.listener,
+                    sf.frontend.hostname.as_str(),
+                )
+            })
+            .collect();
+        for mut names in std::mem::take(&mut gw.default_certificate) {
+            names
+                .hostnames
+                .retain(|h| served.contains(&(&names.source, names.bind, h.as_str())));
+            if names.hostnames.is_empty() {
+                continue;
+            }
+            let problem = Problem::DefaultCertificateServed {
+                hostnames: names.hostnames,
+                listener: names.listener,
+            };
+            if let Some(p) = route_parent(&mut gw.routes, &route_at, &names.source) {
+                if !p.problems.contains(&problem) {
+                    p.problems.push(problem);
+                }
+            }
+        }
+    }
     settle_health_checks(
         &mut clusters,
         &frontends,

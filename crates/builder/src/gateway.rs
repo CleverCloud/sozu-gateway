@@ -318,6 +318,19 @@ pub(crate) struct GatewayBuildResults {
     /// toward in `attachedRoutes`, by name, once per count: what it stops
     /// counting toward when arbitrating the frontends takes `Accepted` away.
     pub attachments: BTreeMap<FrontendSource, Vec<String>>,
+    /// The names route parents attach without a certificate for them, told on
+    /// each parent once arbitrating the frontends settles which it serves.
+    pub default_certificate: Vec<DefaultCertificateNames>,
+}
+
+/// The hostnames of one route parent that one HTTPS listener without a
+/// hostname takes though no certificate is registered for them
+/// ([`default_certificate_hostnames`]).
+pub(crate) struct DefaultCertificateNames {
+    pub source: FrontendSource,
+    pub listener: String,
+    pub bind: SocketAddr,
+    pub hostnames: Vec<String>,
 }
 
 /// A listener protocol this controller serves, and the route kinds that bind
@@ -961,6 +974,7 @@ pub(crate) fn build_gateway(
     let mut routes = Vec::new();
     let mut attached: BTreeMap<(String, String, String), i32> = BTreeMap::new();
     let mut attachments: BTreeMap<FrontendSource, Vec<String>> = BTreeMap::new();
+    let mut default_certificate = Vec::new();
     let mut holds = ListenerHolds::new();
     // Every certificate is loaded by now, the Ingresses' included.
     let registered = registered_sni_names(certificates);
@@ -1020,6 +1034,7 @@ pub(crate) fn build_gateway(
                     &registered,
                     &mut attached,
                     &mut attachments,
+                    &mut default_certificate,
                     &mut holds,
                     |matching, source, outcome| {
                         let before = frontends.len();
@@ -1079,6 +1094,7 @@ pub(crate) fn build_gateway(
                     &registered,
                     &mut attached,
                     &mut attachments,
+                    &mut default_certificate,
                     &mut holds,
                     |matching, source, outcome| {
                         let before = frontends.len();
@@ -1153,6 +1169,7 @@ pub(crate) fn build_gateway(
         l4_frontends,
         l4_carriers,
         attachments,
+        default_certificate,
     }
 }
 
@@ -1340,7 +1357,9 @@ struct ParentOutcome {
 ///
 /// Returns the route's result, `None` when no parentRef names one of our
 /// Gateways. `attached` counts the route once per listener it binds to, and
-/// `attachments` records which, per parent ([`GatewayBuildResults::attachments`]).
+/// `attachments` records which, per parent ([`GatewayBuildResults::attachments`]);
+/// `default_certificate` gathers the names no certificate covers
+/// ([`GatewayBuildResults::default_certificate`]).
 #[allow(clippy::too_many_arguments)]
 fn attach_http_family_route(
     route: &HttpFamilyRoute,
@@ -1349,6 +1368,7 @@ fn attach_http_family_route(
     registered: &BTreeMap<SocketAddr, BTreeSet<String>>,
     attached: &mut BTreeMap<(String, String, String), i32>,
     attachments: &mut BTreeMap<FrontendSource, Vec<String>>,
+    default_certificate: &mut Vec<DefaultCertificateNames>,
     holds: &mut ListenerHolds,
     mut attach_rules: impl FnMut(
         &[(&ListenerInfo, Vec<String>)],
@@ -1487,6 +1507,18 @@ fn attach_http_family_route(
             (false, "RouteKindConflict")
         } else {
             serves = attach_rules(&matching, &source, &mut outcome);
+            for (l, hosts) in &matching {
+                let Some(bind) = l.bind else { continue };
+                let hostnames = default_certificate_hostnames(l, hosts, registered);
+                if !hostnames.is_empty() {
+                    default_certificate.push(DefaultCertificateNames {
+                        source: source.clone(),
+                        listener: l.name.clone(),
+                        bind,
+                        hostnames,
+                    });
+                }
+            }
             // The Gateway API accepts a route as soon as one of its rules
             // is implemented, and reports the rules it drops in
             // `PartiallyInvalid` (written from `dropped_rules`); only a
@@ -4198,7 +4230,8 @@ fn registered_sni_names(certificates: &[ClaimedCert]) -> BTreeMap<SocketAddr, BT
 /// under a `*.` one label above it (`registered`, see
 /// [`registered_sni_names`]); otherwise it is withheld, for the caller to
 /// report. An HTTP listener, and an HTTPS one without a hostname, keep every
-/// name.
+/// name; those the latter serves without a certificate for them are reported
+/// ([`default_certificate_hostnames`]).
 fn listener_hostnames(
     route: Option<&[String]>,
     l: &ListenerInfo,
@@ -4215,6 +4248,41 @@ fn listener_hostnames(
         crate::tls_covers(&own, &host)
             || at_bind.is_some_and(|names| crate::tls_covers(names, &host))
     })
+}
+
+/// Of the names `hosts` a route attaches to listener `l`, those Sōzu answers
+/// with its built-in default certificate, no certificate at the same bind
+/// being registered for them (`registered`, see [`registered_sni_names`]).
+///
+/// Only an HTTPS listener without a hostname has any: with one,
+/// [`listener_hostnames`] withholds them. Here they are served, as they always
+/// were, and reported once arbitration tells which still have a frontend. The
+/// catch-all `*` of a route without hostnames is no name a certificate could be
+/// expected to cover, so it is left out.
+fn default_certificate_hostnames(
+    l: &ListenerInfo,
+    hosts: &[String],
+    registered: &BTreeMap<SocketAddr, BTreeSet<String>>,
+) -> Vec<String> {
+    if l.protocol != Some(ListenerProtocol::Https) || l.hostname.is_some() {
+        return Vec::new();
+    }
+    let at_bind = l.bind.and_then(|bind| registered.get(&bind));
+    let covered = |host: &str| {
+        at_bind.is_some_and(|names| {
+            crate::tls_covers(names, host)
+                // A certificate naming the bare `*` answers for one label, as
+                // any wildcard does in Sōzu's lookup.
+                || (!host.contains('.') && names.contains("*"))
+        })
+    };
+    let mut uncovered: Vec<String> = Vec::new();
+    for host in hosts {
+        if host != "*" && !covered(&host.to_ascii_lowercase()) && !uncovered.contains(host) {
+            uncovered.push(host.clone());
+        }
+    }
+    uncovered
 }
 
 // ----------------------------------------------------------------------------
