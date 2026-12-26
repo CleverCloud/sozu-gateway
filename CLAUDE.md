@@ -816,16 +816,19 @@ changes.
   on 2.3.2 and 2.3.6, whose message is about 12% larger, [docs/probes/](docs/probes/); the
   upstream fix, #1931, ships in 2.3.7, where the worker drops the oversized answer and the scrape
   answers `200` without that worker's series, which nothing in `/metrics` flags; at a smaller
-  size the main process already refuses the merged answer and the scrape answers `503` — read in
+  size the main process already refuses the merged answer and the scrape has no Sōzu series — read in
   its changelog and source, measured once on a local 2.3.7 binary, no record under docs/probes/
   yet) —
   and rendering the returned `AggregatedMetrics` with the pure
   [`prometheus` crate](crates/prometheus), prefixed by the controller's own health signals
   (`sozu_gw_controller_*`, incl. the last-successful-reconcile timestamp — the staleness alert).
-  It is best-effort and orthogonal to routing: a socket
-  error returns `503`, never a panic. Sōzu's histogram buckets are already cumulative (`le`), so they
-  map straight onto Prometheus `_bucket`; `Percentiles` become a `summary` (Sōzu only max-merges them
-  across workers — the companion `*_histogram` is the accurate aggregate).
+  It is best-effort and orthogonal to routing: the controller's own series are always served, with
+  `200`, and when Sōzu cannot be queried (a socket error, another scrape querying, no answer within
+  `QUERY_TIMEOUT`, kept under Prometheus's default 10 s scrape timeout) its series are left out and
+  `sozu_gw_controller_sozu_metrics_up` reads `0`, never a panic. Sōzu's histogram buckets are
+  already cumulative (`le`), so they map straight onto Prometheus `_bucket`; `Percentiles` become a
+  `summary` (Sōzu only max-merges them across workers — the companion `*_histogram` is the accurate
+  aggregate).
 - The Sōzu command socket takes a **bare length-prefixed `Request`**; replies come back as
   `Processing` → `Ok`/`Failure`, so every send loops until a terminal status — and the first reply
   may already be terminal (a refusal by the main process, or 2.3's `Ok` "nothing to remove").

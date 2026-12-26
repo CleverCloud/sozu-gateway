@@ -49,6 +49,7 @@ use sozu_gw_translator as tr;
 mod changes;
 mod events;
 mod health;
+mod http_server;
 mod metrics;
 mod provision;
 mod scope;

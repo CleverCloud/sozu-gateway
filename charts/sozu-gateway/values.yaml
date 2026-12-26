@@ -131,7 +131,9 @@ controller:
 # Prometheus /metrics on the controller. Each scrape serves the controller's own
 # health signals (sozu_gw_controller_*: last successful reconcile, failures,
 # shadow resets) and pulls Sōzu's data-plane metrics over the command socket
-# (Sōzu has no native /metrics endpoint).
+# (Sōzu has no native /metrics endpoint). When Sōzu cannot be queried within 8 s,
+# the scrape still answers 200 with the controller's signals alone, and
+# sozu_gw_controller_sozu_metrics_up reads 0: alert on it rather than on `up`.
 #
 # On by default: without it there is no record of what the data plane was doing,
 # and nobody turns metrics on *after* the outage that needed them. A scrape is
@@ -150,8 +152,9 @@ metrics:
   # and still so on 2.3.2 and 2.3.6, whose message is about 12% larger
   # (docs/probes/metrics-no-clusters_sozu-2.3.6_2026-11-23.txt). Sōzu 2.3.7, the
   # image this chart ships, drops the oversized answer and keeps serving, so the
-  # scrape fails instead: a 503 once the workers' merged answer outgrows the
-  # buffer, then a 200 that silently lacks the oversized workers' series.
+  # scrape loses series instead: all of Sōzu's once the workers' merged answer
+  # outgrows the buffer (sozu_gw_controller_sozu_metrics_up reads 0), then,
+  # silently, those of the oversized workers.
   # The size grows with the Services that have
   # received traffic: a local run on 2.2.1 with these buffers wedged somewhere
   # between 2 000 and 2 500, an order of magnitude rather than a limit to plan

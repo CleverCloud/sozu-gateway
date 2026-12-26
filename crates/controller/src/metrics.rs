@@ -4,16 +4,16 @@
 //! Sōzu has no native Prometheus endpoint; on each scrape this handler pulls its
 //! aggregated metrics over the command socket (a `QueryMetrics` request) and
 //! renders them with the pure `sozu-gw-prometheus` crate, prefixed by the
-//! controller's own [`SelfMetrics`]. Best-effort: a socket
-//! hiccup yields `503`, never a panic, and a bind failure simply disables the
-//! endpoint — routing is never affected.
+//! controller's own [`SelfMetrics`]. Best-effort: when Sōzu cannot be queried
+//! its part is left out and `sozu_gw_controller_sozu_metrics_up` says so, never
+//! a panic, and a bind failure simply disables the endpoint — routing is never
+//! affected.
 //!
 //! The query asks for process-level metrics only unless per-cluster series
 //! were opted into (see [`query_options`]): a per-cluster query can wedge the
 //! data plane, which no monitoring aid is worth.
 //!
-//! Hand-rolled on a `TcpListener` for the same reason as the health server, and
-//! it reuses that module's request-line parser.
+//! Served by the `http_server` module, as the health endpoints are.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -21,10 +21,11 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sozu_gw_agent::{QueryMetricsOptions, SozuAgentHandle};
-use tokio::io::AsyncWriteExt;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tracing::{debug, error, warn};
+
+use crate::http_server::{self, Response};
 
 /// Prometheus text exposition content type (legacy `0.0.4`).
 const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -105,7 +106,9 @@ impl SelfMetrics {
 /// FIFO socket-worker with routing applies, so an unbounded await under a hung
 /// socket would park one tokio task per scrape forever. Note the bound is on
 /// *our* wait: a timed-out job still completes on the worker thread eventually.
-const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+/// It stays under Prometheus's default scrape timeout, 10 s: past that the
+/// scraper is gone, and the controller's own series would be lost with it.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// The `QueryMetrics` options one scrape sends.
 ///
@@ -161,113 +164,77 @@ async fn serve(
     self_metrics: Arc<SelfMetrics>,
     per_cluster: bool,
 ) {
-    // At most one scrape in flight: concurrent scrapers would stack
+    // At most one query in flight: concurrent scrapers would stack
     // `QueryMetrics` jobs in the socket-worker queue ahead of routing
-    // applies. A busy scrape gets an immediate 503 (Prometheus retries on
-    // its next cycle) instead of queueing.
-    let scrape_permit = Arc::new(Semaphore::new(1));
-    loop {
-        match listener.accept().await {
-            Ok((mut sock, _)) => {
-                let agent = agent.clone();
-                let scrape_permit = scrape_permit.clone();
-                let self_metrics = self_metrics.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = serve_one(
-                        &mut sock,
-                        &agent,
-                        &scrape_permit,
-                        &self_metrics,
-                        per_cluster,
-                    )
-                    .await
-                    {
-                        debug!(error = %e, "metrics connection error");
-                    }
-                });
+    // applies. A scrape that finds one running answers at once without
+    // Sōzu's metrics (the next cycle tries again) instead of queueing.
+    let query_permit = Arc::new(Semaphore::new(1));
+    let handler = move |path: String| {
+        let agent = agent.clone();
+        let query_permit = query_permit.clone();
+        let self_metrics = self_metrics.clone();
+        async move {
+            match path.as_str() {
+                "/metrics" => {
+                    metrics_response(&agent, &query_permit, &self_metrics, per_cluster).await
+                }
+                _ => Response::text("404 Not Found", "not found\n"),
             }
-            Err(e) => warn!(error = %e, "metrics accept error"),
         }
+    };
+    http_server::serve(listener, "metrics", handler).await;
+}
+
+/// Build the `/metrics` response: the controller's own series, whatever state
+/// Sōzu is in, then Sōzu's when they could be had. A Sōzu that is stuck or gone
+/// is when the controller's signals matter most, and they need no socket.
+async fn metrics_response(
+    agent: &SozuAgentHandle,
+    query_permit: &Semaphore,
+    self_metrics: &SelfMetrics,
+    per_cluster: bool,
+) -> Response {
+    let sozu = sozu_metrics(agent, query_permit, per_cluster).await;
+    let body = format!(
+        "{}\
+         # HELP sozu_gw_controller_sozu_metrics_up Whether Sōzu answered this scrape's metrics query (1) or its metrics are left out (0).\n\
+         # TYPE sozu_gw_controller_sozu_metrics_up gauge\n\
+         sozu_gw_controller_sozu_metrics_up {}\n\
+         {}",
+        self_metrics.render(),
+        u8::from(sozu.is_some()),
+        sozu.unwrap_or_default(),
+    );
+    Response {
+        status: "200 OK",
+        content_type: CONTENT_TYPE,
+        body,
     }
 }
 
-async fn serve_one(
-    sock: &mut TcpStream,
+/// Sōzu's part of the exposition: one permit-gated, time-bounded `QueryMetrics`
+/// round-trip. `None` on every failure mode (busy, socket error, timeout).
+async fn sozu_metrics(
     agent: &SozuAgentHandle,
-    scrape_permit: &Semaphore,
-    self_metrics: &SelfMetrics,
+    query_permit: &Semaphore,
     per_cluster: bool,
-) -> std::io::Result<()> {
-    let mut buf = [0u8; 256];
-    let n = crate::health::read_head(sock, &mut buf).await?;
-    let (status, content_type, body): (&str, &str, String) =
-        match crate::health::request_path(&buf[..n]) {
-            Some("/metrics") => {
-                metrics_response(agent, scrape_permit, self_metrics, per_cluster).await
-            }
-            _ => ("404 Not Found", "text/plain", "not found\n".to_string()),
-        };
-    let response = format!(
-        "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    sock.write_all(response.as_bytes()).await?;
-    sock.flush().await
-}
-
-/// Build the `/metrics` response: one permit-gated, time-bounded `QueryMetrics`
-/// round-trip. Every failure mode (busy, socket error, timeout) is a `503`,
-/// never a panic — the endpoint stays best-effort and orthogonal to routing.
-async fn metrics_response(
-    agent: &SozuAgentHandle,
-    scrape_permit: &Semaphore,
-    self_metrics: &SelfMetrics,
-    per_cluster: bool,
-) -> (&'static str, &'static str, String) {
+) -> Option<String> {
     // `try_acquire`, not `acquire`: a second scraper must fail fast, not park
     // behind the first one (that queue growth is exactly the failure mode).
-    let Ok(_permit) = scrape_permit.try_acquire() else {
-        debug!("metrics scrape rejected: another scrape is in flight");
-        return (
-            "503 Service Unavailable",
-            "text/plain",
-            "another scrape is in flight\n".to_string(),
-        );
+    let Ok(_permit) = query_permit.try_acquire() else {
+        debug!("sozu metrics left out: another scrape is querying them");
+        return None;
     };
-    match tokio::time::timeout(
-        QUERY_TIMEOUT,
-        agent.query_metrics(query_options(per_cluster)),
-    )
-    .await
-    {
-        Ok(Ok(metrics)) => (
-            "200 OK",
-            CONTENT_TYPE,
-            // Self-metrics first, then the data plane's. The Sōzu-down case
-            // stays a 503 (documented; Prometheus flags the target down —
-            // loud); the self-metrics matter for the *silent* modes, where
-            // scrapes still succeed while reconciliation is stuck.
-            format!(
-                "{}{}",
-                self_metrics.render(),
-                sozu_gw_prometheus::render(&metrics)
-            ),
-        ),
+    let query = agent.query_metrics(query_options(per_cluster));
+    match tokio::time::timeout(QUERY_TIMEOUT, query).await {
+        Ok(Ok(metrics)) => Some(sozu_gw_prometheus::render(&metrics)),
         Ok(Err(e)) => {
             warn!(error = %e, "failed to query sozu metrics");
-            (
-                "503 Service Unavailable",
-                "text/plain",
-                "metrics unavailable\n".to_string(),
-            )
+            None
         }
         Err(_elapsed) => {
             warn!("sozu metrics query timed out");
-            (
-                "503 Service Unavailable",
-                "text/plain",
-                "metrics unavailable\n".to_string(),
-            )
+            None
         }
     }
 }
@@ -275,55 +242,53 @@ async fn metrics_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sozu_command_lib::proto::command::{filtered_metrics, AggregatedMetrics, FilteredMetrics};
 
-    /// With the single permit held, a scrape must 503 immediately without ever
-    /// reaching the socket worker; once released, the query goes through (and
-    /// fails on the missing socket via the ordinary unavailable path).
-    #[tokio::test]
-    async fn busy_scrape_is_rejected_immediately_without_queueing() {
-        let agent = SozuAgentHandle::spawn("/nonexistent/sozu.sock").expect("spawn agent");
-        let scrape_permit = Semaphore::new(1);
-        let self_metrics = SelfMetrics::default();
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
 
-        let held = scrape_permit.try_acquire().expect("hold the only permit");
-        let (status, _ct, body) =
-            metrics_response(&agent, &scrape_permit, &self_metrics, false).await;
-        assert_eq!(status, "503 Service Unavailable");
-        assert_eq!(
-            body, "another scrape is in flight\n",
-            "a busy scrape must take the immediate-rejection path, not queue a job"
-        );
-
-        drop(held);
-        let (status, _ct, body) =
-            metrics_response(&agent, &scrape_permit, &self_metrics, false).await;
-        assert_eq!(status, "503 Service Unavailable");
-        assert_eq!(
-            body, "metrics unavailable\n",
-            "with the permit free the query must reach the agent"
-        );
+    /// The answer when Sōzu's metrics cannot be had: the controller's series,
+    /// and the gauge that says the others are missing.
+    fn assert_controller_series_only(response: &Response) {
+        let body = &response.body;
+        assert_eq!(response.status, "200 OK");
+        assert_eq!(response.content_type, CONTENT_TYPE);
+        assert!(body.contains("sozu_gw_controller_reconciles_total "));
+        assert!(body.contains("sozu_gw_controller_sozu_metrics_up 0\n"));
+        assert!(body
+            .lines()
+            .all(|l| l.starts_with('#') || l.starts_with("sozu_gw_controller_")));
     }
 
-    /// Same bounded-read guarantee as the health server: a scraper that
-    /// connects and never sends must not park a task + fd forever.
+    /// With the single permit held, a scrape must answer immediately without
+    /// ever reaching the socket worker, which here would never reply.
     #[tokio::test(start_paused = true)]
-    async fn silent_connection_times_out_instead_of_parking() {
+    async fn busy_scrape_answers_immediately_without_queueing() {
+        let path =
+            std::env::temp_dir().join(format!("sozu-gw-metrics-busy-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let sozu = std::os::unix::net::UnixListener::bind(&path).expect("bind fake sozu");
+        sozu.set_nonblocking(true).expect("set nonblocking");
+        let agent = SozuAgentHandle::spawn(path.to_string_lossy()).expect("spawn agent");
+        let query_permit = Semaphore::new(1);
+
+        let _held = query_permit.try_acquire().expect("hold the only permit");
+        let started = tokio::time::Instant::now();
+        let response =
+            metrics_response(&agent, &query_permit, &SelfMetrics::default(), false).await;
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_controller_series_only(&response);
+        assert!(sozu.accept().is_err(), "no query may be sent");
+    }
+
+    /// A Sōzu that is gone: no socket to connect to.
+    #[tokio::test]
+    async fn a_missing_sozu_still_yields_the_controller_series() {
         let agent = SozuAgentHandle::spawn("/nonexistent/sozu.sock").expect("spawn agent");
-        let scrape_permit = Semaphore::new(1);
-        let self_metrics = SelfMetrics::default();
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("local addr");
-        let client = tokio::net::TcpStream::connect(addr).await.expect("connect");
-        let (mut sock, _) = listener.accept().await.expect("accept");
-
-        let err = serve_one(&mut sock, &agent, &scrape_permit, &self_metrics, false)
-            .await
-            .expect_err("a silent connection must not be served");
-        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
-        drop(client);
+        let response =
+            metrics_response(&agent, &Semaphore::new(1), &SelfMetrics::default(), false).await;
+        assert_controller_series_only(&response);
     }
 
     /// The default scrape must never ask workers for per-cluster metrics: that
@@ -347,11 +312,12 @@ mod tests {
     }
 
     /// A fake Sōzu on `path`: accepts one connection, answers every request
-    /// with an empty metrics payload and returns the `QueryMetrics` options it
+    /// with `metrics` and returns the `QueryMetrics` options it
     /// received once the client hangs up. Framed by the crate's own `Channel`,
     /// so what it records is what the real socket would carry.
     fn spawn_recording_fake_sozu(
         path: &std::path::Path,
+        metrics: AggregatedMetrics,
     ) -> std::thread::JoinHandle<Vec<QueryMetricsOptions>> {
         use sozu_command_lib::channel::Channel;
         use sozu_command_lib::proto::command::{
@@ -364,7 +330,7 @@ mod tests {
             let (stream, _) = listener.accept().expect("accept");
             stream.set_nonblocking(true).expect("set nonblocking");
             let mut channel: Channel<Response, Request> =
-                Channel::new(mio::net::UnixStream::from_std(stream), 16_384, 65_536);
+                Channel::new(mio::net::UnixStream::from_std(stream), 16_384, 1_048_576);
             channel.blocking().expect("set blocking");
             let mut queries = Vec::new();
             while let Ok(request) =
@@ -373,7 +339,7 @@ mod tests {
                 if let Some(RequestType::QueryMetrics(options)) = request.request_type {
                     queries.push(options);
                 }
-                let metrics = ContentType::Metrics(Default::default());
+                let metrics = ContentType::Metrics(metrics.clone());
                 channel
                     .write_message(&Response {
                         status: ResponseStatus::Ok as i32,
@@ -396,15 +362,13 @@ mod tests {
     /// is left out, since it would need a fixed port.
     #[tokio::test]
     async fn scrape_sends_the_query_the_switch_selects() {
-        use tokio::io::AsyncReadExt;
-
         for per_cluster in [false, true] {
             let path = std::env::temp_dir().join(format!(
                 "sozu-gw-metrics-{per_cluster}-{}.sock",
                 std::process::id()
             ));
             let _ = std::fs::remove_file(&path);
-            let fake = spawn_recording_fake_sozu(&path);
+            let fake = spawn_recording_fake_sozu(&path, AggregatedMetrics::default());
             let agent = SozuAgentHandle::spawn(path.to_string_lossy()).expect("spawn agent");
 
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -443,6 +407,95 @@ mod tests {
             );
             assert_eq!(queries[0].no_clusters, !per_cluster);
         }
+    }
+
+    /// What a Prometheus server sends: its `Accept` header alone takes the
+    /// request head past 256 bytes.
+    const PROMETHEUS_REQUEST: &str = "GET /metrics HTTP/1.1\r\n\
+        Host: sozu-gateway-metrics.sozu-system.svc:9100\r\n\
+        User-Agent: Prometheus/3.5.0\r\n\
+        Accept: application/openmetrics-text;version=1.0.0;escaping=allow-utf-8;q=0.6,\
+        application/openmetrics-text;version=0.0.1;q=0.5,\
+        text/plain;version=1.0.0;escaping=allow-utf-8;q=0.4,\
+        text/plain;version=0.0.4;q=0.3,*/*;q=0.2\r\n\
+        Accept-Encoding: gzip\r\n\
+        X-Prometheus-Scrape-Timeout-Seconds: 10\r\n\r\n";
+
+    /// A whole scrape, from a request head as long as Prometheus's to the last
+    /// byte of an exposition of several hundred kilobytes, ending in a clean
+    /// close: request bytes left unread would turn the close into a reset,
+    /// which discards the tail of the response still on its way.
+    #[tokio::test]
+    async fn a_long_scrape_is_served_to_its_last_byte() {
+        let path =
+            std::env::temp_dir().join(format!("sozu-gw-metrics-long-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let metrics = AggregatedMetrics {
+            proxying: (0..5_000)
+                .map(|n| {
+                    (
+                        format!("client.connect.per_source.bucket_{n:04}"),
+                        FilteredMetrics {
+                            inner: Some(filtered_metrics::Inner::Count(n)),
+                        },
+                    )
+                })
+                .collect(),
+            ..AggregatedMetrics::default()
+        };
+        let _fake = spawn_recording_fake_sozu(&path, metrics.clone());
+        let agent = SozuAgentHandle::spawn(path.to_string_lossy()).expect("spawn agent");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let self_metrics = Arc::new(SelfMetrics::default());
+        tokio::spawn(serve(listener, agent, self_metrics, false));
+
+        assert!(PROMETHEUS_REQUEST.len() > 256);
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        client
+            .write_all(PROMETHEUS_REQUEST.as_bytes())
+            .await
+            .expect("send request");
+        let mut response = String::new();
+        client
+            .read_to_string(&mut response)
+            .await
+            .expect("the connection must end cleanly, not in a reset");
+        let _ = std::fs::remove_file(&path);
+
+        let (head, body) = response.split_once("\r\n\r\n").expect("a response head");
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+        assert!(head.contains(&format!("content-length: {}\r\n", body.len())));
+        assert!(body.len() > 64 * 1024, "{} bytes", body.len());
+        assert!(body.contains("sozu_gw_controller_sozu_metrics_up 1\n"));
+        assert!(body.ends_with(&sozu_gw_prometheus::render(&metrics)));
+    }
+
+    /// A Sōzu that takes the query and never answers, as when a worker hangs or
+    /// a long apply holds the socket: the controller's own series must still be
+    /// served, before a Prometheus server on its default timeout gives up.
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_sozu_query_still_yields_the_controller_series() {
+        let path =
+            std::env::temp_dir().join(format!("sozu-gw-metrics-stuck-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let _never_accepts = std::os::unix::net::UnixListener::bind(&path).expect("bind fake sozu");
+        let agent = SozuAgentHandle::spawn(path.to_string_lossy()).expect("spawn agent");
+        let self_metrics = SelfMetrics::default();
+        self_metrics.record_reconcile(Duration::from_millis(1), false);
+
+        let started = tokio::time::Instant::now();
+        let response = metrics_response(&agent, &Semaphore::new(1), &self_metrics, false).await;
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?} is past Prometheus's default scrape timeout",
+            started.elapsed()
+        );
+        assert_controller_series_only(&response);
+        assert!(response
+            .body
+            .contains("sozu_gw_controller_reconcile_failures_total 1\n"));
     }
 
     #[test]
