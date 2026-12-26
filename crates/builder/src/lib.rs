@@ -566,6 +566,21 @@ pub enum Problem {
         /// the one owner they had when both were `REGEX`. Implies `key_only`.
         kind_twin: bool,
     },
+    /// An Ingress path that repeats an earlier path of the same Ingress — same
+    /// host, same match once compiled (`/foo/` is `/foo` as a `Prefix`) — but
+    /// names another Service or port. The earlier entry (`winner`, its cluster
+    /// id) serves the match and `shadowed`, the later one's, gets none of its
+    /// requests. Ingress only: the Gateway API itself says that the first
+    /// matching rule of a route wins.
+    DuplicateMatch {
+        hostname: String,
+        path: String,
+        winner: String,
+        shadowed: String,
+        /// Whether both paths are a non-root `Prefix`, the one match a
+        /// trailing slash may spell in two ways: the message then says so.
+        slash_folded: bool,
+    },
     /// A user-supplied regex path (Ingress `ImplementationSpecific`, HTTPRoute
     /// `RegularExpression`) that Sōzu cannot compile. Sōzu compiles the
     /// pattern when the frontend is added and rejects the whole request on
@@ -1086,6 +1101,7 @@ impl Problem {
             Problem::InvalidHealthCheck { .. } => "InvalidHealthCheck",
             Problem::HealthCheckNotApplied { .. } => "HealthCheckNotApplied",
             Problem::RouteCollision { .. } => "RouteCollision",
+            Problem::DuplicateMatch { .. } => "DuplicateMatch",
             Problem::InvalidPathRegex { .. } => "InvalidPathRegex",
             Problem::InvalidHostname { .. } => "InvalidHostname",
             Problem::HostnameWithoutCertificate { .. } => "HostnameWithoutCertificate",
@@ -1418,6 +1434,26 @@ impl std::fmt::Display for Unbounded<'_> {
                 f,
                 "the match on host+path {hostname}{path} shares Sōzu's route key with the \
                  frontend of {winner} and was dropped"
+            ),
+            Problem::DuplicateMatch {
+                hostname,
+                path,
+                winner,
+                shadowed,
+                slash_folded,
+            } => write!(
+                f,
+                "host+path {}{} is listed more than once in this Ingress, with different \
+                 backends: {}, listed earlier, serves it and {} gets none of its requests{}",
+                clip(hostname, MESSAGE_PIECE),
+                clip(path, MESSAGE_PIECE),
+                clip(winner, MESSAGE_PIECE),
+                clip(shadowed, MESSAGE_PIECE),
+                if *slash_folded {
+                    " (a trailing slash does not tell two Prefix paths apart)"
+                } else {
+                    ""
+                }
             ),
             Problem::InvalidPathRegex { path, reason } => write!(
                 f,
@@ -3201,6 +3237,30 @@ fn claim_for(ident: &OwnerIdent, claims: &BTreeMap<OwnerIdent, OwnerClaim>) -> O
         .unwrap_or_else(|| (true, None, format!("{}/{}", ident.1, ident.2)))
 }
 
+/// The report on `repeat`, a match its own object already gave to `winner`:
+/// only an Ingress gets one, and only when the two would answer differently.
+/// Two redirects answer alike whatever cluster each carries; on a TLS host the
+/// HTTPS frontends of the same two paths tell which backend serves.
+fn duplicate_match(winner: &ir::Frontend, repeat: &SourcedFrontend) -> Option<Problem> {
+    let FrontendSource::Ingress { .. } = repeat.source else {
+        return None;
+    };
+    let (Some(first), Some(shadowed)) = (&winner.cluster_id, &repeat.frontend.cluster_id) else {
+        return None;
+    };
+    if winner.filters.redirect.is_some() || first == shadowed {
+        return None;
+    }
+    let non_root_prefix = |p: &ir::PathMatch| matches!(p, ir::PathMatch::Prefix(v) if v != "/");
+    Some(Problem::DuplicateMatch {
+        hostname: repeat.frontend.hostname.clone(),
+        path: path_value(&repeat.frontend.path).to_string(),
+        winner: first.clone(),
+        shadowed: shadowed.clone(),
+        slash_folded: non_root_prefix(&winner.path) && non_root_prefix(&repeat.frontend.path),
+    })
+}
+
 /// Keep exactly one frontend per Sōzu route key and report the losers.
 ///
 /// The winner is the **oldest claimant** of the contested key (`creationTimestamp`,
@@ -3213,12 +3273,15 @@ fn claim_for(ident: &OwnerIdent, claims: &BTreeMap<OwnerIdent, OwnerClaim>) -> O
 /// and method ([`RouteKey`]), never the target cluster; frontends contend for
 /// it with the two regex kinds folded into one ([`contested_key`]). Prefixes
 /// must already have their trailing slash canonicalised. A repeated match
-/// from the *same* object is legal input (an HTTPRoute's repeated matches, an
-/// Ingress's own rules) and stays benign; so does an identical match with an
-/// identical effect from another object. Anything else sharing the key is a
-/// collision on the losing object's own source and parentRef — including two
-/// different matches of one object that only Sōzu's key spelling merges, and
-/// two that spell one pattern in the two regex kinds.
+/// from the *same* object is legal input and never a collision, the first one
+/// serving it: the Gateway API says so of a route's rules, and an Ingress whose
+/// later path names another backend is told ([`Problem::DuplicateMatch`], in
+/// the third list), since nothing else says that the backend is not reached.
+/// An identical match with an identical effect from another object is benign
+/// too. Anything else sharing the key is a collision on the losing object's
+/// own source and parentRef — including two different matches of one object
+/// that only Sōzu's key spelling merges, and two that spell one pattern in the
+/// two regex kinds.
 ///
 /// The second list is the frontends folded into a kept one because they match
 /// the same requests with the same effect (cluster and filters) from another
@@ -3283,6 +3346,8 @@ fn resolve_frontend_collisions(
             // emission order and serves nothing.
             if same_effect && sf.source != kept[index].source {
                 folded.push(sf);
+            } else if let Some(problem) = duplicate_match(winner, &sf) {
+                collisions.push((sf.source, problem));
             }
             continue;
         }
@@ -3521,7 +3586,12 @@ impl ArbitrationRound {
         let reports = self
             .collisions
             .into_iter()
-            .map(|(source, problem)| (source, problem, Some("RouteCollision")))
+            .map(|(source, problem)| {
+                // A shadowed repeat of the object's own match costs it nothing
+                // it was accepted for; only a lost key does.
+                let lost = matches!(problem, Problem::RouteCollision { .. });
+                (source, problem, lost.then_some("RouteCollision"))
+            })
             .chain(
                 self.skips
                     .into_iter()
@@ -6142,6 +6212,60 @@ mod http_route_collisions {
             matches!(source, FrontendSource::Route { .. })
                 && matches!(problem, Problem::RouteCollision { winner, .. } if winner == "middle")
         }));
+    }
+
+    #[test]
+    fn only_an_ingress_is_told_of_its_own_shadowed_match_and_never_for_a_redirect() {
+        let ingress = |cluster: &str, redirect: bool| {
+            let mut sf = route("unused", cluster);
+            sf.source = FrontendSource::Ingress {
+                namespace: "demo".into(),
+                name: "ingress".into(),
+            };
+            sf.frontend.filters.redirect = redirect.then_some(ir::Redirect {
+                scheme: Some(ir::Scheme::Https),
+                status: ir::RedirectStatus::MovedPermanently,
+                hostname: None,
+                path: None,
+                port: None,
+            });
+            sf
+        };
+        for (case, pair, reported) in [
+            (
+                "Ingress backends",
+                vec![ingress("a", false), ingress("b", false)],
+                true,
+            ),
+            (
+                "Ingress redirects",
+                vec![ingress("a", true), ingress("b", true)],
+                false,
+            ),
+            (
+                "HTTPRoute rules, first one wins by specification",
+                vec![route("r", "a"), route("r", "b")],
+                false,
+            ),
+        ] {
+            let (kept, folded, reports) = resolve_frontend_collisions(pair, &BTreeMap::new());
+            assert_eq!(kept.len(), 1, "{case}");
+            assert_eq!(
+                kept[0].frontend.cluster_id.as_deref(),
+                Some("a"),
+                "{case}: the first wins"
+            );
+            assert!(folded.is_empty(), "{case}");
+            let expected: &[Problem] = &[Problem::DuplicateMatch {
+                hostname: "app.example.com".into(),
+                path: "/".into(),
+                winner: "a".into(),
+                shadowed: "b".into(),
+                slash_folded: false,
+            }];
+            let reports: Vec<Problem> = reports.into_iter().map(|(_, p)| p).collect();
+            assert_eq!(reports, if reported { expected } else { &[] }, "{case}");
+        }
     }
 
     #[test]
