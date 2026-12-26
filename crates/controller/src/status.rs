@@ -23,11 +23,10 @@
 //! does not define at that level — on a GatewayClass, a Gateway, a listener,
 //! our own route parent entry, a ListenerSet or one of the listener entries it
 //! still writes (a `NotAllowed` refusal or a release drops them whole), our own
-//! BackendTLSPolicy ancestor entry — and a policy ancestor entry of another
-//! controller or instance; another controller's route parent entry is kept as
-//! read too, but ahead of ours, which are written last (see [`RawCondition`]
-//! and [`build_conditions`]). The types the
-//! API defines are ours, and one we no longer want is removed. Every write
+//! BackendTLSPolicy ancestor entry — and a route parent or policy ancestor
+//! entry of another controller or instance (see [`RawCondition`],
+//! [`build_conditions`], [`route_parents`] and [`policy_ancestors`]). The types
+//! the API defines are ours, and one we no longer want is removed. Every write
 //! carries the `resourceVersion` it was merged against, so it cannot land on a
 //! newer version and drop what that version added; a conflict is merged again
 //! from a fresh read (by the route and GatewayClass writers at once, by the
@@ -57,7 +56,7 @@ use sozu_gw_builder::{
     build_listener_sets, clip, AddressType, BackendTlsPolicyResult, BuildConfig, DroppedRule,
     ExposedPort, ExposedProtocol, GatewayClassResult, GatewayResult, IngressResult, Inputs,
     ListenerSetRefusal, ListenerSetResult, PolicyAncestorResult, Problem, RequestedAddress,
-    RouteKind, RouteResult,
+    RouteKind, RouteParentResult, RouteResult,
 };
 use sozu_gw_gateway_api::gateway::{GatewayStatusAddresses, GatewayStatusListenersSupportedKinds};
 use sozu_gw_gateway_api::gatewayclass::GatewayClassStatusSupportedFeatures;
@@ -1329,7 +1328,7 @@ pub struct RouteParentStatus {
 /// gets its own entry. Matching on `(name, namespace)` alone collapses them.
 /// Two spellings of one reference are one identity, see
 /// [`RouteParentRef::same_parent`].
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteParentRef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
@@ -1422,11 +1421,29 @@ impl_route_parents!(TcpRoute);
 impl_route_parents!(UdpRoute);
 impl_route_parents!(GrpcRoute);
 
-/// The `status.parents[]` we want on a route: every entry owned by another
-/// controller or Gateway instance kept as read, plus our resolved parents,
-/// each keeping the conditions of types other than ours that it already holds.
-/// Our instances sort only their own controller's entries. Foreign controllers
-/// retain their relative order, avoiding competing list-order conventions.
+/// The parentRef this controller writes for a parent it resolved, the group,
+/// kind and namespace spelled out.
+fn gateway_parent_ref(p: &RouteParentResult) -> RouteParentRef {
+    RouteParentRef {
+        group: Some(GW_GROUP.to_string()),
+        kind: Some("Gateway".to_string()),
+        name: p.gateway_name.clone(),
+        namespace: Some(p.gateway_namespace.clone()),
+        port: p.port,
+        section_name: p.section_name.clone(),
+    }
+}
+
+/// The `status.parents[]` we want on a route, **in place**, as
+/// [`policy_ancestors`] does for a policy: every entry another controller or
+/// Gateway instance owns kept as read where it stands, each of ours still
+/// wanted rewritten where it stands, keeping the conditions of types other
+/// than ours that it already holds, ours no longer wanted dropped, and only
+/// the parents not listed yet appended, in the route's own order. No writer
+/// ever moves an entry, so two controllers sharing a route never undo each
+/// other's order: with "ours last", two releases with a `controllerName` each
+/// swapped their entries on every pass, each patch waking the other. The API
+/// gives the order no meaning.
 ///
 /// Pure, so the loop-safety property is testable without an apiserver: feeding
 /// this function its own output must be a fixed point, or the controller
@@ -1438,36 +1455,7 @@ fn route_parents(
     generation: Option<i64>,
     scope: &GatewayScope,
 ) -> Vec<RouteParentStatus> {
-    let mut parents: Vec<RouteParentStatus> = current
-        .iter()
-        .filter(|p| {
-            p.controller_name != controller_name || !owned_parent(scope, &route.namespace, p)
-        })
-        .cloned()
-        .collect();
-
-    for parent in route
-        .parents
-        .iter()
-        .filter(|p| scope.owns_gateway(&p.gateway_namespace, &p.gateway_name))
-    {
-        let parent_ref = RouteParentRef {
-            group: Some(GW_GROUP.to_string()),
-            kind: Some("Gateway".to_string()),
-            name: parent.gateway_name.clone(),
-            namespace: Some(parent.gateway_namespace.clone()),
-            port: parent.port,
-            section_name: parent.section_name.clone(),
-        };
-        // Matched on the full reference, defaults applied. Keying on (name,
-        // namespace) made two parentRefs to one Gateway that differ only by
-        // `sectionName` share a single entry: each pass rebuilt the second one
-        // against the first one's conditions, `lastTransitionTime` moved, the
-        // no-op guard never held, and the controller re-patched forever.
-        let existing = current.iter().find(|p| {
-            p.controller_name == controller_name
-                && p.parent_ref.same_parent(&parent_ref, &route.namespace)
-        });
+    let entry = |parent: &RouteParentResult, existing: Option<&RouteParentStatus>| {
         let parent_problems: Vec<&Problem> = parent.problems.iter().collect();
         let mut desired = vec![
             Desired {
@@ -1529,18 +1517,43 @@ fn route_parents(
             existing.map(|p| p.conditions.as_slice()),
             generation,
         );
-        parents.push(RouteParentStatus {
+        RouteParentStatus {
             conditions,
             controller_name: controller_name.to_string(),
-            parent_ref,
+            parent_ref: gateway_parent_ref(parent),
+        }
+    };
+    let mut wanted: Vec<Option<&RouteParentResult>> = route
+        .parents
+        .iter()
+        .filter(|p| scope.owns_gateway(&p.gateway_namespace, &p.gateway_name))
+        .map(Some)
+        .collect();
+    let mut parents: Vec<RouteParentStatus> = Vec::with_capacity(current.len());
+    for c in current {
+        if c.controller_name != controller_name || !owned_parent(scope, &route.namespace, c) {
+            parents.push(c.clone());
+            continue;
+        }
+        // The first entry naming a wanted parent is rewritten; a stale one, or
+        // a second spelling of one parent, is dropped. Matched on the full
+        // reference, defaults applied. Keying on (name, namespace) made two
+        // parentRefs to one Gateway that differ only by `sectionName` share a
+        // single entry: each pass rebuilt the second one against the first
+        // one's conditions, `lastTransitionTime` moved, the no-op guard never
+        // held, and the controller re-patched forever.
+        let slot = wanted.iter_mut().find(|w| {
+            w.is_some_and(|p| {
+                c.parent_ref
+                    .same_parent(&gateway_parent_ref(p), &route.namespace)
+            })
         });
+        if let Some(p) = slot.and_then(Option::take) {
+            parents.push(entry(p, Some(c)));
+        }
     }
-    let (mut foreign, mut ours): (Vec<_>, Vec<_>) = parents
-        .into_iter()
-        .partition(|p| p.controller_name != controller_name);
-    ours.sort_by(|a, b| a.parent_ref.cmp(&b.parent_ref));
-    foreign.extend(ours);
-    foreign
+    parents.extend(wanted.into_iter().flatten().map(|p| entry(p, None)));
+    parents
 }
 
 fn owned_parent(scope: &GatewayScope, namespace: &str, parent: &RouteParentStatus) -> bool {
@@ -2497,7 +2510,6 @@ async fn write_one_ingress(
 mod tests {
     use super::*;
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
-    use sozu_gw_builder::RouteParentResult;
 
     /// A condition as `metav1.Condition`, to read its fields in assertions.
     fn typed(condition: &RawCondition) -> Condition {
@@ -4233,7 +4245,7 @@ mod tests {
         foreign_a.controller_name = "aaa.example/controller".into();
         let mixed = vec![foreign_z.clone(), first[0].clone(), foreign_a.clone()];
         let updated = route_parents(controller, &other, &mixed, Some(1), &b);
-        assert_eq!(&updated[..2], &[foreign_z, foreign_a]);
+        assert_eq!(updated[..3], mixed[..], "no entry already listed moves");
         assert_eq!(updated.len(), 4);
         assert_eq!(
             updated,
@@ -4242,6 +4254,154 @@ mod tests {
         assert_eq!(
             updated,
             route_parents(controller, &other, &updated, Some(1), &b)
+        );
+    }
+
+    /// Two writers sharing a route, each serving its own Gateway, write its
+    /// status in turn, from any starting order: each writes at most once, then
+    /// neither moves an entry of the other, nor one of a third controller.
+    /// Holds for two releases with a `controllerName` each as for two
+    /// instances of one release.
+    #[test]
+    fn route_parents_settle_between_alternating_writers() {
+        let one = "sozu.io/gateway-controller";
+        let two = "sozu.example/internal";
+        let everything = GatewayScope::default();
+        let only_alpha = GatewayScope {
+            gateway_scope: Some("sozu-system/alpha".parse().unwrap()),
+            ..Default::default()
+        };
+        let all_but_alpha = GatewayScope {
+            exclude_gateway: vec!["sozu-system/alpha".parse().unwrap()],
+            ..Default::default()
+        };
+        let to = |gateway: &str| {
+            let mut parent = parent(None, true);
+            parent.gateway_name = gateway.into();
+            route(vec![parent])
+        };
+        for (a, b) in [
+            // Each release resolves only the Gateways of its own classes, so
+            // neither needs a scope to leave the other's alone.
+            ((one, &everything, "alpha"), (two, &everything, "zeta")),
+            ((two, &everything, "alpha"), (one, &everything, "zeta")),
+            ((one, &only_alpha, "alpha"), (one, &all_but_alpha, "zeta")),
+        ] {
+            let stored =
+                |(controller, _, gateway): (&str, &GatewayScope, &str)| RouteParentStatus {
+                    conditions: vec![foreign_condition("Accepted", 1)],
+                    controller_name: controller.into(),
+                    parent_ref: RouteParentRef {
+                        group: Some(GW_GROUP.into()),
+                        kind: Some("Gateway".into()),
+                        name: gateway.into(),
+                        namespace: Some("sozu-system".into()),
+                        port: None,
+                        section_name: None,
+                    },
+                };
+            let theirs = stored(("example.net/other", &everything, "gw"));
+            for start in [
+                vec![],
+                vec![theirs.clone()],
+                vec![stored(a), theirs.clone(), stored(b)],
+                vec![stored(b), stored(a), theirs.clone()],
+            ] {
+                let mut current = start.clone();
+                for round in 0..6 {
+                    let (controller, scope, gateway) = if round % 2 == 0 { a } else { b };
+                    let next = route_parents(controller, &to(gateway), &current, Some(1), scope);
+                    assert!(
+                        round < 2 || next == current,
+                        "round {round} still rewrites {current:?} into {next:?}"
+                    );
+                    current = next;
+                }
+                let names = |parents: &[RouteParentStatus]| -> Vec<String> {
+                    parents.iter().map(|p| p.parent_ref.name.clone()).collect()
+                };
+                assert_eq!(
+                    names(&current)[..start.len()],
+                    names(&start)[..],
+                    "an entry already listed stays where it stands"
+                );
+                for (controller, _, gateway) in [a, b] {
+                    assert!(current
+                        .iter()
+                        .any(|p| p.controller_name == controller && p.parent_ref.name == gateway));
+                }
+                assert_eq!(current.contains(&theirs), start.contains(&theirs));
+                // Another controller with an order of its own is not undone.
+                current.reverse();
+                for (controller, scope, gateway) in [a, b] {
+                    assert_eq!(
+                        route_parents(controller, &to(gateway), &current, Some(1), scope),
+                        current
+                    );
+                }
+            }
+        }
+    }
+
+    /// A parentRef added to the route is appended and one removed is dropped,
+    /// the entries around them staying where they stand; an entry of ours
+    /// listed twice is written once.
+    #[test]
+    fn route_parents_are_added_and_dropped_in_place() {
+        let controller = "sozu.io/gateway-controller";
+        let scope = GatewayScope::default();
+        let to =
+            |sections: &[&str]| route(sections.iter().map(|s| parent(Some(s), true)).collect());
+        let first = route_parents(controller, &to(&["m", "z"]), &[], Some(1), &scope);
+        let mut theirs = first[0].clone();
+        theirs.controller_name = "example.net/other".into();
+        let current = vec![
+            first[1].clone(),
+            first[0].clone(),
+            theirs.clone(),
+            first[1].clone(),
+        ];
+
+        let grown = route_parents(controller, &to(&["a", "m", "z"]), &current, Some(1), &scope);
+        assert_eq!(grown[..3], current[..3]);
+        assert_eq!(grown.len(), 4, "{grown:?}");
+        assert_eq!(grown[3].parent_ref.section_name.as_deref(), Some("a"));
+
+        let shrunk = route_parents(controller, &to(&["a", "m"]), &grown, Some(1), &scope);
+        assert_eq!(shrunk, grown[1..]);
+    }
+
+    /// Two releases with a `controllerName` each, serving one route: once both
+    /// have reported, no pass of either patches it again. Each patch wakes
+    /// every controller watching the route, so one that only moves entries
+    /// would wake the other release, whose patch moves them back, forever.
+    #[tokio::test]
+    async fn two_controllers_sharing_a_route_stop_patching_it() {
+        let (client, state) = mock_client(current_route(), false, false);
+        let update = |gateway: &str| {
+            let mut parent = parent(None, true);
+            parent.gateway_name = gateway.into();
+            RouteStatusUpdate {
+                route: route(vec![parent]),
+                generation: Some(1),
+            }
+        };
+        let external = update("external");
+        let internal = update("internal");
+        let scope = GatewayScope::default();
+        for _ in 0..4 {
+            write_route::<HttpRoute>(&client, "a.example/ctl", &external, &scope)
+                .await
+                .unwrap();
+            write_route::<HttpRoute>(&client, "b.example/ctl", &internal, &scope)
+                .await
+                .unwrap();
+        }
+        let state = state.lock().unwrap();
+        assert_eq!(state.patches, 2, "one write each, then none");
+        assert_eq!(
+            state.object["status"]["parents"].as_array().unwrap().len(),
+            2
         );
     }
 

@@ -587,7 +587,8 @@ The route writer is **generic over the route kind** (kopium emits one status tri
 trait in common, so `RouteParents` is declared controller-side and implemented per kind) and keys a
 `status.parents[]` entry on the **whole** parentRef, `sectionName` and `port` included: one route may
 name a Gateway once per listener, and matching on `(name, namespace)` alone collapses those entries
-into one whose `lastTransitionTime` then moves on every pass.
+into one whose `lastTransitionTime` then moves on every pass. It edits the list in place too, never
+moving an entry, so two releases with different `controllerName`s can share a route.
 `Problem`s also surface to users: as the detail in `False` condition messages, and as Warning
 **Events** on the owning Ingress/Gateway/route/ListenerSet ([`controller/src/events.rs`](crates/controller/src/events.rs),
 diffed against the previous pass so resyncs never flood etcd, each note clipped to the apiserver's
