@@ -108,6 +108,8 @@ fn l4(protocol: ir::L4Protocol, port: u16, cluster_id: &str) -> ir::L4Frontend {
         protocol,
         listener: SocketAddr::from(([0, 0, 0, 0], port)),
         cluster_id: cluster_id.to_string(),
+        tcp: ir::TcpListenerSettings::default(),
+        udp: ir::UdpListenerSettings::default(),
     }
 }
 
@@ -1262,6 +1264,57 @@ fn a_layer4_listener_the_ir_cannot_spell_keeps_the_previous_shadow() {
             BTreeSet::from(["tcp 0.0.0.0:5432 -> z".to_string()]),
             "{sozu:?}: the frontend stays missing"
         );
+    }
+}
+
+/// Listener settings Sōzu took from a head that then failed are part of the
+/// baseline, whatever cluster the address still forwards to: without them, a
+/// desired state that goes back to the old settings would diff to nothing.
+#[test]
+fn acknowledged_listener_settings_are_replayed_without_their_route() {
+    let mut previous = applied();
+    previous.clusters.push(cluster("z"));
+    previous.backends.push(backend("z", "10.0.2.1:5432"));
+    previous.l4_frontends = vec![
+        l4(ir::L4Protocol::Tcp, 5432, "z"),
+        l4(ir::L4Protocol::Udp, 5353, "y"),
+    ];
+    // New settings on both listeners, and the TCP address moves to `x`.
+    let mut desired = previous.clone();
+    desired.l4_frontends[0].cluster_id = "x".into();
+    desired.l4_frontends[0].tcp.back_timeout = 3600;
+    desired.l4_frontends[1].udp.max_flows = 500;
+    let batch = tr::reconcile(&previous, &desired).expect("translate");
+    assert!(
+        matches!(
+            (&batch[0].request_type, &batch[1].request_type),
+            (
+                Some(RequestType::UpdateTcpListener(_)),
+                Some(RequestType::UpdateUdpListener(_))
+            )
+        ),
+        "{batch:?}"
+    );
+
+    let mut tcp_only = previous.clone();
+    tcp_only.l4_frontends[0].tcp = desired.l4_frontends[0].tcp;
+    let mut both = tcp_only.clone();
+    both.l4_frontends[1].udp = desired.l4_frontends[1].udp;
+    for (stop, expected) in [(1, &tcp_only), (2, &both), (batch.len(), &desired)] {
+        let replayed = tr::replay_if_exact(&previous, &desired, &batch[..stop])
+            .expect("the IR spells this state");
+        assert_eq!(sorted(&replayed), sorted(expected), "after {stop}");
+    }
+
+    for sozu in [Sozu::Linked, Sozu::V23] {
+        let mut held = state_of(sozu, &previous);
+        let mut failed = batch[..1].to_vec();
+        failed.push(refused());
+        assert_eq!(feed(sozu, &mut held, &failed), 1);
+        for target in [&desired, &previous] {
+            let (acknowledged, misses) = retry(sozu, &held, &tcp_only, target);
+            assert!(acknowledged && misses.is_empty(), "{sozu:?}: {misses:#?}");
+        }
     }
 }
 

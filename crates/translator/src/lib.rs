@@ -40,7 +40,8 @@ use sozu_command_lib::proto::command::{
     ListenerType, LoadBalancingAlgorithms, LoadBalancingParams, PathRule, PathRuleKind,
     RedirectPolicy, RedirectScheme, RemoveCertificate, ReplaceCertificate, Request,
     RequestHttpFrontend, RequestTcpFrontend, RequestUdpFrontend, RulePosition, TcpListenerConfig,
-    UdpAffinityKey, UdpClusterConfig, UdpListenerConfig,
+    UdpAffinityKey, UdpClusterConfig, UdpListenerConfig, UpdateTcpListenerConfig,
+    UpdateUdpListenerConfig,
 };
 use sozu_command_lib::state::ConfigState;
 use sozu_gw_ir as ir;
@@ -494,14 +495,14 @@ fn keyed_certs(certs: &[ir::Certificate]) -> Result<Vec<KeyedCert>, TranslatorEr
 // Layer 4 (TCP/UDP)
 // ----------------------------------------------------------------------------
 
-fn tcp_listener_add(addr: SocketAddr) -> Request {
+fn tcp_listener_add(addr: SocketAddr, settings: &ir::TcpListenerSettings) -> Request {
     RequestType::AddTcpListener(TcpListenerConfig {
         address: addr.into(),
         public_address: None,
         expect_proxy: false,
-        front_timeout: 60,
-        back_timeout: 30,
-        connect_timeout: 3,
+        front_timeout: settings.front_timeout,
+        back_timeout: settings.back_timeout,
+        connect_timeout: settings.connect_timeout,
         active: true,
         // SNI preread knobs (sozu 2.2.0). Left unset: they are only consulted
         // when a frontend on this listener is SNI-scoped, and none of ours is —
@@ -515,18 +516,61 @@ fn tcp_listener_add(addr: SocketAddr) -> Request {
     .into()
 }
 
-fn udp_listener_add(addr: SocketAddr) -> Request {
+fn udp_listener_add(addr: SocketAddr, settings: &ir::UdpListenerSettings) -> Request {
     RequestType::AddUdpListener(UdpListenerConfig {
         address: addr.into(),
         public_address: None,
-        front_timeout: 30,
-        back_timeout: 30,
-        max_rx_datagram_size: 1500,
-        max_flows: 0,
+        front_timeout: settings.front_timeout,
+        back_timeout: settings.back_timeout,
+        max_rx_datagram_size: settings.max_rx_datagram_size,
+        max_flows: settings.max_flows,
         active: true,
         interface: None,
     })
     .into()
+}
+
+/// An in-place update for each layer-4 listener both states hold with other
+/// settings.
+///
+/// `ConfigState::diff` moves such a listener with a `RemoveListener`, an
+/// `AddTcpListener`/`AddUdpListener` and an `ActivateListener`. Tiered, the
+/// add would come first, answer "already exists", and the removal would then
+/// take the listener down for good; in the order `diff` gives them, the
+/// socket would still be closed and bound again. `Update*Listener` changes
+/// the live listener instead: the socket stays bound, and the sessions and
+/// flows already open keep the timeouts they started with. A patch names
+/// every setting, so it says what the listener holds afterwards whatever it
+/// held before.
+fn l4_listener_updates(previous: &ConfigState, desired: &ConfigState) -> Vec<Request> {
+    let tcp = desired.tcp_listeners.iter().filter_map(|(key, wanted)| {
+        let held = previous.tcp_listeners.get(key)?;
+        (held != wanted).then(|| {
+            RequestType::UpdateTcpListener(UpdateTcpListenerConfig {
+                address: wanted.address,
+                front_timeout: Some(wanted.front_timeout),
+                back_timeout: Some(wanted.back_timeout),
+                connect_timeout: Some(wanted.connect_timeout),
+                ..Default::default()
+            })
+            .into()
+        })
+    });
+    let udp = desired.udp_listeners.iter().filter_map(|(key, wanted)| {
+        let held = previous.udp_listeners.get(key)?;
+        (held != wanted).then(|| {
+            RequestType::UpdateUdpListener(UpdateUdpListenerConfig {
+                address: wanted.address,
+                front_timeout: Some(wanted.front_timeout),
+                back_timeout: Some(wanted.back_timeout),
+                max_rx_datagram_size: Some(wanted.max_rx_datagram_size),
+                max_flows: Some(wanted.max_flows),
+                ..Default::default()
+            })
+            .into()
+        })
+    });
+    tcp.chain(udp).collect()
 }
 
 fn activate_listener(addr: SocketAddr, proxy: ListenerType) -> Request {
@@ -605,8 +649,8 @@ fn l4_listener_adds(l4: &[ir::L4Frontend]) -> Vec<Request> {
     l4.iter()
         .filter(|f| seen.insert((f.protocol, f.listener)))
         .map(|f| match f.protocol {
-            ir::L4Protocol::Tcp => tcp_listener_add(f.listener),
-            ir::L4Protocol::Udp => udp_listener_add(f.listener),
+            ir::L4Protocol::Tcp => tcp_listener_add(f.listener, &f.tcp),
+            ir::L4Protocol::Udp => udp_listener_add(f.listener, &f.udp),
         })
         .collect()
 }
@@ -639,6 +683,9 @@ fn tier(req: &Request) -> u8 {
         | Some(RequestType::AddHttpsListener(_))
         | Some(RequestType::AddTcpListener(_))
         | Some(RequestType::AddUdpListener(_)) => 0,
+        // New settings on a listener already there: nothing depends on them,
+        // and the earlier they land, the sooner new sessions get them.
+        Some(RequestType::UpdateTcpListener(_)) | Some(RequestType::UpdateUdpListener(_)) => 0,
         Some(RequestType::ActivateListener(_)) => 1,
         Some(RequestType::AddCluster(_)) => 2,
         Some(RequestType::AddBackend(_)) | Some(RequestType::AddUnixBackend(_)) => 3,
@@ -1185,13 +1232,23 @@ pub fn ir_to_requests(ir: &ir::Ir) -> Vec<Request> {
 /// successful apply.
 pub fn reconcile(previous: &ir::Ir, desired: &ir::Ir) -> Result<Vec<Request>, TranslatorError> {
     check_cluster_references(desired)?;
-    let previous_state = routing_state(previous)?;
+    let mut previous_state = routing_state(previous)?;
+    let desired_state = routing_state(desired)?;
+    // Applied to the previous state first, so that the diff below finds these
+    // listeners as desired and emits nothing for them.
+    let updates = l4_listener_updates(&previous_state, &desired_state);
+    for update in &updates {
+        previous_state
+            .dispatch(update)
+            .map_err(|e| TranslatorError::Dispatch(format!("{e}; request was {update:?}")))?;
+    }
     let routing = drop_superseded_backend_removes(expand_cluster_removals(
         &previous_state,
-        previous_state.diff(&routing_state(desired)?),
+        previous_state.diff(&desired_state),
     ));
-    let mut requests: Vec<(CertRank, Request)> = routing
+    let mut requests: Vec<(CertRank, Request)> = updates
         .into_iter()
+        .chain(routing)
         .map(|req| (CertRank::Gains, req))
         .collect();
     requests.extend(certificate_requests(

@@ -1112,6 +1112,7 @@ pub(crate) fn build_gateway(
     // resolver, same Gateway admission rules; the port conflicts they can
     // create are settled inside, never left to the translator.
     let (l4_frontends, l4_carriers) = attach_l4_routes(
+        cfg,
         inputs,
         index,
         clusters,
@@ -4600,6 +4601,7 @@ fn resolve_l4_backend(
 /// the winner would follow cache iteration order and flip between reconciles.
 #[allow(clippy::too_many_arguments)]
 fn attach_l4_routes(
+    cfg: &BuildConfig,
     inputs: &Inputs,
     index: &Index,
     clusters: &mut BTreeMap<String, ir::Cluster>,
@@ -4778,10 +4780,16 @@ fn attach_l4_routes(
                 winners.insert(socket, (claim.cluster_id.clone(), claim.order.2.clone()));
                 // A refused winner holds the socket with no frontend.
                 if let Some(cluster_id) = &claim.cluster_id {
+                    let (tcp, udp) = match claim.protocol {
+                        ir::L4Protocol::Tcp => (cfg.tcp_listener, Default::default()),
+                        ir::L4Protocol::Udp => (Default::default(), cfg.udp_listener),
+                    };
                     l4_frontends.push(ir::L4Frontend {
                         protocol: claim.protocol,
                         listener: claim.listener,
                         cluster_id: cluster_id.clone(),
+                        tcp,
+                        udp,
                     });
                 }
                 routing.push(i);

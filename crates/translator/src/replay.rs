@@ -102,6 +102,9 @@ pub fn replay_if_exact(
 /// - `AddTcpFrontend`/`AddUdpFrontend` and their removals: the layer-4
 ///   frontends of that protocol on that address (one cluster per address,
 ///   evicted alike).
+/// - `UpdateTcpListener`/`UpdateUdpListener`: the settings of the layer-4
+///   frontends on that address, which spell the listener's; their cluster
+///   stays.
 /// - `AddCertificate` and `RemoveCertificate`: the certificates at that
 ///   listener with that fingerprint. `ReplaceCertificate` drops the old
 ///   fingerprint, unless it is the new one (its names or chain updated in
@@ -381,6 +384,12 @@ impl<'a> Replay<'a> {
                 let key = (ir::L4Protocol::Udp, plain(l.address.into()));
                 self.listener_added.insert(key, step);
             }
+            RequestType::UpdateTcpListener(l) => {
+                self.retune_l4((ir::L4Protocol::Tcp, plain(l.address.into())))
+            }
+            RequestType::UpdateUdpListener(l) => {
+                self.retune_l4((ir::L4Protocol::Udp, plain(l.address.into())))
+            }
             RequestType::RemoveListener(l) => {
                 let protocol = match ListenerType::try_from(l.proxy) {
                     Ok(ListenerType::Tcp) => ir::L4Protocol::Tcp,
@@ -429,6 +438,21 @@ impl<'a> Replay<'a> {
     fn set_l4(&mut self, key: L4Key, step: usize) {
         let wanted = self.wanted_l4.get(&key);
         self.l4.set(key, wanted, step);
+    }
+
+    /// The listener under `key` took the desired settings. Only the settings
+    /// move: which cluster the address forwards to is its frontend's, whose
+    /// own requests come later in the batch.
+    fn retune_l4(&mut self, key: L4Key) {
+        let Some(wanted) = self.wanted_l4.get(&key).and_then(|w| w.first()) else {
+            return;
+        };
+        if let Some(group) = self.l4.groups.get_mut(&key) {
+            for (_, held) in &mut group.objects {
+                held.tcp = wanted.tcp;
+                held.udp = wanted.udp;
+            }
+        }
     }
 
     fn set_certificate(&mut self, key: CertificateKey, step: usize) {

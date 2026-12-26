@@ -3532,6 +3532,55 @@ fn l4_inputs(tcp: Vec<TcpRoute>, udp: Vec<UdpRoute>) -> Inputs {
     }
 }
 
+/// The operator's listener settings reach every layer-4 route, each protocol
+/// its own; the other protocol's stay at the value a shadow defaults to, so
+/// changing them is no change to this route.
+#[test]
+fn layer_4_routes_carry_the_configured_listener_settings() {
+    let mut cfg = l4_config();
+    let inputs = l4_inputs(
+        vec![tcp_route(
+            "pg",
+            None,
+            json!([{ "name": "postgres", "port": 5432 }]),
+        )],
+        vec![udp_route("dns")],
+    );
+    let settings = |cfg: &BuildConfig| -> Vec<_> {
+        build(cfg, &inputs)
+            .ir
+            .l4_frontends
+            .iter()
+            .map(|f| (f.protocol, f.tcp, f.udp))
+            .collect()
+    };
+    let (tcp, udp) = (
+        ir::TcpListenerSettings::default(),
+        ir::UdpListenerSettings::default(),
+    );
+    assert_eq!(
+        settings(&cfg),
+        [
+            (
+                ir::L4Protocol::Tcp,
+                sozu_gw_builder::DEFAULT_TCP_LISTENER,
+                udp
+            ),
+            (ir::L4Protocol::Udp, tcp, udp),
+        ]
+    );
+
+    cfg.tcp_listener.back_timeout = 7200;
+    cfg.udp_listener.max_flows = 500;
+    assert_eq!(
+        settings(&cfg),
+        [
+            (ir::L4Protocol::Tcp, cfg.tcp_listener, udp),
+            (ir::L4Protocol::Udp, tcp, cfg.udp_listener),
+        ]
+    );
+}
+
 #[test]
 fn unsupported_gateway_parameters_block_tcp_and_udp_routes() {
     let mut inputs = l4_inputs(

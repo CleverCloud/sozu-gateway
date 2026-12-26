@@ -317,7 +317,10 @@ fn addition_for(replace: &ReplaceCertificate) -> Request {
 /// identical stale entry only — see [`stored_removal`]. `None` for listener
 /// adds, which are tolerated instead: a listener is keyed by its address
 /// alone, so a duplicate cannot mask a different routing target, and
-/// repairing one would need deactivate-before-remove ordering.
+/// repairing one would need deactivate-before-remove ordering. It can hold
+/// other settings (timeouts, UDP limits), which it then keeps: only a
+/// controller restarted alone with other settings and no usable shadow gets
+/// there, and restarting Sōzu applies them (docs/UPGRADING.md).
 ///
 /// An HTTP(S) removal goes out on the verb Sōzu's own helper picks — the
 /// header-predicate one (67/69) for a frontend that carries predicates — as
@@ -970,7 +973,8 @@ impl SozuAgent {
                         // L4 listener adds: address-keyed, a duplicate cannot
                         // mask a different target — tolerate as already-applied
                         // (repair would need deactivate-before-remove ordering,
-                        // out of scope here).
+                        // out of scope here). Its settings may differ: see
+                        // [`removal_for`].
                         None => {
                             warn!(error = %msg, "sozu rejected a duplicate listener add; treating it as already-applied so reconciliation converges");
                         }

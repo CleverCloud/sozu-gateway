@@ -1,0 +1,44 @@
+---
+source: crates/translator/tests/golden.rs
+expression: batch
+---
+[
+  {
+    "request_type": {
+      "UPDATE_TCP_LISTENER": {
+        "address": {
+          "ip": {
+            "inner": {
+              "V4": 0
+            }
+          },
+          "port": 5432
+        },
+        "public_address": null,
+        "expect_proxy": null,
+        "front_timeout": 7200,
+        "back_timeout": 7200,
+        "connect_timeout": 5
+      }
+    }
+  },
+  {
+    "request_type": {
+      "UPDATE_UDP_LISTENER": {
+        "address": {
+          "ip": {
+            "inner": {
+              "V4": 0
+            }
+          },
+          "port": 5353
+        },
+        "public_address": null,
+        "front_timeout": 10,
+        "back_timeout": 10,
+        "max_rx_datagram_size": 9000,
+        "max_flows": 2000
+      }
+    }
+  }
+]

@@ -1,6 +1,5 @@
 ---
 source: crates/translator/tests/golden.rs
-assertion_line: 2015
 expression: requests
 ---
 [
@@ -17,8 +16,8 @@ expression: requests
         },
         "public_address": null,
         "expect_proxy": false,
-        "front_timeout": 60,
-        "back_timeout": 30,
+        "front_timeout": 3600,
+        "back_timeout": 3600,
         "connect_timeout": 3,
         "active": true,
         "sni_preread_timeout": null,

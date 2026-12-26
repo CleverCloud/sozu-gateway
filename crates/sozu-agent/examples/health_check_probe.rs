@@ -400,6 +400,8 @@ fn graph(
             protocol: ir::L4Protocol::Tcp,
             listener: bind,
             cluster_id: cluster().into(),
+            tcp: Default::default(),
+            udp: Default::default(),
         }],
         ..Default::default()
     }

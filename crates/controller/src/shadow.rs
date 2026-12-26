@@ -607,6 +607,52 @@ mod tests {
         assert!(!ir.frontends[0].path_only);
     }
 
+    /// The listener settings a layer-4 route carries did not exist when an
+    /// older controller wrote it: they read back as what that controller sent
+    /// to Sōzu, so a setting that differs now is an update of the listener,
+    /// and one that does not is nothing at all.
+    #[test]
+    fn a_layer_4_route_of_an_older_shadow_reads_the_settings_it_was_sent_with() {
+        use sozu_command_lib::proto::command::request::RequestType;
+        // Frozen, like the fixture above: what a controller without these
+        // settings wrote.
+        let raw = r#"{
+            "clusters": [{ "id": "demo.db.5432", "load_balancing": "RoundRobin",
+                           "sticky_session": false, "https_redirect": false }],
+            "frontends": [], "backends": [], "certificates": [],
+            "l4_frontends": [
+                { "protocol": "Tcp", "listener": "0.0.0.0:5432", "cluster_id": "demo.db.5432" },
+                { "protocol": "Udp", "listener": "0.0.0.0:5353", "cluster_id": "demo.db.5432" }
+            ]
+        }"#;
+        let old: Ir = serde_json::from_str(raw).expect("an older shadow must stay readable");
+        for l4 in &old.l4_frontends {
+            let (tcp, udp) = (l4.tcp, l4.udp);
+            assert_eq!(
+                (tcp.front_timeout, tcp.back_timeout, tcp.connect_timeout),
+                (60, 30, 3)
+            );
+            assert_eq!((udp.front_timeout, udp.back_timeout), (30, 30));
+            assert_eq!((udp.max_rx_datagram_size, udp.max_flows), (1500, 0));
+        }
+
+        let mut desired = old.clone();
+        desired.l4_frontends[0].tcp = sozu_gw_builder::DEFAULT_TCP_LISTENER;
+        let batch = sozu_gw_translator::reconcile(&old, &desired).expect("translate");
+        assert!(
+            matches!(
+                batch.as_slice(),
+                [sozu_command_lib::proto::command::Request {
+                    request_type: Some(RequestType::UpdateTcpListener(u)),
+                }] if u.front_timeout == Some(3600) && u.back_timeout == Some(3600)
+            ),
+            "{batch:?}"
+        );
+        // Written with the new fields, it reads back the same.
+        let json = serde_json::to_string(&desired).unwrap();
+        assert_eq!(serde_json::from_str::<Ir>(&json).unwrap(), desired);
+    }
+
     /// A cluster without a health check is written exactly as before the
     /// field existed, so turning the feature on is the only thing that
     /// changes a persisted shadow; one with a check survives the round trip,
@@ -924,6 +970,8 @@ mod tests {
             protocol: sozu_gw_ir::L4Protocol::Udp,
             listener: std::net::SocketAddr::from(([0, 0, 0, 0], 5353)),
             cluster_id: "demo.web.80".into(),
+            tcp: Default::default(),
+            udp: Default::default(),
         });
         let mut desired = applied.clone();
         desired.clusters[0].load_balancing = sozu_gw_ir::LbAlgorithm::Random;

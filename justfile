@@ -182,6 +182,32 @@ chart-lint:
     ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.healthCheck.intervalSeconds=0 > /dev/null 2>&1
     ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.healthCheck.timeoutSeconds=2s > /dev/null 2>&1
     ! helm template {{HELM_RELEASE}} {{CHART}} --set sozu.healthCheck.interval=3 > /dev/null 2>&1
+    # The layer-4 listener settings reach the controller from the chart's own
+    # defaults, also when a block or a key is absent (--reuse-values), and a
+    # value the controller would refuse at startup fails the render instead.
+    helm template {{HELM_RELEASE}} {{CHART}} | grep -A1 SOZU_GW_TCP_FRONT_TIMEOUT_SECS | grep -q '"3600"'
+    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.tcp=null --set sozu.udp=null | grep -A1 SOZU_GW_TCP_BACK_TIMEOUT_SECS | grep -q '"3600"'
+    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.tcp=null --set sozu.udp=null | grep -A1 SOZU_GW_UDP_MAX_RX_DATAGRAM_SIZE | grep -q '"1500"'
+    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.tcp.connectTimeoutSeconds=null | grep -A1 SOZU_GW_TCP_CONNECT_TIMEOUT_SECS | grep -q '"3"'
+    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.udp.frontTimeoutSeconds=5 | grep -A1 SOZU_GW_UDP_FRONT_TIMEOUT_SECS | grep -q '"5"'
+    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.udp.backTimeoutSeconds=6 | grep -A1 SOZU_GW_UDP_BACK_TIMEOUT_SECS | grep -q '"6"'
+    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.udp.maxRxDatagramSize=16393 | grep -A1 SOZU_GW_UDP_MAX_RX_DATAGRAM_SIZE | grep -q '"16393"'
+    helm template {{HELM_RELEASE}} {{CHART}} | grep -A1 SOZU_GW_UDP_MAX_FLOWS | grep -q '"0"'
+    helm template {{HELM_RELEASE}} {{CHART}} --set-json sozu.udp.maxFlows=1000000 | grep -A1 SOZU_GW_UDP_MAX_FLOWS | grep -q '"1000000"'
+    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.udp.maxRxDatagramSize=16394 2>&1 | grep -q 'sozu.udp.maxRxDatagramSize must be between 1 and 16393'
+    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.tcp.frontTimeoutSeconds=0 2>&1 | grep -q 'sozu.tcp.frontTimeoutSeconds must be between 1 and 4294967295'
+    helm template {{HELM_RELEASE}} {{CHART}} --set-json sozu.tcp.backTimeoutSeconds=1.5 2>&1 | grep -q 'sozu.tcp.backTimeoutSeconds must be a whole number'
+    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.udp.frontTimeoutSeconds=30s 2>&1 | grep -q 'sozu.udp.frontTimeoutSeconds must be a whole number'
+    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.tcp.front=60 2>&1 | grep -q 'sozu.tcp.front is not a key this chart reads'
+    helm template {{HELM_RELEASE}} {{CHART}} --set sozu.udp=5 2>&1 | grep -q 'sozu.udp must be a mapping'
+    # The controller's bound on a datagram is the buffer_size rendered here,
+    # and Sōzu's idle sweep never closes a session its timeouts still allow.
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml | grep -qx '    buffer_size = 16_393'
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml | grep -qx '    zombie_check_interval = 3660'
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml --set sozu.tcp.backTimeoutSeconds=86400 | grep -qx '    zombie_check_interval = 86460'
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml --set sozu.timeouts.back=7200 | grep -qx '    zombie_check_interval = 7260'
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml --set sozu.tcp.frontTimeoutSeconds=60 --set sozu.tcp.backTimeoutSeconds=60 | grep -qx '    zombie_check_interval = 1800'
+    helm template {{HELM_RELEASE}} {{CHART}} --show-only templates/configmap.yaml --set-json sozu.tcp.backTimeoutSeconds=4294967295 | grep -qx '    zombie_check_interval = 4294967295'
     # The Pod's own ports are not up for grabs by an exposure entry.
     ! helm template {{HELM_RELEASE}} {{CHART}} --set-json 'exposure=[{"name":"http","port":80,"bind":8080,"protocol":"HTTP","transport":"TCP"},{"name":"https","port":443,"bind":8443,"protocol":"HTTPS","transport":"TCP"},{"name":"pg","port":9100,"bind":9100,"protocol":"TCP","transport":"TCP"}]' > /dev/null 2>&1
     ! helm template {{HELM_RELEASE}} {{CHART}} --set-json 'exposure=[{"name":"metrics","port":9999,"bind":9999,"protocol":"TCP","transport":"TCP"},{"name":"http","port":80,"bind":8080,"protocol":"HTTP","transport":"TCP"},{"name":"https","port":443,"bind":8443,"protocol":"HTTPS","transport":"TCP"}]' > /dev/null 2>&1

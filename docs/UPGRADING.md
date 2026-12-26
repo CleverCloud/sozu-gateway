@@ -4,6 +4,52 @@ Breaking changes, what they cost, and what to do about them. Newest first.
 
 ---
 
+## TCPRoute sessions may stay idle for an hour
+
+Sōzu used to close a TCPRoute session after 30 s without a byte in either
+direction, whatever the application: a pooled database connection between two
+queries, a slow query, a broker subscription. Nothing could change it.
+
+- **The limit is now 3600 s by default.** It is the smaller of two chart
+  values, `sozu.tcp.frontTimeoutSeconds` and `sozu.tcp.backTimeoutSeconds`.
+  The other side of it: a session whose client vanished without closing holds
+  its two buffers and its place among the worker's 10,000 connections, shared
+  with HTTP, for up to an hour instead of 30 s. To keep the old behaviour, set
+  the two to `60` and `30`.
+- **Every layer-4 listener setting is now a chart value.** The others keep
+  what they were: `sozu.tcp.connectTimeoutSeconds` 3,
+  `sozu.udp.frontTimeoutSeconds` and `backTimeoutSeconds` 30,
+  `sozu.udp.maxRxDatagramSize` 1500 (up to 16393) and `sozu.udp.maxFlows` 0,
+  Sōzu's own choice. See [L4](features.md#l4-tcpudp) for what each one bounds.
+  A value out of range fails the render, and the controller's startup without
+  the chart (`SOZU_GW_TCP_*`, `SOZU_GW_UDP_*`).
+- **Sōzu's config now sets `zombie_check_interval`**, to a minute more than the
+  longest idle timeout (3660 by default). At Sōzu's 1800 its sweep closes any
+  session silent for longer, whatever the timeouts. If you run Sōzu on a
+  config of your own, set it too. A session Sōzu lost track of is therefore
+  collected after about an hour instead of 30 minutes. It also follows
+  `sozu.timeouts.front` and `back`, so an HTTP timeout above 30 minutes, which
+  that sweep used to cut short, now holds.
+
+Changing one of these values rolls the Pods, as any chart value does. Without
+the chart, a controller restarted alone with other settings updates the
+listeners in place: the sockets stay bound, open TCP sessions keep the timeouts
+they started with, and new ones get the new values. That relies on a shadow file
+(`--shadow-file`) that describes the running Sōzu. When the file is missing or
+unreadable, the listeners silently keep their old settings; when it lists a
+listener Sōzu does not hold, the update is refused ("Did not find TcpListener"
+or "UdpListener") and every reconcile fails. Restart Sōzu in both cases: the
+controller then applies everything again.
+
+**Downgrading the controller** needs a Sōzu restart for the old values to
+return. The shadow file now records the settings of each layer-4 listener; an
+older build ignores them, takes the listeners for the ones it would have
+created, and leaves them as they are. It still removes them with their routes.
+Rolling the Pods, as in
+[Downgrading the controller](#downgrading-the-controller), is enough.
+
+---
+
 ## GRPCRoute is served
 
 GRPCRoutes used to be ignored without a word: no status, no Event. The
@@ -2975,7 +3021,7 @@ sozu:
 ```
 
 This reaches the HTTP and HTTPS listeners only. Layer-4 listeners are created by
-the controller over the command socket and keep their own fixed budgets, so a
+the controller over the command socket and have settings of their own, so a
 TCPRoute or UDPRoute is unaffected either way — and on 2.3.2 too, a TCPRoute
 connect that times out still closes the session with no failover.
 

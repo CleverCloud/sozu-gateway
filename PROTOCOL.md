@@ -97,6 +97,7 @@ Rust variant names (PascalCase; proto field names are snake_case):
 | `LoadState(String)` / `SaveState(String)` | path | bootstrap/persist (optional) |
 | `ListFrontends(FrontendFilters)` / `QueryClusterById(String)` | | verification/queries |
 | `AddHttpListener`/`AddHttpsListener`/`ActivateListener` | | **not needed** when listeners are static in `config.toml` (see §8) |
+| `UpdateTcpListener`/`UpdateUdpListener` | patch, keyed by address | a changed setting on a layer-4 listener; see §9 |
 
 > HTTP vs HTTPS is the **verb** (`AddHttpFrontend` vs `AddHttpsFrontend`), the payload
 > type is identical (`RequestHttpFrontend`); the `address` field selects which listener.
@@ -414,6 +415,16 @@ the key. The translator therefore appends `shadow.cluster_removal_requests(X)` f
 what X owns — `[]` when X is not in the state, never the `RemoveCluster` itself — so batches keep
 their 2.2 shape and apply cleanly on 2.2.1, 2.3.2 and 2.3.6 data planes (measured on each; on
 2.3.6 by the e2e suites' Service switches, 2026-11-23).
+
+**A listener whose settings changed** comes out of `diff` as `RemoveListener`, `Add*Listener`,
+`ActivateListener` on one address. Our tiers would run the add first (refused `Exists`) and the
+removal last, which would leave no listener at all, and even in order the socket would be closed and
+bound again. The translator sends `UpdateTcpListener`/`UpdateUdpListener` instead and folds it into
+the shadow before the diff, which then finds nothing to do. Measured on 2.3.7: the socket stays
+bound, a TCP session already open keeps the idle timeout it started with, a new one gets the new
+value, and a raised `max_rx_datagram_size` applies at once, to established UDP flows too (their
+timeouts stay as captured, read in the source). A worker lowers `max_rx_datagram_size` to
+`buffer_size` without an error, and no timeout is validated, a zero included.
 
 In debug builds `diff` replays its own output and checks the result. Through 2.3.2 it compared
 `tcp_fronts` with an order-sensitive `Vec` equality, so it panicked when a cluster gained a TCP

@@ -17,6 +17,8 @@ fn graph() -> Ir {
         }],
         l4_frontends: vec![L4Frontend {
             cluster_id: "shared".into(),
+            tcp: Default::default(),
+            udp: Default::default(),
             protocol: L4Protocol::Tcp,
             listener: "0.0.0.0:9300".parse().unwrap(),
         }],
@@ -27,6 +29,8 @@ fn graph() -> Ir {
 fn add_udp(ir: &mut Ir) {
     ir.l4_frontends.push(L4Frontend {
         cluster_id: "shared".into(),
+        tcp: Default::default(),
+        udp: Default::default(),
         protocol: L4Protocol::Udp,
         listener: "0.0.0.0:5300".parse().unwrap(),
     });
